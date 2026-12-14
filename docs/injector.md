@@ -114,6 +114,9 @@ there and runs the effect chain on that clean scene; the HUD goes back on top af
   (`prev = p + motion`, px), compares the predicted previous view depth with the previous depth
   buffer (2 % relative, best of the 2x2 neighbours) and hands dynamic pixels to the optical flow
   provider. No camera this frame -> optical flow for the whole frame.
+- **Effects**: the same per-present camera (plus the previous one and the decode of the engine depth
+  values) reaches every effect as the camera uniform block (docs/contracts.md "Camera uniforms",
+  `inj::frameCamera`); `fog_depth`'s height fog uses it.
 - Debug: `REFRAKT_CAMERA_DUMP=file` writes the raw push shadows / constant blocks the scan read;
   `REFRAKT_MOTION_ENGINE_DEBUG=1` zeroes motion and confidence on dynamic pixels (to see the mask).
 - **Validated (2026-12-10, GMod on GE-Proton11-11 / DXVK v3.1.1-134, freddysnoevent, 4 Lua clips,
@@ -151,13 +154,31 @@ there and runs the effect chain on that clean scene; the HUD goes back on top af
   engine_motion GPU median ...` every 10 s (2 s and the matrix rows with `REFRAKT_INJ_DEBUG=1`),
   `motion: engine-reproject ...` / `motion: engine camera not available ...`.
 
-### Camera jitter (`engine_jitter`, injector mode, default off)
+### Camera jitter (`engine_jitter`, injector mode, default `auto`)
 
-`[provider.motion] engine_jitter = on` (or `REFRAKT_MOTION_ENGINE_JITTER=1`),
-`engine_jitter_phases = 8` (2-64): sub-pixel camera jitter for temporal upscalers/AA
-(`accumulate` (FSR2), `taa`, `dlss_dlaa`). **This changes the game's rendering**: every 3D draw of
-the main view is offset by up to half a pixel per frame. Only for single-player/offline games; it
-is switched off automatically when the command line contains `+connect`.
+`[provider.motion] engine_jitter = auto|on|off` (or `REFRAKT_MOTION_ENGINE_JITTER`),
+`engine_jitter_phases` (2-64, default from the upscale factor: 8 * (output / render)^2 = 8 for
+DLAA): sub-pixel camera jitter for the jitter-aware temporal effects (`accumulate` (FSR2),
+`dlss_dlaa`). **This changes the game's rendering**: every 3D draw of the main view is offset by up
+to half a pixel per frame. Policy (`layer/src/jitter_logic.h`, unit tested):
+
+- `auto` (default since 2026-12-14): only while `dlss_dlaa` or `accumulate` is in the running chain
+  (`taa` is not jitter-aware: it shimmers more with jitter, see below), the engine camera is found,
+  the command line does not contain `+connect` / `steam://connect`, and the game does not jitter its
+  own projection. `on`: the same without the chain condition. `off`: never.
+- **Game / mod jitter detection** (any game with an engine camera): the off-centre term of the
+  camera's projection, dot(r0.xyz, r3.xyz) / |r3.xyz|^2 for clip rows r0 (x) and r3 (w, unit view
+  forward), is independent of the camera's position and rotation, so it can be watched while the
+  camera moves. A sub-pixel term taking >= 4 distinct values in a 32-frame window is a jitter the
+  game (or a mod: Photon's TAA applies Halton 2,3 through ShaderApi LoadMatrix) already applies.
+  Then refrakt injects nothing, the camera handed to engine-reproject is the unjittered one (the
+  off-centre removed), and the game's offset (px) becomes `FrameContext::jitter` with the number of
+  distinct positions as the phase count, so DLSS / accumulate run on top of the game's jitter.
+  32 constant frames end the detection. Log: `injector: the game jitters its projection itself`;
+  `refrakt status`: `jitter  game (...)` / `refrakt (...)` / `none: <reason>` (stats.json
+  `jitter_source`). Not covered: a game that jitters through the viewport origin instead of the
+  projection, or one whose camera the scan does not find (then nothing is injected either: no
+  camera, no refrakt jitter).
 
 - **How**: instead of rewriting the camera constants (risky: shared constant buffers, shadow /
   water / skybox cameras, GPU faults), the layer shifts the viewport. It shadows the app's

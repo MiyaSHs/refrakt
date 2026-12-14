@@ -26,6 +26,7 @@ mix = 1            ; refrakt side: how much of the model's edit is applied
 ghost_guard = 0.5  ; refrakt side: neighbourhood bound for stale edits (4 = off)
 send_every = 1     ; send one frame out of N to the helper
 max_age_ms = 500   ; refrakt side: an answer older than this (since its frame) is not shown
+helper = 0         ; 0 auto, 1 refrakt (refrakt-ngx-helper), 2 external dlssnr-helper; auto = external for now
 ```
 
 The same parameters are in `effects.json` (so `refrakt-panel` shows them when
@@ -44,6 +45,13 @@ bloom seen with the add-on.
 3. Do not arm the DLSSNR Vulkan layer in the same game at the same time: one
    helper channel serves one client. refrakt notices another client and backs
    off.
+
+## Which helper (`helper`)
+
+refrakt has its own NGX helper (`refrakt-ngx-helper`, docs/ngx-helper.md); it
+cannot create the DLSSNR feature yet, so `helper = 0` (auto) uses the external
+`dlssnr-helper` described here and `helper = 1` only shows a status line
+(pass-through). The want file carries `helper=<backend>`.
 
 ## Automatic start and stop
 

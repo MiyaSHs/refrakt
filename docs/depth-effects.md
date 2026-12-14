@@ -192,30 +192,92 @@ Off by default. `[governor] enabled = true` in refrakt.ini; see
 Status is in stats.json under `"governor"` (state, budget, smoothed ms, last
 action, per-effect scale/disabled/ms).
 
+### Frame-rate target (`[general] fps_target = N`, opt-in)
+
+The governor budgets refrakt's own GPU time; the frame-rate target holds the
+whole frame at N fps (panel: Settings > Latency > "Hold a frame rate"). It
+lowers effect quality step by step and raises it again with hysteresis; it
+never goes above the user's settings and does not cap the frame rate.
+Controller adapted from Photon's DYN dynamic quality (github.com/MiyaSHs/photon,
+MIT-0, `dynq.c`; `include/refrakt/fps_target.h`, unit tested in
+`core/tests/test_fps_target.cpp`):
+
+- Input: the present interval of every frame (the chain's `deltaSeconds`).
+  Hitches (> 250 ms or 6x the recent median) are left out and give 1.5 s to settle.
+- Engage when the 99th percentile of the last 1.5 s is over 90 % of the budget
+  (1000 / N ms), or rising so fast (last 0.75 s vs the 0.75 s before) that it
+  passes the budget within a second ("prevent more than fix").
+- Steps (one level at a time per effect): `refrakt_gtao` / `refrakt_ssgi` /
+  `refrakt_ssr` sample quality capped at medium, then low (`quality`; auto counts
+  as high); the resolution of scalable effects (`minScale` < 1) at 0.75, then
+  0.5 (with the governor's factor multiplied in); the AI depth model's inference
+  rate capped at 30 Hz, then 20 Hz (only while the model is the depth source;
+  `[depth] rate_hz` lower than that keeps the user's rate). The step expected to
+  save the most is taken (the effect's measured GPU ms x the scale saved, 30 %
+  of it for fewer samples, corrected by what each step's checks measured);
+  steps that save less than 3 % of the budget are not taken; the depth rate
+  (no estimate) only when nothing measured is worth it.
+- Each step is checked for 2 s: no >= 2 % faster median (nor >= 10 % better p99)
+  = it did not help (the game itself or the CPU bounds the frame): undone and
+  nothing is tried for 10 s (doubling to 160 s while steps keep not helping).
+- Release the last engaged step (LIFO) after 4 s with the p99 under 75 % of the
+  budget; a release followed within 2 s by a p99 over 90 % is re-engaged and its
+  release barred for 30 s (doubling to 240 s). 0.5 s between moves.
+- Status in stats.json `"fps_target"` (state, p99/median ms, engaged steps, last
+  action, counters); every move is logged (`fps target: engage ...`).
+
 ## Presets
 
-`data/presets/*.ini` (installed to `share/refrakt/presets`). Each file's
-header states its purpose and its measured cost. Costs: GPU time of the
-effects (the depth provider comes on top), best of ~20 frames on a shared
-RTX 5060 Ti, 1080p / 4K (TF2 frame, upscaled for 4K; 2026-12-11). The GPU was
-busy with other jobs during the 2026-12-11 runs: where a whole-chain 4K run was
-contended, the 4K figure is the sum of each effect's best 4K time.
-Photoreal and Bodycam are over the ~3 ms everyday 4K budget on purpose.
+`data/presets/*.ini` (installed to `share/refrakt/presets`). Five looks plus a
+hidden developer view (user decision 2026-12-14: fewer, distinct looks, every
+setting tuned for the look). Each file's header states its purpose and its
+measured cost; every `[effect.*]` section carries a comment on why its values
+were chosen. Built-in looks use refrakt's own (native compute) effects only, so
+they look the same in post mode (gamescope hook, compute-only queue, AI depth)
+and injector mode (engine depth); `data/test_presets.cpp` rejects `fx:` entries.
 
-| Preset | What | Depth | 1080p | 4K |
-|---|---|---|---|---|
-| Natural | default look: GTAO, guarded sharpen, vibrance, soft bloom, light vignette | AO only | 0.9 ms | 2.0 ms |
-| Realism | GTAO + aerial haze + filmic tonemap + light bloom + gentle sharpen | yes | 0.9 ms | 2.3 ms |
-| Realism-DLSS5 | Realism + dlss5 (Natural style, fail-open without the helper) | yes | 0.9 ms + dlss5 | 2.3 ms + dlss5 |
-| Photoreal | phone-camera footage: local tone mapping (LocalContrastCS) + auto exposure (EyeAdaption) + filmic shoulder, lifted shadows, cool muted grade, crisp sharpen, vignette, shadow-weighted sensor noise | AO / sharpen guard | 1.3 ms | 3.9 ms |
-| Bodycam | Photoreal with a wide-angle barrel lens + edge fringing (lens_distortion), darker vignette, colour sensor noise, colder and harder | AO / sharpen guard | 1.4 ms | 4.4 ms |
-| Cinematic | film look: GTAO, autofocus DoF, AgX tonemap, wide bloom, warm grade, vignette, grain | AO/DoF | 1.0 ms | 2.6 ms |
-| Cinematic-GI (opt-in, heavy) | Natural + CRCGI global illumination | yes | 5.5 ms | 14.5 ms |
-| Film | prod80 Cinetools LUT (TealOrangeNeutral, 85 %) + glow + CA + vignette + grain; no depth | no | 0.4 ms | 2.4 ms |
-| Competitive | clarity (local contrast) + sharpen + light grade; no blur, grain, vignette, DoF | no | 0.4 ms | 1.7 ms |
-| Performance | half-cost GTAO + grade + sharpen (without depth: a cheap clean polish; replaced Clean) | AO only | 0.3 ms | 1.4 ms |
-| Sharp | strong guarded sharpen + contrast for soft / upscaled games | no | 0.2 ms | 0.8 ms |
-| Debug | picture-in-picture provider views (depth, motion, HUD mask, confidence) | - | - | - |
+Costs: refrakt's per-effect GPU timers summed over the chain (min of ~10
+stats snapshots, `tools/visual-qa/gpu_cost.py`), RTX 5060 Ti shared with a
+training run and other agents' jobs, Cyberpunk frame through the muted static-image harness with AI
+depth (`REFRAKT_DEPTH_FILE`, shipped guided upsample). Depth / motion providers
+come on top (listed apart).
+
+| Preset | What | Depth | 1080p | 1440p | 4K |
+|---|---|---|---|---|---|
+| None | no effects (the baseplate to build your own look on) | - | 0 | 0 | 0 |
+| Natural | default look: GTAO, faint SSR on smooth floors, soft bloom, a touch of contrast / vibrance, guarded sharpen, light vignette; option DLSS 5 (Natural style) | AO / SSR | 1.6 ms | 3.0 ms* | 5.8 ms |
+| Bodycam | photoreal body-camera footage: GTAO + SSR, auto_exposure, local_tonemap, neutral roll-off, cool muted grade, crisp sharpen, light barrel + fringe, faint vignette, fine sensor noise; option DLSS 5 | AO / SSR | 1.9 ms | 3.4 ms | 7.0 ms |
+| Cinematic | film look: SSGI (optional, GTAO when off), SSR, autofocus DoF, wide bloom, AgX-like roll-off, warm grade, CA, vignette, grain; option DLSS 5 (Cinematic style) | GI / AO / SSR / DoF | 1.9 ms | 3.6 ms | 8.5 ms |
+| Performance | half-cost GTAO + grade + clarity + sharpen; no blur, grain, vignette, DoF | AO only | 0.8 ms | 1.9 ms | 3.4 ms |
+| Debug (hidden) | picture-in-picture provider views (depth, motion, HUD mask, confidence) | - | - | - | - |
+
+\* Natural's direct 1440p runs were contended (GTAO and SSR each took twice
+what the same passes took in the Bodycam run right after); 3.0 ms is the sum
+of its passes' Bodycam-run times. Option costs: SSGI 1080p 1.1 / 1440p 2.0 /
+4K 4.0 ms (its pass + the motion provider), DLSS 5 1.5 / 2.4 / ~5 ms of
+refrakt's own work (pack + compose), plus the helper's model on the same GPU
+(25-50 ms per answer, 5-8 answers/s; at 4K answers came ~470 ms late and most
+frames passed through). Providers (AI depth upsample, HUD mask, motion) add
+~1.3-2.5 ms at 1080p. Only Performance stays under ~3 ms at 4K; SSR (~2.7 ms
+at 4K) is the biggest single cost of the other looks.
+
+Optional heavy parts (`[preset] optional`): a preset may list chain entries the
+user can leave out (screen-space GI, DLSS 5). The panel asks once per preset
+with a small non-blocking popup (cost at the current resolution, unavailable
+parts greyed with the reason); the CLI takes `--with` / `--without`. A part
+that is off is dropped or replaced by its `fallback` (SSGI -> GTAO).
+
+Merged looks (2026-12-14): Photoreal -> Bodycam, Realism -> Natural,
+Realism-DLSS5 -> Natural with DLSS 5, Cinematic-GI -> Cinematic (with SSGI),
+Film -> Cinematic, Competitive / Sharp -> Performance. An old name in a
+config, games.ini entry or on the command line picks the replacement with a
+one-line note; `refrakt install` removes the stale shipped files. Why: Realism
+and Natural differed only in a faint haze and shoulder; Cinematic-GI's CRCGI
+(~19 ms, ReShade, skipped in post mode) is replaced by native SSGI inside
+Cinematic; Film's look came from a ReShade LUT that does not run in post mode
+and Cinematic already covers a graded film look; Competitive and Sharp were
+two halves of the same light, readable preset; Photoreal and Bodycam were one
+look with different lens strength.
 
 Sharpening: every preset uses the built-in depth-aware `sharpen`
 (silhouette_guard 1). In the 2026-12-11 shoot-out against the bundled SweetFX
@@ -223,18 +285,41 @@ CAS at equal interior detail gain (x1.20), it left 82 % less over/undershoot
 within 2 px of ground-truth depth silhouettes (67 % with model-quality depth;
 TF2 / GMod / Cyberpunk frames, tools/visual-qa/sharpen_metrics.py), with less
 noise amplification in flat areas; CAS stays available as an fx: effect.
-Film, Photoreal and Bodycam use curated ReShade effects installed by default
-(prod80 Cinetools LUT, LocalContrastCS, EyeAdaption); if one is missing it is
-dropped with a log line and the rest of the chain runs. ReShade effects cannot
-run on a compute-only queue (post mode / gamescope hook), so there those three
-presets lose their LUT / local tone mapping / auto exposure part (logged).
 
 Without depth, depth effects are skipped with a log line
 (`chain: X skipped: no depth available`) and the rest of the preset runs.
-CRCGI needs `[fx] depth_ratio = 40`, which the GI presets set; its first
-build at a new resolution runs in the background (frames pass through).
 `clarity` is a built-in local-contrast effect (large-radius unsharp mask on
-luma, soft-limited) used by Competitive.
+luma, soft-limited) used by Performance.
+
+### Dynamic-range effects (native, 2026-12-14)
+
+Own MIT-0 compute effects that replaced the curated ReShade LocalContrastCS /
+EyeAdaption in Bodycam (those could not run on a compute-only queue):
+
+- `auto_exposure` (C++, `shaders/effects/cpp/tonal_effects.cpp`): one 16x16
+  workgroup meters a 64x64 grid of centre-weighted log2 luminance into a
+  persistent 1x1 state; the state follows the scene with separate time
+  constants (`speed_bright`, `speed_dark`) and snaps on the first frame, a
+  scene cut (when the analysis provider is live) or a >2 s gap. The apply pass
+  scales by `strength` x (log2(`key`) - adapted), clamped to
+  [`min_ev`, `max_ev`] + `compensation`; when brightening, a soft shoulder from
+  80 % of white keeps every value that was below white below white (no new
+  clipping), hue kept.
+- `local_tonemap` (C++): an edge-aware base layer of log2 luminance on a small
+  pyramid (coarsest texel ~ `radius` x frame height), upsampled level by level
+  with a joint-bilateral 2x2 filter guided by each level's own mean (range
+  sigma `edge` EV), so bright windows and skylines get no halos. The base is
+  compressed towards mid grey (`shadows` below, `highlights` above), the detail
+  (pixel - base) is kept and scaled by 1 + `detail` (soft-limited to 1.5 EV,
+  faded out in near-black), and the result is applied as a luma ratio (hue
+  kept) with the same no-new-clipping shoulder.
+- `tonemap` mode 2 "Neutral roll-off": identity below a knee (2 - `white`),
+  then a C1 quadratic ease to white at `white`, applied to the largest channel
+  and scaled back (hue and saturation kept): hot highlights keep detail
+  instead of clipping flat.
+
+None of the three needs depth or HUD data (the HUD is processed like the rest
+of the frame; the exposure range is clamped to +-1 EV by default).
 
 ## Default parameters (2026-12 polish)
 

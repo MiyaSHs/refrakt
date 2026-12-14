@@ -44,7 +44,7 @@ _refrakt() {
     'games:installed games: list, add, set, remove, show, launch'
     'dlss5:optional DLSS5 helper status'
     'nvidia-files:NVIDIA runtime DLLs from your games: scan, get, status'
-    'preset:list/show/apply presets'
+    'preset:list/show/apply/save presets'
     'fx:ReShade .fx shaders: list, import presets, fetch repos'
     'shaders:fetch/update upstream shaders (CRCGI), status'
     'on:enable processing'
@@ -79,13 +79,15 @@ _refrakt() {
         '--layer-path[dev layer manifest dir]:dir:_files -/' \
         '--profile[per-game profile id]:id:_refrakt_profiles' \
         '--preset[apply a preset to refrakt.ini first]:preset:_refrakt_presets' \
+        '*--with[switch on optional preset parts]:parts:(ssgi dlss5)' \
+        '*--without[leave optional preset parts out]:parts:(ssgi dlss5)' \
         '(-n --dry-run)'{-n,--dry-run}'[print the command only]' \
         '*::command:_normal' ;;
     inject)
       _refrakt_after_dashdash 3 && return
       if (( CURRENT == 3 )); then
         _alternative 'check:mode:((check\:"only check the injection blocklist (exit 3 = blocked)"))' \
-          'opts:option:(--smooth-motion --fps --low-latency --record --record-every --layer-path --preset --dry-run -n --)'
+          'opts:option:(--smooth-motion --fps --low-latency --record --record-every --layer-path --preset --with --without --dry-run -n --)'
         return
       fi
       if [[ $words[3] == check ]]; then
@@ -100,15 +102,20 @@ _refrakt() {
         '--record-every[seconds between captures]:s:' \
         '--layer-path[dev layer manifest dir]:dir:_files -/' \
         '--preset[apply a preset to refrakt.ini first]:preset:_refrakt_presets' \
+        '*--with[switch on optional preset parts]:parts:(ssgi dlss5)' \
+        '*--without[leave optional preset parts out]:parts:(ssgi dlss5)' \
         '(-n --dry-run)'{-n,--dry-run}'[print the command only]' \
         '*::command:_normal' ;;
     preset)
-      if (( CURRENT == 3 )); then _values action list show apply import
+      if (( CURRENT == 3 )); then _values action list show apply save import
       elif (( CURRENT == 4 )) && [[ $words[3] == (show|apply) ]]; then _refrakt_presets
       elif [[ $words[3] == import ]]; then
         _arguments '--reshade-ini[ReShade.ini for search paths/defines]:file:_files -g "*.ini"' \
           '--name[preset name]:name:' '--apply[apply after import]' '(-n --dry-run)'{-n,--dry-run}'[do not write]' \
           '*:ReShade preset:_files -g "*.ini"'
+      elif [[ $words[3] == apply ]]; then
+        _arguments '*--with[switch on optional parts]:parts:(ssgi dlss5)' \
+          '*--without[leave optional parts out]:parts:(ssgi dlss5)' '(-n --dry-run)'{-n,--dry-run}'[do not write]'
       else _arguments '(-n --dry-run)'{-n,--dry-run}'[do not write]'
       fi ;;
     fx)
@@ -135,6 +142,8 @@ _refrakt() {
       _arguments -s \
         '--mode[overlay or inject (default: games.ini, else overlay)]:mode:(overlay inject)' \
         '--preset[apply a preset first]:preset:_refrakt_presets' \
+        '*--with[switch on optional preset parts]:parts:(ssgi dlss5)' \
+        '*--without[leave optional preset parts out]:parts:(ssgi dlss5)' \
         '(-n --dry-run)'{-n,--dry-run}'[print the command only]' \
         '*::command:_normal' ;;
     games)

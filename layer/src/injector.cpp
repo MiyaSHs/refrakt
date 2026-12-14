@@ -55,6 +55,7 @@
 #include "injector.h"
 
 #include "cam_logic.h"
+#include "jitter_logic.h"
 #include "engine_profile.h"
 #include "inj_logic.h"
 #include "logic.h"
@@ -130,7 +131,9 @@ bool camEnabled() {
 // effects as FrameContext::jitter. Changes the game's own rendering; single
 // player only (off when the command line connects to a server).
 struct JitterSettings {
-  bool on = false;
+  bool on = false;          // hooks installed (mode on or auto, not online)
+  JitterMode mode = JitterMode::Auto;  // auto: only while a temporal effect is in the chain (jitter_logic.h)
+  bool phasesSet = false;   // engine_jitter_phases given: no automatic phase count
   uint32_t phases = 8;
   std::string toggleFile;  // REFRAKT_JITTER_TOGGLE: jitter only while it does not start with '0' (A/B tests)
 };
@@ -157,12 +160,14 @@ const JitterSettings& jitterSettings() {
       return {};
     };
     const std::string j = get("REFRAKT_MOTION_ENGINE_JITTER", "engine_jitter");
-    r.on = j == "on" || j == "1" || j == "true" || j == "yes";
+    r.mode = parseJitterMode(j.c_str());
+    r.on = r.mode != JitterMode::Off;
     const std::string n = get("REFRAKT_MOTION_ENGINE_JITTER_PHASES", "engine_jitter_phases");
-    if (!n.empty()) r.phases = uint32_t(std::clamp(std::atoi(n.c_str()), 2, 64));
+    if (!n.empty()) r.phases = uint32_t(std::clamp(std::atoi(n.c_str()), 2, 64)), r.phasesSet = true;
     if (const char* t = std::getenv("REFRAKT_JITTER_TOGGLE"); t && *t) r.toggleFile = t;
     if (r.on && cmdlineConnects()) {
-      refrakt::log(Level::Warn, "injector: engine_jitter ignored: the game connects to a server (single player only)");
+      if (r.mode == JitterMode::On)
+        refrakt::log(Level::Warn, "injector: engine_jitter ignored: the game connects to a server (single player only)");
       r.on = false;
     }
     return r;
@@ -399,6 +404,10 @@ struct Target {
   bool camCurOk = false, camPrevOk = false;  // camPrevOk: rawPrev holds that camera's depth
   uint64_t camPresent = 0;              // present of the last resolve
   float jitCur[2] = {0, 0}, jitPrev[2] = {0, 0};  // engine_jitter of raw / rawPrev (px)
+  // depth_resolve of raw/inv: inv = disp * invScale (disp = z reversed, 1 - z standard),
+  // for the camera uniforms' depth decode (frameCamera)
+  float invScale = 0.0f;
+  bool invReversed = true, invFlipped = false;
 };
 
 // What the recording threads need (guarded by Dev::chosenMtx).
@@ -574,7 +583,9 @@ struct Dev {
     VkDeviceSize off = 0, size = 0;
   };
   struct DmaReg {
-    uint64_t va = 0;
+    uint64_t va = 0;                 // device address of the destination (0: buffer without one)
+    VkBuffer buf = VK_NULL_HANDLE;   // destination buffer + offset (descriptor path, DXVK 2.x)
+    VkDeviceSize off = 0;
     VkDeviceSize size = 0;
     const uint8_t* host = nullptr;
   };
@@ -601,6 +612,7 @@ struct Dev {
   uint32_t camDmaNext = 0;
   std::atomic<uint64_t> camVaMin{~0ull}, camVaMax{0};
   std::atomic<uint64_t> camScansN{0}, camHitsN{0}, camMatsN{0}, camFramesN{0}, camFoundN{0};
+  std::atomic<uint64_t> camStagedN{0};  // descriptor reads served from a staging copy's source
   CamVotes camChosenVotes;            // under chosenMtx: main depth passes since its last clear
   std::array<float, 16> camFrame{};   // under fm: camera of the last submitted depth copy
   bool camFrameOk = false;            // under fm
@@ -618,6 +630,15 @@ struct Dev {
   float jitLast[2] = {0, 0};              // under chosenMtx: jitter last chosen by a cb
   bool jitLastOk = false;
   bool jitToggle = true;
+  // jitter policy (jitter_logic.h): a jitter the game puts into its own projection, the chain's
+  // temporal consumers (set by swapchain.cpp), the phase count in use and the status for stats.json
+  GameJitterDetector gameJit;              // present thread
+  std::atomic<bool> gameJitOn{false};
+  std::atomic<bool> temporalChain{false};
+  std::atomic<uint32_t> jitPhasesNow{8};
+  std::mutex jitStatusM;
+  std::string jitStatus;                   // under jitStatusM
+  const char* jitWhyLogged = nullptr;      // present thread
   // REFRAKT_ENGINE_MOTION_TOGGLE file starting with '0': engine-reproject off, the optical flow
   // provider inside delivers the whole frame (A/B tests against compute motion in one session)
   std::atomic<bool> engToggle{true};
@@ -2152,7 +2173,7 @@ const uint8_t* camHost(Dev* d, uint64_t va, size_t& avail) {
   const size_t N = d->camDma.size();
   for (size_t k = 0; k < N; ++k) {
     const Dev::DmaReg& r = d->camDma[(d->camDmaNext + N - 1 - k) % N];
-    if (!r.host) continue;
+    if (!r.host || !r.va) continue;
     if (va >= r.va && va < r.va + r.size) {
       avail = size_t(r.va + r.size - va);
       return r.host + (va - r.va);
@@ -2169,6 +2190,31 @@ const uint8_t* camHost(Dev* d, uint64_t va, size_t& avail) {
   if (off < m->second.off || off >= m->second.off + m->second.size) return nullptr;
   avail = size_t(std::min<VkDeviceSize>(b->second.va + b->second.size - va, m->second.off + m->second.size - off));
   return m->second.map + (off - m->second.off);
+}
+
+// REFRAKT_CAM_STAGED=1: the descriptor path reads a staging copy's source instead of the destination.
+// Opt-in: in TF2 (DXVK 2.3, 2026-12-14) no constant buffer was fed by a copy (0 staged reads in the
+// A/B) and the ring lookup per descriptor cost ~1.7 ms CPU/frame.
+bool camStagedReads() {
+  static const bool on = [] {
+    const char* e = std::getenv("REFRAKT_CAM_STAGED");
+    return e && *e == '1';
+  }();
+  return on;
+}
+
+// Host pointer of the staging source of (buf, off) if a recent vkCmdCopyBuffer wrote it (lock on camM held).
+const uint8_t* camDmaHost(Dev* d, VkBuffer buf, VkDeviceSize off, VkDeviceSize& avail) {
+  const size_t N = d->camDma.size();
+  for (size_t k = 0; k < N; ++k) {
+    const Dev::DmaReg& r = d->camDma[(d->camDmaNext + N - 1 - k) % N];
+    if (!r.host || r.buf != buf) continue;
+    if (off >= r.off && off < r.off + r.size) {
+      avail = r.off + r.size - off;
+      return r.host + (off - r.off);
+    }
+  }
+  return nullptr;
 }
 
 // Host pointer of a buffer's start, nullptr unless host-mapped (lock on camM held).
@@ -2269,14 +2315,22 @@ void camScan(Dev* d, CbState* s) {
     auto it = d->camSetUbos.find(set);
     if (it == d->camSetUbos.end()) continue;
     for (const VkDescriptorBufferInfo& bi : it->second) {
-      VkDeviceSize size = 0;
-      const uint8_t* base = camBufHost(d, bi.buffer, size);
-      if (!base || bi.offset >= size) continue;
-      const uint64_t key = reinterpret_cast<uint64_t>(base + bi.offset);
-      VkDeviceSize avail = size - bi.offset;
+      VkDeviceSize avail = 0;
+      const bool staged = camStagedReads();
+      const uint8_t* src = staged ? camDmaHost(d, bi.buffer, bi.offset, avail) : nullptr;  // staged: read the source
+      if (src) {
+        d->camStagedN.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        VkDeviceSize size = 0;
+        const uint8_t* base = camBufHost(d, bi.buffer, size);
+        if (!base || bi.offset >= size) continue;
+        src = base + bi.offset;
+        avail = size - bi.offset;
+      }
+      const uint64_t key = reinterpret_cast<uint64_t>(src);
       if (bi.range != VK_WHOLE_SIZE) avail = std::min(avail, bi.range);
       const size_t n = std::min<size_t>(size_t(avail), kCamReadBytes) & ~size_t(15);
-      std::memcpy(buf, base + bi.offset, n);
+      std::memcpy(buf, src, n);
       const uint64_t hh = camHash(buf, n);
       if (camSeenHit(s, key, hh)) continue;
       d->camHitsN.fetch_add(1, std::memory_order_relaxed);
@@ -2425,8 +2479,15 @@ void camCopy(Dev* d, VkBuffer src, VkBuffer dst, uint32_t n, const VkDeviceSize*
              const VkDeviceSize* size, uint32_t stride) {
   CamTimer timer(d);
   std::unique_lock lk(d->camM);
+  // Destinations with a device address (DXVK 3 push data) or bound as uniform buffer descriptors
+  // (DXVK 2.x): any buffer we track. The copy runs on the GPU later, so the destination's own
+  // memory still holds an OLDER frame's constants while the command buffer is recorded; the
+  // staging source already holds this draw's (TF2 one-frame-off camera, 2026-12-11).
   auto db = d->camBufs.find(dst);
-  if (db == d->camBufs.end() || !db->second.va) return;
+  if (db == d->camBufs.end()) return;
+  // without a device address only the descriptor path reads it: skip until uniform-buffer sets are seen
+  // (keeps the ring for the push-data path and the scan cost down in DXVK 3)
+  if (!db->second.va && !(camStagedReads() && d->camHaveSetUbos.load(std::memory_order_relaxed))) return;
   VkDeviceSize srcSize = 0;
   const uint8_t* host = camBufHost(d, src, srcSize);
   if (!host) return;
@@ -2437,7 +2498,9 @@ void camCopy(Dev* d, VkBuffer src, VkBuffer dst, uint32_t n, const VkDeviceSize*
     const VkDeviceSize so = at(srcOff, i), dof = at(dstOff, i), sz = at(size, i);
     if (!sz || so + sz > srcSize) continue;
     Dev::DmaReg& r = d->camDma[d->camDmaNext++ % d->camDma.size()];
-    r.va = db->second.va + dof;
+    r.va = db->second.va ? db->second.va + dof : 0;
+    r.buf = dst;
+    r.off = dof;
     r.size = sz;
     r.host = host + so;
   }
@@ -2629,7 +2692,7 @@ inline void jitDraw(Dev* d, VkCommandBuffer cb, CbState* s) {
     }
   }
   if (want && !s->jitUsed) {
-    jitterOffset(d->jitPhase.load(std::memory_order_relaxed), jitterSettings().phases, s->jit);
+    jitterOffset(d->jitPhase.load(std::memory_order_relaxed), d->jitPhasesNow.load(std::memory_order_relaxed), s->jit);
     s->jitUsed = true;
     std::lock_guard lk(d->chosenMtx);
     d->jitLast[0] = s->jit[0];
@@ -4401,6 +4464,37 @@ const VkPresentInfoKHR* present(Dev* d, VkQueue queue, uint32_t family, const Vk
       frameCam = d->camFrame;
       d->camFrameOk = false;
     }
+    // A jitter the game / a mod puts into its own projection (jitter_logic.h): watched on every
+    // frame with a camera; while detected, the camera handed to engine-reproject is unjittered
+    // and the game's offset becomes this frame's jitter (FrameContext::jitter for DLSS / accumulate).
+    {
+      double off[2] = {0, 0};
+      float offPx[2] = {0, 0};
+      const bool offOk = frameCamOk && projOffCentreNdc(frameCam, off);
+      if (offOk) {
+        VkExtent2D ze{};
+        {
+          std::lock_guard lk(d->chosenMtx);
+          ze = d->chosen.extent;
+        }
+        offCentreToPx(off, double(std::max(ze.width, 1u)), double(std::max(ze.height, 1u)), offPx);
+      }
+      d->gameJit.feed(offOk, offPx[0], offPx[1]);
+      const bool gj = d->gameJit.detected();
+      if (d->debug && d->presents % 60 == 0)
+        refrakt::log(Level::Info, "engine camera: projection off-centre %s (%.4f, %.4f) px, game jitter %s",
+                     offOk ? "" : "(no camera)", offPx[0], offPx[1], gj ? "detected" : "no");
+      if (gj != d->gameJitOn.exchange(gj))
+        refrakt::log(Level::Info, gj ? "injector: the game jitters its projection itself (%u positions, now %.3f, %.3f px):"
+                                       " no refrakt jitter; its jitter is passed to temporal effects"
+                                     : "injector: the game's own projection jitter stopped (%u, %.3f, %.3f)",
+                     d->gameJit.phases(), offPx[0], offPx[1]);
+      if (gj && offOk) {
+        frameCam = stripOffCentre(frameCam, off);
+        frameJit[0] += offPx[0];  // + a refrakt jitter still in flight from before the detection
+        frameJit[1] += offPx[1];
+      }
+    }
     if (d->presents % 15 == 0) {
       static const char* engToggleFile = std::getenv("REFRAKT_ENGINE_MOTION_TOGGLE");
       if (engToggleFile && *engToggleFile) {
@@ -4425,14 +4519,46 @@ const VkPresentInfoKHR* present(Dev* d, VkQueue queue, uint32_t family, const Vk
           refrakt::log(Level::Info, "injector: engine_jitter %s (toggle file)", c != '0' ? "on" : "off");
         d->jitToggle = c != '0';
       }
-      // jitter only while the camera is found (engine-reproject can remove it)
-      const bool act = d->jitToggle && frameCamOk;
+      // jitter only while the camera is found (engine-reproject can remove it), a temporal effect
+      // wants it (auto) and the game does not jitter itself (jitter_logic.h jitterGate)
+      JitterGateIn g;
+      g.mode = js.mode;
+      g.temporalConsumer = d->temporalChain.load(std::memory_order_relaxed);
+      g.gameJitter = d->gameJitOn.load(std::memory_order_relaxed);
+      g.cameraFound = frameCamOk;
+      g.toggle = d->jitToggle;
+      const char* why = nullptr;
+      const bool act = jitterGate(g, &why);
+      // the camera drops out for single frames: log only reasons that are not "waiting"
+      if (why != d->jitWhyLogged && (act || std::strncmp(why, "waiting", 7) != 0)) {
+        refrakt::log(Level::Info, "injector: engine jitter %s", why);
+        d->jitWhyLogged = why;
+      }
       if (!act && d->jitActive.load(std::memory_order_relaxed)) {
         std::lock_guard lk(d->chosenMtx);
         d->jitLastOk = false;  // later depth copies are unjittered again
       }
       d->jitActive.store(act, std::memory_order_relaxed);
       d->jitPhase.fetch_add(1, std::memory_order_relaxed);
+    }
+    {
+      // phases handed to temporal effects: the game's own sequence while it jitters, else ours
+      // (DLAA / native-res accumulate: scale 1 -> 8; engine_jitter_phases overrides)
+      const JitterSettings& js = jitterSettings();
+      const bool gj = d->gameJitOn.load(std::memory_order_relaxed);
+      const uint32_t ph = gj ? std::max(d->gameJit.phases(), 2u) : js.phasesSet ? js.phases : jitterPhasesForScale(1.0);
+      d->jitPhasesNow.store(ph, std::memory_order_relaxed);
+      if (d->presents % 30 == 0) {
+        char b[192];
+        if (gj) std::snprintf(b, sizeof b, "game (its own projection jitter, ~%u positions; refrakt injects none)", ph);
+        else if (d->jitActive.load(std::memory_order_relaxed))
+          std::snprintf(b, sizeof b, "refrakt (viewport shift, Halton 2,3, %u phases)", ph);
+        else
+          std::snprintf(b, sizeof b, "none%s%s", d->jitOn && d->jitWhyLogged ? ": refrakt jitter " : "",
+                        d->jitOn && d->jitWhyLogged ? d->jitWhyLogged : "");
+        std::lock_guard lk(d->jitStatusM);
+        d->jitStatus = b;
+      }
     }
     d->camFramesN.fetch_add(1, std::memory_order_relaxed);
     if (frameCamOk) d->camFoundN.fetch_add(1, std::memory_order_relaxed);
@@ -4460,15 +4586,15 @@ const VkPresentInfoKHR* present(Dev* d, VkQueue queue, uint32_t family, const Vk
         refrakt::log(Level::Info,
                      "engine jitter: %s, %u phases, jittered draws %llu of %llu eligible (no depth-test state %llu), "
                      "this frame (%.3f, %.3f) px",
-                     d->jitActive.load() ? "active" : "inactive", jitterSettings().phases,
+                     d->jitActive.load() ? "active" : "inactive", d->jitPhasesNow.load(),
                      (unsigned long long)d->jitDrawsN.exchange(0), (unsigned long long)d->jitEligibleN.exchange(0),
                      (unsigned long long)d->jitNoDepthStateN.exchange(0), frameJit[0], frameJit[1]);
       refrakt::log(Level::Info,
-                   "engine camera: found in %llu/%llu frames (scans %llu, constant reads %llu, matrices %llu; "
+                   "engine camera: found in %llu/%llu frames (scans %llu, constant reads %llu, matrices %llu, staged reads %llu; "
                    "%zu buffers, %zu mapped, %zu addresses; search CPU/frame median %.1f us p99 %.1f us; "
                    "engine_motion GPU median %.3f ms p99 %.3f ms over %zu frames at %ux%u)%s",
                    (unsigned long long)fo, (unsigned long long)fr, (unsigned long long)sc, (unsigned long long)hi,
-                   (unsigned long long)ma, nb, nm, nva, c50, c99, g50, g99, ng, d->engExt.width, d->engExt.height,
+                   (unsigned long long)ma, (unsigned long long)d->camStagedN.exchange(0), nb, nm, nva, c50, c99, g50, g99, ng, d->engExt.width, d->engExt.height,
                    frameCamOk ? "" : "; none this frame");
       if (frameCamOk && d->debug) {
         const float* m = frameCam.data();
@@ -4572,6 +4698,9 @@ const VkPresentInfoKHR* present(Dev* d, VkQueue queue, uint32_t family, const Vk
   pc.scale = d->scale;
   const bool flip = depthFlipY(d->flipMode, d->zink, d->chosenStat.vpPos, d->chosenStat.vpNeg);
   pc.flipY = flip ? 1 : 0;
+  t.invScale = pc.scale;
+  t.invReversed = pc.reversed != 0;
+  t.invFlipped = flip;
   if (!d->flipLogged || flip != d->flipLast) {
     if (d->zink || d->flipMode >= 0)
       refrakt::log(Level::Info, "injector: main depth %s (%s; main pass draws with viewport height +%u / -%u)",
@@ -4913,8 +5042,10 @@ void onDeviceCreated(DeviceData* dd) {
   if (d->camOn) refrakt::log(Level::Info, "injector: engine camera search on (vertex constants of the main depth pass)");
   d->jitOn = jitterEnabled() && d->CmdSetViewport;
   if (d->jitOn)
-    refrakt::log(Level::Info, "injector: engine_jitter on (%u phases): the game's 3D view is rendered with a sub-pixel "
-                 "jitter, removed by engine-reproject; single player only", jitterSettings().phases);
+    refrakt::log(Level::Info, "injector: engine_jitter %s: the game's 3D view gets a sub-pixel viewport jitter%s, "
+                 "removed by engine-reproject; never over a jitter the game has itself; single player only",
+                 jitterSettings().mode == JitterMode::On ? "on" : "auto",
+                 jitterSettings().mode == JitterMode::On ? "" : " while a temporal effect (dlss_dlaa, accumulate) runs");
   if (const char* r = std::getenv("REFRAKT_RECORD"); r && *r) {
     d->recRoot = r;
     d->recEvery = std::max(0.0, envNum("REFRAKT_RECORD_EVERY", 2.0));  // 0 = every frame
@@ -5099,14 +5230,52 @@ bool frameJitter(DeviceData* dd, float out[2], uint32_t& phases) {
   out[0] = out[1] = 0.0f;
   phases = 0;
   Dev* d = devByHandle(dd->device);
-  if (!d || !d->jitOn) return false;
+  if (!d || !d->camOn) return false;
   std::lock_guard lk(d->pm);
   const Target* t = d->target.get();
   if (!t) return false;
   out[0] = t->jitCur[0];
   out[1] = t->jitCur[1];
-  phases = jitterSettings().phases;
-  return out[0] != 0.0f || out[1] != 0.0f;
+  if (out[0] == 0.0f && out[1] == 0.0f) return false;
+  phases = d->jitPhasesNow.load(std::memory_order_relaxed);
+  return true;
+}
+
+void setTemporalChain(DeviceData* dd, bool on) {
+  if (Dev* d = devByHandle(dd->device)) d->temporalChain.store(on, std::memory_order_relaxed);
+}
+
+std::string jitterStatus(DeviceData* dd) {
+  Dev* d = devByHandle(dd->device);
+  if (!d || !d->camOn) return {};
+  std::lock_guard lk(d->jitStatusM);
+  return d->jitStatus;
+}
+
+// Camera uniforms for effects (docs/contracts.md "Camera uniforms"): the camera stamped on
+// this present's engine depth, with the decode of the "depth" provider's values.
+bool frameCamera(DeviceData* dd, refrakt::CameraInfo& out) {
+  out = {};
+  Dev* d = devByHandle(dd->device);
+  if (!d || !d->camOn) return false;
+  std::lock_guard lk(d->pm);
+  const Target* t = d->target.get();
+  // only the camera of the depth resolved for this very present (the provider then uses it)
+  if (!t || !t->resolved || d->lastResolvePresent != d->presents || !t->camCurOk) return false;
+  out.valid = true;
+  out.viewProj = t->camCur;
+  out.prevValid = t->camPrevOk;
+  out.prevViewProj = t->camPrev;
+  // the camera scan only knows D3D9 Source constants so far
+  out.engine = d->engine == eng::Engine::Source || isSourceEngineProcess(procName()) ? refrakt::CameraEngine::Source
+                                                                                     : refrakt::CameraEngine::Unknown;
+  refrakt::engineWorldFrame(out.engine, out.worldUp, out.unitsPerMeter);
+  if (t->invScale > 0.0f && !t->invFlipped) {
+    out.depthValid = true;
+    out.depthScale = t->invReversed ? 1.0f / t->invScale : -1.0f / t->invScale;
+    out.depthBias = t->invReversed ? 0.0f : 1.0f;
+  }
+  return true;
 }
 
 // Pre-UI grab, once per present: which snapshot (if any) belongs to this frame,

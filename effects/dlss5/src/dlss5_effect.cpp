@@ -103,6 +103,7 @@ public:
             {"ghost_guard", ParamDesc::Float, 0.5f, 0.f, 4.f, "Ghost guard (lower = safer in motion, 4 = off)"},
             {"send_every", ParamDesc::Int, 1.f, 1.f, 8.f, "Send every Nth frame to the helper"},
             {"max_age_ms", ParamDesc::Int, 500.f, 20.f, 1000.f, "Oldest answer still shown (ms since its frame)"},
+            {"helper", ParamDesc::Int, 0.f, 0.f, 2.f, "Helper: 0 auto, 1 refrakt (refrakt-ngx-helper), 2 external"},
         };
         owner_ = "dlss5@" + std::to_string(reinterpret_cast<uintptr_t>(this));
         const char* uid = std::getenv("DLSSNR_UID");
@@ -482,6 +483,16 @@ private:
     // Auto-start (docs/dlss5.md): keep our want file fresh while the chain
     // runs us, and turn refraktd's agent.status into the status line.
     // Worker thread, about once a second.
+    // The backend this instance uses. refrakt's helper is not usable for DLSSNR
+    // yet (its DLSSNR feature create fails on every route tried, see
+    // docs/ngx-helper.md), so auto = external until it is proven.
+    static constexpr bool kRefraktHelperUsable = false;
+    HelperChoice backend()
+    {
+        std::lock_guard lk(paramMtx_);
+        return resolveHelper(params_.helper, kRefraktHelperUsable);
+    }
+
     void agentStep(uint64_t now, NrClient& c, const std::string& why, bool backingOff)
     {
         if (now - lastAgentMs_ < 1000) return;
@@ -499,6 +510,7 @@ private:
                     reason = "helper state " + std::to_string(hs) + (r.empty() ? "" : ": " + r);
                 }
                 dlss5agent::writeFields(wantPath_, {{"pid", std::to_string(::getpid())},
+                                                    {"helper", helperName(backend())},
                                                     {"alive", alive ? "1" : "0"},
                                                     {"helper_state", std::to_string(hs)},
                                                     {"reason", reason}});
@@ -510,7 +522,12 @@ private:
         }
 
         std::string line;
-        if (alive) {
+        if (backend() == HelperChoice::Refrakt) {
+            // refrakt-ngx-helper cannot create DLSSNR yet (docs/ngx-helper.md):
+            // say so instead of pretending to start it; auto never lands here.
+            line = "DLSS5: helper = refrakt selected, but refrakt-ngx-helper cannot run DLSSNR yet "
+                   "(docs/ngx-helper.md); pass-through. Use helper = 0 (auto) or 2 (external)";
+        } else if (alive) {
             line = "DLSS5: helper running";
         } else if (backingOff) {
             line = "DLSS5: another client (dlssnr layer?) is using the helper; pass-through";

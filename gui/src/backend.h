@@ -8,6 +8,7 @@
 #include "inidoc.h"
 #include "latency_logic.h"
 #include "model.h"
+#include "presets.h"
 #include "ui_logic.h"
 
 #include <QAbstractListModel>
@@ -17,6 +18,7 @@
 #include <QVariant>
 
 #include <functional>
+#include <set>
 #include <vector>
 
 class QTimer;
@@ -65,6 +67,8 @@ class Backend : public QObject {
     Q_PROPERTY(bool motionVectors READ motionVectors WRITE setMotionVectors NOTIFY configChanged)
     Q_PROPERTY(int latencyChoice READ latencyChoice NOTIFY configChanged)  // 0 off, 1 cap, 2 lowest
     Q_PROPERTY(int capFps READ capFps NOTIFY configChanged)
+    Q_PROPERTY(bool fpsTargetOn READ fpsTargetOn NOTIFY configChanged)
+    Q_PROPERTY(int fpsTarget READ fpsTarget NOTIFY configChanged)
     Q_PROPERTY(int leadUs READ leadUs NOTIFY configChanged)
     Q_PROPERTY(bool smoothMotion READ smoothMotion NOTIFY configChanged)
     // [upscale] filter / render_scale (refrakt run only; docs/upscale.md)
@@ -149,6 +153,8 @@ public:
     void setMotionVectors(bool on);
     int latencyChoice() const;
     int capFps() const { return readLatency(doc_).capFps; }
+    bool fpsTargetOn() const { return readFpsTarget(doc_).on; }
+    int fpsTarget() const { return readFpsTarget(doc_).fps; }
     int leadUs() const { return readLatency(doc_).leadUs; }
     bool smoothMotion() const { return readLatency(doc_).smoothMotion; }
     QString upscaleFilter() const { return QString::fromStdString(doc_.get("upscale", "filter", "auto")); }
@@ -210,6 +216,8 @@ public:
 
     // latency / order
     Q_INVOKABLE void setLatency(int choice, int capFps, int leadUs, bool smoothMotion);
+    // [general] fps_target: hold `fps` by lowering effect quality (off = 0)
+    Q_INVOKABLE void setFpsTarget(bool on, int fps);
     Q_INVOKABLE void setManualOrder(bool manual);
     // post-mode upscaling: filter auto|fsr|sgsr|nis|linear, render scale "1" | "1.5" | "2" ...
     Q_INVOKABLE void setUpscale(const QString& filter, const QString& renderScale);
@@ -218,14 +226,24 @@ public:
     Q_INVOKABLE void applyPreset(const QString& name);
     Q_INVOKABLE bool savePreset(const QString& name);
     Q_INVOKABLE void deletePreset(const QString& name);
-    // Drop the user's copy that shadows a shipped look and apply the shipped one.
-    Q_INVOKABLE void resetPresetToDefault(const QString& name);
+    // Save dialog: {ok, overwrite, message} for a typed name (built-ins refused,
+    // a user preset of that name is replaced) and the name it starts with.
+    Q_INVOKABLE QVariantMap checkSaveName(const QString& name) const;
+    Q_INVOKABLE QString defaultSaveName() const;
     // All ReShade techniques (`refrakt fx list`), listed in the Look tab on demand.
     Q_INVOKABLE void listReshadeEffects();
     void relistReshadeEffects();
     Q_INVOKABLE void refreshDepthModel();
     Q_INVOKABLE void setDepthModel(const QString& key);
     Q_INVOKABLE QVariantMap presetInfo(const QString& name) const;
+    // Optional heavy parts of a look ([preset] optional): rows {id, label, cost
+    // ("≈1.1 ms" for the current output size, 1080p when unknown), costMs,
+    // available, reason, enabled}; [] for a look without them.
+    Q_INVOKABLE QVariantList presetOptions(const QString& name) const;
+    // Stores [panel] options.<name> (and ask.<name> = false when dontAsk) and,
+    // when `name` is the current look, rebuilds its chain with these parts.
+    Q_INVOKABLE void setPresetOptions(const QString& name, const QStringList& enabled, bool dontAsk);
+    Q_INVOKABLE bool presetAsk(const QString& name) const;
     Q_INVOKABLE void importReshade(const QString& fileOrUrl);
     Q_INVOKABLE void updateShaders();
     // `refrakt preset list --json --all`: which presets use effects that are not
@@ -301,6 +319,9 @@ signals:
     void authorPacksChanged();
     void busyChanged();
     void toast(const QString& text, bool error);
+    // A look with optional parts was chosen and [panel] ask.<name> is not false:
+    // the Look page opens its (non-blocking) options popup.
+    void presetOptionsRequested(const QString& name);
     void gameAdded(const QString& id);
     void closeRequested();
     void effectsChanged();
@@ -310,6 +331,9 @@ signals:
 
 private:
     void edit(std::function<void(IniDoc&)> fn, bool immediate = false);
+    refrakt::panel::OptionCaps optionCaps() const;
+    std::set<std::string> presetEnabled(const QString& name, const IniDoc& preset,
+                                        const std::vector<std::string>& with = {}) const;
     void flush();
     void pollConfig();
     void pollStats();
@@ -349,6 +373,7 @@ private:
     ChainModel* chain_ = nullptr;
     QVariantList presets_;
     refrakt::panel::PresetAvailability presetAvail_;
+    bool retiredNoteShown_ = false;  // "Photoreal was merged into Bodycam" note, once per run
     QVariantList games_;
     bool gamesLoading_ = false;
     QString gamesError_;

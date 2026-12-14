@@ -58,6 +58,7 @@ endif
 
 dlss_enabled = false
 subdir('effects/dlss')
+subdir('effects/framewarp')
 
 dlss5_enabled = false
 if get_option('dlss5').allowed()

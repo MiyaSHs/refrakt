@@ -27,10 +27,17 @@ struct GuideImages {
   // valid for the evaluate call. nullptr = not passed.
   const float* worldToView = nullptr;
   const float* viewToClip = nullptr;
+  // "Bias current colour" mask (R > 0: trust the current frame there; dynamic pixels whose
+  // motion is not known). Passed to RR and SR. nullptr = none.
+  const NgxImage* biasMask = nullptr;
 };
 
 enum class FeatureKind { RayReconstruction, SuperSampling };
 const char* featureKindName(FeatureKind);
+// Reflex 2 Frame Warp: NGX feature 15 (NVSDK_NGX_Feature_Reserved15, "latewarp").
+inline constexpr int kNgxFeatureLatewarp = 15;
+// "Latewarp.Available=… init=… needsDriver=… minDriver=…" from the core's capability block.
+std::string latewarpCapabilitySummary();
 
 class DlaaFeature {
 public:

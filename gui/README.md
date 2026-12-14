@@ -17,7 +17,16 @@ technology choice are in `docs/ui-design.md`.
   lacks such as dlss_dlaa, are hidden until it is: the rule lives in the CLI,
   the panel reads `refrakt preset list --json --all` at start and after
   Update shaders / import / save; the active look stays listed and names
-  what is missing), Save/Delete,
+  what is missing), Save (always asks for a name, prefilled with your
+  look's name or "<Built-in> (custom)"; built-in names, None included, are
+  refused case-insensitively and never written; the name of one of your own
+  looks replaces it, same rules as `refrakt preset save NAME`)/Delete,
+  optional heavy parts (a preset's `[preset] optional` list, e.g. SSGI or
+  DLSS 5: choosing such a look opens a small non-blocking popup with one
+  checkbox per part, its cost at the current output resolution and, greyed,
+  the reason it is unavailable; "Don't ask again" and an **Options…** button
+  on the preset row to change it later; same choice as `refrakt preset apply
+  NAME --with/--without`),
   **Import ReShade preset…** (`refrakt preset import FILE --apply`),
   **Update shaders** (`refrakt shaders update`), the effect list (toggle,
   drag ≡ / press-and-hold to reorder, Alt+↑↓ or Enter on ≡ for the keyboard;
@@ -48,7 +57,8 @@ the system palette (dark/light).
 
 Config I/O is unchanged from v1: only `refrakt.ini` is edited (re-read,
 replay, atomic write; comments kept). Panel-only keys: `[panel] preset`
-(the look last chosen), `rows` (effects switched off but kept in the list),
+(the look last chosen), `options.<Preset>` (enabled optional parts, shared
+with the CLI) and `ask.<Preset>` (false = don't show the options popup), `rows` (effects switched off but kept in the list),
 `fps_cap`. Per-game mode/look live in `games.ini` (written by the CLI).
 
 Headless checks:

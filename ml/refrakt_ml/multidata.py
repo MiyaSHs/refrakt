@@ -151,6 +151,8 @@ GROUPS = {  # first match wins; scene_groups picks the first group NAMED IN THE 
     "synth": lambda r: r.get("source") == "synth",
     "studio": lambda r: r.get("source") == "synth" and r.get("scene") != "map",
     "maps": lambda r: r.get("source") == "synth" and r.get("scene") == "map",
+    # H onward (2026-12-14): no author weighting - one key for every studio-like synth frame, uniform over frames
+    "studio": lambda r: r.get("source") == "synth" and r.get("scene") != "map",
     "void": lambda r: r.get("scene") == "void",
     "hero": is_hero,
 }

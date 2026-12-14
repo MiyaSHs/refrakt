@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: MIT-0
+// Adapted from Photon (github.com/MiyaSHs/photon), src/proxy_shaderapi/shaders/outline_ps.hlsl
+// (TOON silhouette outlines), MIT-0. Changes: GLSL compute, refrakt's affine inverse depth instead of
+// D3D9 depth + inverse view-projection rows, line width scaled with the resolution, depth-uncertainty
+// fade (AI depth), line colour, HUD mask.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "include/refrakt_common.glsl"
+#include "include/refrakt_depth.glsl"
+
+// Ink outlines on silhouettes and creases, from the depth map only.
+// A pixel whose neighbours (w and 2w pixels out, 4 directions) are much farther than itself, relative to its
+// own distance, is on the near side of a silhouette and gets the line; a kink in the depth (second
+// difference at w) draws a crease line. Lines therefore sit on the object, never on the background.
+// p0 strength (line opacity), p1 threshold (relative distance jump that counts as an edge; the line
+// reaches full strength at twice it), p2 width (px at 1080p), p3 creases (0..1, 1 = Photon's weight),
+// p4..p6 line colour (sRGB), p7 respect HUD (0/1), p8 sky cutoff (inverse depth below = sky: no line on
+// it, and a sky neighbour counts as far), p9 scene depth ratio (pseudo distance mapping).
+// uSource is rebound to "depth.2" (R = depth uncertainty; black dummy = reliable): lines fade where the
+// depth is unsure (fences, hair, wires with AI depth), which is where false lines would appear.
+float distAt(vec2 uv, float F, float sky, float own)
+{
+    float d = textureLod(uDepth, uv, 0.0).r;
+    return d < sky ? own * 4.0 : rfx_view_z(d, F);
+}
+
+void main()
+{
+    ivec2 px; vec2 uv;
+    if (!rfx_coords(px, uv)) return;
+    vec4 src = imageLoad(uColor, px);
+    float strength = clamp(pc.p[0], 0.0, 1.0);
+    float sky = pc.p[8];
+    float invd = textureLod(uDepth, uv, 0.0).r;
+    if (strength <= 0.0 || invd < sky) return;
+    float F = max(pc.p[9], 1.001);
+    float dist = rfx_view_z(invd, F);
+    float w = max(pc.p[2], 0.25) * pc.size.y / 1080.0;
+    float edge = 0.0, crease = 0.0;
+    for (int k = 1; k <= 2; k++) {
+        vec2 ox = vec2(w * float(k) * pc.invSize.x, 0.0), oy = vec2(0.0, w * float(k) * pc.invSize.y);
+        float dx0 = distAt(uv + ox, F, sky, dist), dx1 = distAt(uv - ox, F, sky, dist);
+        float dy0 = distAt(uv + oy, F, sky, dist), dy1 = distAt(uv - oy, F, sky, dist);
+        edge = max(edge, (max(max(dx0, dx1), max(dy0, dy1)) - dist) / dist);   // only the near side draws
+        if (k == 1) crease = max(abs(dx0 + dx1 - 2.0 * dist), abs(dy0 + dy1 - 2.0 * dist)) / dist;
+    }
+    edge = max(edge, crease * 4.0 * clamp(pc.p[3], 0.0, 1.0));
+    float thr = max(pc.p[1], 1e-3);
+    float a = clamp((edge - thr) / thr, 0.0, 1.0) * strength;
+    a *= 1.0 - clamp(texture(uSource, uv).r, 0.0, 1.0);
+    if (pc.p[7] > 0.5) a *= 1.0 - clamp(texture(uHudMask, uv).r, 0.0, 1.0);
+    if (a < 0.004) return;
+    vec3 ink = rfx_srgb_to_linear(clamp(vec3(pc.p[4], pc.p[5], pc.p[6]), 0.0, 1.0));
+    rfx_store(px, rfx_from_linear(mix(rfx_to_linear(src.rgb), ink, a)), src.a);
+}

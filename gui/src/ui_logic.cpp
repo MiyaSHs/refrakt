@@ -52,6 +52,8 @@ const std::map<std::string, Known>& knownEffects() {
         {"ssao", {"Ambient occlusion (classic)", C::Lighting, "Older, cheaper contact shadows. Do not combine with Ambient occlusion.", false}},
         {"fog_depth", {"Distance haze", C::Lighting, "Adds atmospheric haze that grows with distance.", false}},
         {"tonemap", {"Tone mapping", C::Color, "Rolls off bright highlights like film instead of clipping them.", false}},
+        {"auto_exposure", {"Auto exposure", C::Color, "Eye adaptation: dark scenes open up, bright ones calm down, smoothly over time.", false}},
+        {"local_tonemap", {"Local tone mapping", C::Color, "High dynamic range look: lifts shadows, recovers highlights, keeps detail.", false}},
         {"color_grade", {"Colour grade", C::Color, "Contrast, saturation, vibrance and warmth.", false}},
         {"lut", {"Colour lookup (LUT)", C::Color, "Applies a colour lookup table for a fixed film or game look.", false}},
         {"sharpen", {"Sharpen", C::Detail, "Restores fine detail without bright halos (contrast-adaptive).", false}},
@@ -60,8 +62,11 @@ const std::map<std::string, Known>& knownEffects() {
         {"bloom", {"Glow", C::Lens, "Wide, multi-level glow around bright lights.", false}},
         {"dof", {"Depth of field", C::Lens, "Blurs what is far from the focus point, like a camera lens.", false}},
         {"vignette", {"Vignette", C::Lens, "Darkens the corners to draw the eye to the centre.", false}},
+        {"lens_distortion", {"Lens distortion", C::Lens, "Wide-angle barrel bulge with optional colour fringing at the edges.", false}},
         {"chromatic_aberration", {"Lens fringing", C::Lens, "Coloured edges towards the corners, like a cheap lens.", false}},
         {"film_grain", {"Film grain", C::Lens, "Fine animated grain; hides banding.", false}},
+        {"toon", {"Cartoon", C::Color, "Flat brightness bands, vivid colours and inked edges (from Photon).", false}},
+        {"outline", {"Ink outlines", C::Detail, "Comic-style lines around objects, from the depth map (from Photon).", false}},
         {"taa", {"Temporal anti-aliasing", C::Temporal, "Smooths jagged edges using previous frames.", false}},
         {"accumulate", {"Temporal accumulation", C::Temporal, "FSR2-style accumulation for a cleaner, stabler image.", false}},
         {"stabilize", {"Shimmer reduction", C::Temporal, "Calms flickering fine detail between frames.", false}},
@@ -438,6 +443,7 @@ GpuCaps mockGpuCaps(const std::string& vendorSpec) {
                           "path (~22 ms per frame); off by default, `systemctl --user enable --now refraktd` turns it on";
     }
     c.nvidiaReason = c.nvidia ? "NVIDIA driver (mock)" : "NVIDIA GPU required";
+    c.dlss5 = c.nvidia;
     return c;
 }
 

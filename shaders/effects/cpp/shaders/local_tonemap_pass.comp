@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MIT-0
+// Passes of the C++ "local_tonemap" effect (own implementation).
+// An edge-aware base layer of log2 luminance is built on a small pyramid:
+//   mode 0: frame -> L1, mean log2 luma of 2x2 (R = mean, G = base = mean)
+//   mode 1: Li -> Li+1 downsample (R = G = mean)
+//   mode 2: base of Li+1 -> Li, joint-bilateral upsample guided by Li's own
+//           mean (writes G of the destination, keeps R)
+//   mode 3: apply to the frame: joint-bilateral upsample of L1's base guided
+//           by the pixel's own log luma; base compressed around mid grey
+//           (shadows lifted, highlights pulled down), the detail on top kept
+//           or boosted, applied as a luma ratio (hue kept); soft shoulder so
+//           nothing that was below white clips.
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba16f) uniform image2D uDst;
+layout(set = 0, binding = 1) uniform sampler2D uSrc;
+layout(push_constant) uniform PC {
+    vec2 srcTexel;      // 1 / destination size (mode 0/1 tap offset)
+    uint mode;
+    float shadows;      // 0..1 share of the base range below mid grey removed
+    float highlights;   // 0..1 share of the base range above mid grey removed
+    float detail;       // detail gain - 1 (0 = keep)
+    float edge;         // range sigma in EV (bilateral)
+    float strength;     // final mix
+} pc;
+
+vec3 srgb_to_linear(vec3 c)
+{
+    c = max(c, vec3(0.0));
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
+}
+vec3 linear_to_srgb(vec3 c)
+{
+    c = max(c, vec3(0.0));
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
+}
+layout(constant_id = 100) const int kWorkingSpace = 0;
+const float PAPER_WHITE = 2.5375;   // 203 nits in scRGB
+const float HDR_PEAK = 1000.0 / 203.0;
+vec3 to_linear(vec3 c) { return kWorkingSpace == 1 ? max(c, vec3(0.0)) / PAPER_WHITE : srgb_to_linear(c); }
+vec3 from_linear(vec3 c) { return kWorkingSpace == 1 ? c * PAPER_WHITE : linear_to_srgb(c); }
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+const float LOG_MIN = -12.0;
+float logl(vec3 lin) { return max(log2(max(luma(lin), 1e-6)), LOG_MIN); }
+
+float tapLog(vec2 uv) { return logl(to_linear(textureLod(uSrc, uv, 0.0).rgb)); }
+
+// Joint bilateral 2x2 upsample of the coarse base (G) guided by `guide` vs the
+// coarse mean (R). Falls back to plain bilinear when every tap is rejected.
+float upBase(vec2 uv, float guide)
+{
+    ivec2 cs = textureSize(uSrc, 0);
+    vec2 p = uv * vec2(cs) - 0.5;
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = p - vec2(i0);
+    float inv2s2 = 1.0 / max(2.0 * pc.edge * pc.edge, 1e-3);
+    float sum = 0.0, wsum = 0.0, bil = 0.0;
+    for (int j = 0; j < 2; ++j)
+        for (int i = 0; i < 2; ++i) {
+            ivec2 q = clamp(i0 + ivec2(i, j), ivec2(0), cs - 1);
+            vec2 t = texelFetch(uSrc, q, 0).rg;
+            float ws = (i == 0 ? 1.0 - f.x : f.x) * (j == 0 ? 1.0 - f.y : f.y);
+            float d = guide - t.r;
+            float w = ws * exp(-d * d * inv2s2);
+            sum += w * t.g;
+            wsum += w;
+            bil += ws * t.g;
+        }
+    return wsum > 1e-4 ? sum / wsum : bil;
+}
+
+// Soft shoulder in linear light: identity below `knee`, approaches `top`.
+float shoulder(float x, float knee, float top)
+{
+    if (x <= knee) return x;
+    float r = top - knee;
+    return knee + r * (1.0 - exp(-(x - knee) / r));
+}
+
+void main()
+{
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(uDst);
+    if (any(greaterThanEqual(px, sz))) return;
+    vec2 uv = (vec2(px) + 0.5) / vec2(sz);
+    vec2 o = pc.srcTexel;
+    if (pc.mode == 0u) {
+        // 4 taps at +-half a destination texel: each bilinear tap averages 2x2
+        // source texels (colour, then log; close enough for a base layer).
+        float m = 0.25 * (tapLog(uv + vec2(-o.x, -o.y)) + tapLog(uv + vec2(o.x, -o.y)) +
+                          tapLog(uv + vec2(-o.x, o.y)) + tapLog(uv + vec2(o.x, o.y)));
+        imageStore(uDst, px, vec4(m, m, 0.0, 1.0));
+    } else if (pc.mode == 1u) {
+        float m = 0.25 * (textureLod(uSrc, uv + vec2(-o.x, -o.y), 0.0).r + textureLod(uSrc, uv + vec2(o.x, -o.y), 0.0).r +
+                          textureLod(uSrc, uv + vec2(-o.x, o.y), 0.0).r + textureLod(uSrc, uv + vec2(o.x, o.y), 0.0).r);
+        imageStore(uDst, px, vec4(m, m, 0.0, 1.0));
+    } else if (pc.mode == 2u) {
+        vec4 cur = imageLoad(uDst, px);
+        imageStore(uDst, px, vec4(cur.r, upBase(uv, cur.r), 0.0, 1.0));
+    } else {
+        vec4 c = imageLoad(uDst, px);
+        vec3 lin = to_linear(c.rgb);
+        float L = logl(lin);
+        float base = upBase(uv, L);
+        float detail = L - base;
+        // Mid grey anchor (linear 0.18): the base is pulled towards it.
+        const float MID = -2.4739;   // log2(0.18)
+        float db = base - MID;
+        float nb = MID + db * (db < 0.0 ? 1.0 - clamp(pc.shadows, 0.0, 0.9) : 1.0 - clamp(pc.highlights, 0.0, 0.9));
+        // Detail gain, faded out in near-black (noise) and soft-limited to
+        // +-1.5 EV so hard edges do not ring.
+        float g = 1.0 + pc.detail * smoothstep(-10.0, -7.0, L);
+        float nd = 1.5 * tanh(detail * g / 1.5);
+        float nL = nb + nd;
+        float ratio = clamp(exp2(nL - L), 0.125, 8.0);
+        vec3 outl = lin * ratio;
+        // Keep everything that was below white unclipped: shoulder on the max
+        // channel from 80% of white (HDR: of the peak), hue kept.
+        float top = kWorkingSpace == 1 ? HDR_PEAK : 1.0;
+        float mx = max(outl.r, max(outl.g, outl.b));
+        float srcMx = max(lin.r, max(lin.g, lin.b));
+        if (mx > 0.8 * top && mx > srcMx) {
+            float t = max(shoulder(mx, 0.8 * top, top), min(srcMx, top));
+            outl *= t / mx;
+        }
+        outl = mix(lin, outl, clamp(pc.strength, 0.0, 1.0));
+        vec3 outc = from_linear(outl);
+        outc = mix(outc, vec3(0.0), isnan(outc));
+        imageStore(uDst, px, vec4(clamp(outc, 0.0, kWorkingSpace == 1 ? 125.0 : 1.0), c.a));
+    }
+}

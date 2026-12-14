@@ -218,7 +218,7 @@
     },
     {
       "name": "fog_depth",
-      "help": "Adds haze that gets thicker with distance, using the depth map. Distances are relative to the current view (nearest to farthest thing on screen), so settings behave similarly in every game. Indoors the fog is automatically cut to a quarter and the sky rule is skipped.",
+      "help": "Adds haze that gets thicker with distance, using the depth map. Distances are relative to the current view (nearest to farthest thing on screen), so settings behave similarly in every game. Indoors the fog is automatically cut to a quarter and the sky rule is skipped. Height fog (Inject mode, Source games) lays the fog at a real world height instead.",
       "stage": "Scene",
       "shader": "fog_depth.comp",
       "needs": [
@@ -248,7 +248,7 @@
           "max": 8,
           "label": "Density",
           "desc": "How thick the fog gets at the farthest point; higher = denser haze.",
-          "help": "At the far end of the scene the fog reaches 1 - e^-density of Max opacity: 1 = 63%, 2 = 86%, 4 = 98%. 0 turns distance fog off (sky fog still applies). Good range 0.5 to 4.",
+          "help": "At the far end of the scene the fog reaches 1 - e^-density of Max opacity: 1 = 63%, 2 = 86%, 4 = 98%. 0 turns distance fog off (sky fog still applies). Good range 0.5 to 4. With Height fog on: the same amount per 100 m walked through the fog layer.",
           "group": "Strength"
         },
         {
@@ -355,6 +355,41 @@
           "help": "The AI depth has no real units, so this guesses how much farther the far end is than the near end. Low values (2 to 10) spread fog evenly; high values (100+) leave the middle clear and fog only the far distance. In small rooms the effect uses the smaller ratio it detects itself.",
           "unit": "x",
           "group": "Advanced"
+        },
+        {
+          "name": "height_fog",
+          "type": "Bool",
+          "def": 0,
+          "min": 0,
+          "max": 1,
+          "label": "Height fog",
+          "desc": "Fog that lies low in the world and thins out higher up (Inject mode, games whose camera refrakt knows).",
+          "help": "Uses the game's own camera and depth (Source games such as GMod and TF2 in Inject mode) to place fog at a real world height. Density then means fog per 100 m inside the fog layer. Where the camera is not known (Overlay mode, other games) the normal distance fog is used instead.",
+          "group": "Look"
+        },
+        {
+          "name": "fog_height",
+          "type": "Float",
+          "def": 0,
+          "min": -500,
+          "max": 500,
+          "label": "Fog height",
+          "desc": "World height (metres) below which the fog is at full density (height fog only).",
+          "help": "Measured from the map's origin, not from you, so the fog stays put while you walk and jump. Each map has its own ground level: lower it until the fog settles in valleys and on the floor.",
+          "unit": "m",
+          "group": "Look"
+        },
+        {
+          "name": "height_falloff",
+          "type": "Float",
+          "def": 20,
+          "min": 0.5,
+          "max": 200,
+          "label": "Fog thinning",
+          "desc": "Metres above the fog height over which the fog thins to about a third (height fog only).",
+          "help": "Small values give a sharp fog layer with clear air above it; large values a soft haze that fades slowly with height.",
+          "unit": "m",
+          "group": "Look"
         }
       ],
       "importance": 20,
@@ -581,7 +616,9 @@
       "after": [
         "taa",
         "bloom",
-        "bloom_lite"
+        "bloom_lite",
+        "auto_exposure",
+        "local_tonemap"
       ],
       "resolutionScale": 1.0,
       "workgroup": [
@@ -606,14 +643,15 @@
           "type": "Int",
           "def": 0,
           "min": 0,
-          "max": 1,
+          "max": 2,
           "label": "Curve",
           "desc": "Which film curve to use.",
-          "help": "0 = ACES (punchy, the classic cinema look), 1 = AgX-like (softer, keeps colours more natural in bright areas). AgX contrast only applies to 1.",
+          "help": "0 = ACES (punchy, the classic cinema look), 1 = AgX-like (softer, keeps colours more natural in bright areas), 2 = neutral roll-off (leaves everything below a knee untouched and only compresses the brightest part, hue kept; for a high-dynamic-range camera look). AgX contrast only applies to 1.",
           "group": "Look",
           "choices": [
             "ACES",
-            "AgX-like"
+            "AgX-like",
+            "Neutral roll-off"
           ]
         },
         {
@@ -624,7 +662,7 @@
           "max": 8,
           "label": "White scale",
           "desc": "How hard highlights are compressed; higher = brighter mid-tones and a softer top end.",
-          "help": "Stretches the input into the curve while keeping full white at white. Near 1 is subtle; 3 and above flattens highlights noticeably.",
+          "help": "Stretches the input into the curve while keeping full white at white. Near 1 is subtle; 3 and above flattens highlights noticeably. With the neutral roll-off (2) it is the input level that reaches full white: 1.25 compresses the top 25%, 1.5 the top half.",
           "unit": "x",
           "group": "Look"
         },
@@ -667,7 +705,9 @@
       "after": [
         "tonemap",
         "bloom",
-        "bloom_lite"
+        "bloom_lite",
+        "auto_exposure",
+        "local_tonemap"
       ],
       "resolutionScale": 1.0,
       "workgroup": [
@@ -794,7 +834,9 @@
       "after": [
         "taa",
         "color_grade",
-        "lut"
+        "lut",
+        "auto_exposure",
+        "local_tonemap"
       ],
       "resolutionScale": 1.0,
       "workgroup": [
@@ -908,7 +950,9 @@
         "taa",
         "tonemap",
         "color_grade",
-        "lut"
+        "lut",
+        "auto_exposure",
+        "local_tonemap"
       ],
       "resolutionScale": 1.0,
       "workgroup": [
@@ -1254,6 +1298,299 @@
         }
       ],
       "importance": 10
+    },
+    {
+      "name": "outline",
+      "help": "Comic-style ink lines around objects, drawn from the depth map: a line wherever a near object meets something much farther away, plus optional lines on sharp folds and corners. Lines sit on the object, never on the background. Works best with the game's real depth (Inject mode); with AI depth the lines fade where the depth is unsure. Adapted from Photon's toon outlines.",
+      "stage": "Scene",
+      "shader": "outline.comp",
+      "needs": [
+        "depth"
+      ],
+      "optionalNeeds": {
+        "hud_mask": "respect_hud"
+      },
+      "before": [
+        "fog_depth",
+        "dof"
+      ],
+      "after": [
+        "ssao",
+        "refrakt_gtao",
+        "refrakt_ssgi",
+        "refrakt_ssr"
+      ],
+      "resolutionScale": 1.0,
+      "workgroup": [
+        8,
+        8
+      ],
+      "inputCopy": false,
+      "params": [
+        {
+          "name": "strength",
+          "type": "Float",
+          "def": 0.9,
+          "min": 0,
+          "max": 1,
+          "label": "Line strength",
+          "desc": "How dark and solid the lines are; 0% = off.",
+          "help": "Opacity of the line colour over the picture where an edge is clearly found. 90% is close to solid ink.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Strength"
+        },
+        {
+          "name": "threshold",
+          "type": "Float",
+          "def": 0.04,
+          "min": 0.005,
+          "max": 0.5,
+          "label": "Edge threshold",
+          "desc": "How big a jump in distance counts as an outline; lower = more lines.",
+          "help": "Relative distance step to a neighbour: 4% means the neighbour is 4% farther away than this pixel. The line reaches full strength at twice this value. Raise it if floors or walls get stray lines.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Look"
+        },
+        {
+          "name": "width",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0.5,
+          "max": 4,
+          "label": "Line width",
+          "desc": "Line thickness in pixels at 1080p; scales with the resolution.",
+          "help": "The edge is searched 1x and 2x this distance away, so lines are about twice this wide.",
+          "unit": "px",
+          "group": "Look"
+        },
+        {
+          "name": "creases",
+          "type": "Float",
+          "def": 0.5,
+          "min": 0,
+          "max": 1,
+          "label": "Fold lines",
+          "desc": "Also draw lines on sharp folds and corners, not only on outlines.",
+          "help": "Uses the bend of the depth (second difference). 100% is the original Photon weight; with AI depth keep it low, as its depth is bumpy.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Look"
+        },
+        {
+          "name": "color_r",
+          "type": "Float",
+          "def": 0.0,
+          "min": 0,
+          "max": 1,
+          "label": "Line red",
+          "desc": "Red part of the line colour (0 to 1).",
+          "group": "Look"
+        },
+        {
+          "name": "color_g",
+          "type": "Float",
+          "def": 0.0,
+          "min": 0,
+          "max": 1,
+          "label": "Line green",
+          "desc": "Green part of the line colour (0 to 1).",
+          "group": "Look"
+        },
+        {
+          "name": "color_b",
+          "type": "Float",
+          "def": 0.0,
+          "min": 0,
+          "max": 1,
+          "label": "Line blue",
+          "desc": "Blue part of the line colour (0 to 1).",
+          "group": "Look"
+        },
+        {
+          "name": "respect_hud",
+          "type": "Bool",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Skip HUD",
+          "desc": "Keep lines off HUD elements such as health bars and minimaps.",
+          "help": "Uses the HUD detector, which only learns the HUD while the scene moves, so on a still screen it may not catch it yet.",
+          "group": "Inputs"
+        },
+        {
+          "name": "sky_cutoff",
+          "type": "Float",
+          "def": 0.01,
+          "min": 0,
+          "max": 0.2,
+          "label": "Sky cutoff",
+          "desc": "Anything farther than this counts as sky: no lines on it.",
+          "help": "Measured in the depth map's 0..100% scale where 100% = nearest and 0% = farthest. Objects against the sky still get their outline.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Advanced"
+        },
+        {
+          "name": "depth_ratio",
+          "type": "Float",
+          "def": 20,
+          "min": 2,
+          "max": 1000,
+          "label": "Scene depth ratio",
+          "desc": "How deep the scene is assumed to be (far / near).",
+          "help": "The AI depth has no real units, so this guesses how much farther the far end is than the near end. Higher values find more outlines in the distance.",
+          "unit": "x",
+          "group": "Advanced"
+        }
+      ],
+      "importance": 80,
+      "bindings": {
+        "uSource": "depth.2"
+      }
+    },
+    {
+      "name": "toon",
+      "help": "Cartoon look: smooths fine noise, snaps brightness into a few flat bands (finer in the darks, so night scenes keep their shapes) while keeping the colours, makes colours more vivid and inks strong edges of the picture. Needs no depth. Combine with Outline for comic-style object lines. Adapted from Photon's cartoon texture pack.",
+      "stage": "FinalLook",
+      "shader": "toon.comp",
+      "needs": [],
+      "optionalNeeds": {
+        "hud_mask": "respect_hud"
+      },
+      "before": [
+        "sharpen",
+        "clarity",
+        "chromatic_aberration",
+        "vignette",
+        "film_grain",
+        "lens_distortion"
+      ],
+      "after": [
+        "taa",
+        "tonemap",
+        "color_grade",
+        "lut",
+        "bloom",
+        "bloom_lite"
+      ],
+      "resolutionScale": 1.0,
+      "workgroup": [
+        8,
+        8
+      ],
+      "inputCopy": true,
+      "params": [
+        {
+          "name": "bands",
+          "type": "Float",
+          "def": 4,
+          "min": 2,
+          "max": 8,
+          "label": "Brightness bands",
+          "desc": "How many flat brightness levels the picture is reduced to.",
+          "help": "Fewer bands = stronger cartoon look; 4 to 6 keeps faces readable. Colours (hue) are kept, only brightness is stepped.",
+          "group": "Look"
+        },
+        {
+          "name": "softness",
+          "type": "Float",
+          "def": 0.3,
+          "min": 0,
+          "max": 1,
+          "label": "Band softness",
+          "desc": "Blends each step between bands; 0 = hard steps.",
+          "help": "Share of a band used to blend into the next one. Some softness stops gradients (sky, smooth walls) from flickering between two levels while the camera moves.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Look"
+        },
+        {
+          "name": "saturation",
+          "type": "Float",
+          "def": 0.35,
+          "min": 0,
+          "max": 1,
+          "label": "Colour boost",
+          "desc": "Makes colours more vivid; 0 = unchanged.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Look"
+        },
+        {
+          "name": "ink",
+          "type": "Float",
+          "def": 0.7,
+          "min": 0,
+          "max": 1,
+          "label": "Ink strength",
+          "desc": "How dark strong edges of the picture are inked; 0 = no ink.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Strength"
+        },
+        {
+          "name": "ink_threshold",
+          "type": "Float",
+          "def": 0.25,
+          "min": 0.05,
+          "max": 1,
+          "label": "Ink threshold",
+          "desc": "How strong an edge must be to get ink; lower = more lines.",
+          "help": "Brightness change across 3 pixels (Sobel); full ink at twice this value. Raise it if textures get busy with ink.",
+          "group": "Look"
+        },
+        {
+          "name": "smoothing",
+          "type": "Float",
+          "def": 0.5,
+          "min": 0,
+          "max": 1,
+          "label": "Smoothing",
+          "desc": "Softens fine texture before banding; 0 = keep all detail.",
+          "help": "Share of a 3x3 average mixed in; removes speckles that would otherwise jump between bands.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Look"
+        },
+        {
+          "name": "strength",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0,
+          "max": 1,
+          "label": "Strength",
+          "desc": "Mix between the original picture (0%) and the full cartoon look.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Strength"
+        },
+        {
+          "name": "respect_hud",
+          "type": "Bool",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Skip HUD",
+          "desc": "Leave HUD elements as they are.",
+          "help": "Uses the HUD detector, which only learns the HUD while the scene moves, so on a still screen it may not catch it yet.",
+          "group": "Inputs"
+        },
+        {
+          "name": "ink_width",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0.5,
+          "max": 3,
+          "label": "Ink width",
+          "desc": "Width of the inked edges in pixels at 1080p.",
+          "help": "Also the size of the smoothing area. Scales with the resolution.",
+          "unit": "px",
+          "group": "Advanced"
+        }
+      ],
+      "importance": 80
     },
     {
       "name": "debug_depth",
@@ -2180,6 +2517,225 @@
       ]
     },
     {
+      "name": "auto_exposure",
+      "help": "Eye adaptation like a camera's auto exposure: dark scenes are brightened and bright scenes darkened a little, smoothly over time. Highlights are never pushed into clipping. No depth needed; works in post and injector mode.",
+      "stage": "FinalLook",
+      "native": true,
+      "shader": "",
+      "needs": [],
+      "before": [
+        "local_tonemap",
+        "tonemap",
+        "color_grade",
+        "lut",
+        "clarity",
+        "sharpen"
+      ],
+      "after": [
+        "taa",
+        "bloom",
+        "bloom_lite"
+      ],
+      "resolutionScale": 1.0,
+      "importance": 45,
+      "params": [
+        {
+          "name": "strength",
+          "type": "Float",
+          "def": 0.5,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Strength",
+          "desc": "How much of the full correction is applied; 0% = off, 100% = every scene to the target brightness.",
+          "help": "The game already exposes its picture, so a partial correction (30-60%) looks natural: dark rooms open up a bit, bright exteriors calm down. Limited by the two EV settings.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Strength"
+        },
+        {
+          "name": "key",
+          "type": "Float",
+          "def": 0.18,
+          "min": 0.05,
+          "max": 0.5,
+          "label": "Target brightness",
+          "desc": "Average brightness the exposure aims for (linear light, 0.18 = mid grey).",
+          "help": "Higher brightens every scene, lower darkens. The average is measured centre-weighted over the whole frame.",
+          "group": "Look"
+        },
+        {
+          "name": "min_ev",
+          "type": "Float",
+          "def": -1.0,
+          "min": -4.0,
+          "max": 0.0,
+          "label": "Darken at most",
+          "desc": "Largest darkening in stops (EV) for very bright scenes.",
+          "unit": "EV",
+          "group": "Look"
+        },
+        {
+          "name": "max_ev",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0.0,
+          "max": 4.0,
+          "label": "Brighten at most",
+          "desc": "Largest brightening in stops (EV) for very dark scenes.",
+          "help": "Brightening never clips: values close to white roll off softly instead.",
+          "unit": "EV",
+          "group": "Look"
+        },
+        {
+          "name": "compensation",
+          "type": "Float",
+          "def": 0.0,
+          "min": -2.0,
+          "max": 2.0,
+          "label": "Compensation",
+          "desc": "Fixed exposure offset added on top, in stops (EV).",
+          "unit": "EV",
+          "group": "Look"
+        },
+        {
+          "name": "speed_bright",
+          "type": "Float",
+          "def": 0.4,
+          "min": 0.0,
+          "max": 10.0,
+          "label": "Adapt to bright",
+          "desc": "Seconds to adjust when the scene gets brighter (walking outside).",
+          "help": "Time constant of the adaptation: after this time about two thirds of the change is done. 0 = instant.",
+          "unit": "s",
+          "group": "Advanced"
+        },
+        {
+          "name": "speed_dark",
+          "type": "Float",
+          "def": 1.2,
+          "min": 0.0,
+          "max": 10.0,
+          "label": "Adapt to dark",
+          "desc": "Seconds to adjust when the scene gets darker (walking inside).",
+          "help": "Eyes and cameras adapt to darkness more slowly than to light. 0 = instant.",
+          "unit": "s",
+          "group": "Advanced"
+        },
+        {
+          "name": "centre",
+          "type": "Float",
+          "def": 0.5,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Centre weighting",
+          "desc": "How much more the centre of the screen counts when measuring brightness.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Advanced"
+        }
+      ]
+    },
+    {
+      "name": "local_tonemap",
+      "help": "Local tone mapping for a high-dynamic-range camera look: opens up dark areas and brings bright areas back without flattening the picture, while keeping (or boosting) local detail. Edge-aware, so bright windows or skies get no dark halos. No depth needed; works in post and injector mode.",
+      "stage": "FinalLook",
+      "native": true,
+      "shader": "",
+      "needs": [],
+      "before": [
+        "tonemap",
+        "color_grade",
+        "lut",
+        "clarity",
+        "sharpen"
+      ],
+      "after": [
+        "taa",
+        "bloom",
+        "bloom_lite",
+        "auto_exposure"
+      ],
+      "resolutionScale": 1.0,
+      "importance": 45,
+      "params": [
+        {
+          "name": "shadows",
+          "type": "Float",
+          "def": 0.35,
+          "min": 0.0,
+          "max": 0.9,
+          "label": "Lift shadows",
+          "desc": "How much dark regions are brought up towards mid grey; detail inside them is kept.",
+          "help": "Works on the smooth large-scale brightness only, so textures in the shadows keep their contrast. Too high looks like an HDR photo.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Strength"
+        },
+        {
+          "name": "highlights",
+          "type": "Float",
+          "def": 0.25,
+          "min": 0.0,
+          "max": 0.9,
+          "label": "Recover highlights",
+          "desc": "How much bright regions are brought down towards mid grey, showing more detail in them.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Strength"
+        },
+        {
+          "name": "detail",
+          "type": "Float",
+          "def": 0.3,
+          "min": -0.5,
+          "max": 1.5,
+          "label": "Local detail",
+          "desc": "Extra contrast for detail smaller than the radius; 0 = keep, negative = softer.",
+          "help": "Soft-limited to 1.5 stops per pixel and faded out in near-black areas so noise is not amplified.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Strength"
+        },
+        {
+          "name": "radius",
+          "type": "Float",
+          "def": 0.06,
+          "min": 0.01,
+          "max": 0.25,
+          "label": "Radius",
+          "desc": "Size of the regions that are evened out, as a share of the screen height.",
+          "help": "Larger = broader, more natural lighting changes; smaller = more local, closer to a clarity effect. Changes in steps (one pyramid level per doubling).",
+          "unit": "%",
+          "scale": 100,
+          "group": "Look"
+        },
+        {
+          "name": "edge",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0.2,
+          "max": 4.0,
+          "label": "Edge protection",
+          "desc": "Brightness difference (in stops) treated as an edge that is not blurred across.",
+          "help": "Lower keeps hard edges (window frames, skylines) cleaner but can look blotchy; higher is smoother but may show soft halos.",
+          "unit": "EV",
+          "group": "Advanced"
+        },
+        {
+          "name": "strength",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Strength",
+          "desc": "Blend between the original (0%) and the result (100%).",
+          "unit": "%",
+          "scale": 100,
+          "group": "Strength"
+        }
+      ]
+    },
+    {
       "name": "lut",
       "help": "Recolours the image with a 3D colour lookup table (.cube file), the format photo and video editors use for looks. Put .cube files in ~/.config/refrakt/luts (or the folder named by REFRAKT_LUT_DIR).",
       "stage": "FinalLook",
@@ -2605,6 +3161,17 @@
           "desc": "A model answer older than this (since its frame was captured) is no longer shown",
           "help": "Answers normally arrive 130-190 ms after their frame at 60 fps, so values below about 200 ms show little or nothing. Higher keeps the look on screen longer when the helper is slow, at the risk of an older edit on still parts.",
           "unit": "ms",
+          "group": "Advanced"
+        },
+        {
+          "name": "helper",
+          "type": "Int",
+          "def": 0,
+          "min": 0,
+          "max": 2,
+          "label": "Helper",
+          "desc": "Which NGX helper runs the model: 0 auto, 1 refrakt (refrakt-ngx-helper), 2 external (dlssnr-helper)",
+          "help": "auto prefers refrakt's own helper once it can run DLSS 5 and keeps the external dlssnr-helper until then (today auto = external). refrakt's helper cannot create the DLSS 5 feature yet, see docs/ngx-helper.md.",
           "group": "Advanced"
         }
       ]

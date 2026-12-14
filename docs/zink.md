@@ -53,6 +53,23 @@ for a session. Order of precedence: option > env > games.ini > `auto`.
 
   The check result is cached in `~/.cache/refrakt/zink-check.json`, keyed on the `zink_dri.so`
   file, the Vulkan ICD JSONs and the NVIDIA driver version. The first check takes about 0.8 s.
+- **Native when the layer has nothing to do**: under `auto`, a verified game runs on the native
+  OpenGL driver when refrakt is disabled (`general.enabled = false`) or the chain is empty (the
+  game's `profiles/<id>.ini` chain wins over `refrakt.ini`'s, as in the layer). Zink costs frame
+  time and only pays off when the layer has effects to run. Effects switched on later in that
+  run won't apply, so the launcher prints a note. `gl_backend = zink` (or `--gl-backend zink`)
+  always keeps Zink, and `inject --record` needs the layer, so it keeps Zink too.
+- **A newer Mesa for Zink games only**: `refrakt config set zink.mesa_dir <dir>` (or
+  `REFRAKT_ZINK_MESA=<dir>`) points the game at the libraries of an extracted Mesa package: it
+  gets `LD_LIBRARY_PATH=<dir>` and `LIBGL_DRIVERS_PATH=<dir>/dri`, and the desktop keeps the
+  system Mesa. `tools/zink/fetch-mesa-dev.sh [mesa-git]` downloads the package from the
+  configured pacman repos (CachyOS has `mesa-git`), checks its signature with `pacman-key`,
+  extracts `usr/lib` to `~/.local/share/refrakt/mesa-dev/<version>/` and prints the directory.
+  refrakt never downloads Mesa by itself. This fails open: when the directory lacks
+  `libGLX_mesa.so.0`, `libEGL_mesa.so.0` or `dri/zink_dri.so`, or when its Zink doesn't start
+  (the same renderer check, cached in `zink-check-custom.json`), the launcher warns and uses the
+  system Mesa. Flatpak games never get it, because the path is on the host. See "Performance"
+  for why this exists.
 - `refrakt games list --json`: OpenGL games get `inject_supported: true` only when Zink will
   be used. New fields: `gl_backend` (the setting) and `gl_backend_effective`. `inject_note`
   explains the choice. Overlay (post) mode is unchanged: gamescope sees GL games' frames anyway.
@@ -106,7 +123,10 @@ The GPU was shared with a training job at 77-86 % utilisation, so absolute numbe
 - Minecraft (fps from an `LD_PRELOAD` counter on `glXSwapBuffers` resolved through `dlsym`, the
   same for all three; MangoHud's GL hook loads into Java but never sees GLFW's swaps):
   - Zink costs about 3.4 ms per frame here: 1.70 ms (native) vs 5.10 ms (Zink). That is
-    about a third of native fps in this light, CPU/driver-bound scene.
+    about a third of native fps in this light, CPU/driver-bound scene. **Superseded** by
+    "Performance" below: with a fixed start state and interleaved runs, the cost is about
+    0.15 ms. The 3.4 ms came from one run per variant on a busy machine while the world was
+    still generating.
   - The refrakt layer adds nothing measurable on top (Zink + layer 4.71 ms, within run-to-run
     noise).
   - GPU time of the depth provider is 0.093 ms and debug_depth 0.012 ms (`stats.json`).
@@ -125,6 +145,113 @@ How Minecraft was tested:
   `accounts.json` were not touched.
 - The world is a new one: the scratch copy got a minimal old-format `level.dat` (seed 12345,
   creative), which Minecraft upgrades and generates on first load.
+
+## Performance (2026-12-14, zink-perf agent)
+
+Goal: Zink should run as fast as the native NVIDIA OpenGL driver. Setup: Minecraft 1.21.1 Fabric
+(Sodium) at 1280x720, the scratch instance and world from "Results", hidden `kwin_wayland
+--virtual`, muted, under the game lock. Mesa 26.3.1, NVIDIA 620.85.02, RTX 5060 Ti.
+
+How it was measured:
+- **Same start state every run.** The world folder is restored from a snapshot before each
+  launch, so the time of day, the weather and the player position are the same. The world is
+  fully generated. The earlier runs continued the saved world, which changed between runs.
+- **Interleaved runs.** Each round runs every variant once and rotates the order per round.
+  Each run lasts 100 s, and frames are counted from 40 to 85 s (`glXSwapBuffers` counter).
+- **Shared machine.** The game runs at `nice 19` (project rule), while a training job (GPU
+  10-60 % SM, about 1.3 cores at nice -4) and other agents' jobs (machine CPU 35-95 %) ran at
+  the same time. Raw frame times varied ±40 % for the same variant. So, per run, the other
+  processes' GPU SM % (`nvidia-smi pmon`) and the machine CPU % (`/proc/stat`) were logged.
+  Frame time was fitted as variant + a·GPU load + b·CPU load (least squares, shared slopes),
+  and is reported at the median load. Residual sd 0.08 ms (round 3) and 0.17 ms (round 2, GPU
+  load only), so differences under about 0.1 ms are noise.
+
+| Variant (Mesa 26.3.1 unless noted) | Round 2 (3 runs each), ms | Round 3 (3-4 runs each), ms | vs native |
+|---|---|---|---|
+| Native NVIDIA GL | 0.57 (1768 fps) | 0.61 (1630 fps) | — |
+| Zink, launcher default | 0.71 (1408 fps) | 0.77 (1299 fps) | +0.14-0.16 ms (−20 % fps) |
+| Zink + `ZINK_DESCRIPTORS=lazy` | 0.65 | | noise |
+| Zink + `ZINK_DEBUG=noreorder` | 0.70 | | noise |
+| Zink + `mesa_glthread=false` | 0.68 | | noise |
+| Zink, implicit Vulkan layers off (`DLSSNR_DISABLE=1 NODEVICE_SELECT=1`) | 0.76 | | noise |
+| Zink + refrakt layer (empty chain, depth capture on) | 0.98 | 0.72 | +0-0.25 ms, noisy |
+| **Zink on Mesa 27.0.0-devel** (`mesa-git` 7866a3d4e5, CachyOS) | **0.50 (1999 fps)** | **0.53 (1890 fps)** | **−0.07 ms (+13-16 % fps)** |
+| Mesa 27-devel + refrakt layer (empty chain) | 0.59 | 0.51 | about native |
+
+Round 1 (before the world snapshot; 3 runs each, raw means): native 1619 fps, Zink 1065,
+`mesa_glthread=true` 1334, `ZINK_DESCRIPTORS=db` 1017, `lazy` 1435, Zink + layer 1402,
+Mesa 27-devel 1938. That round also tested `ZINK_DESCRIPTORS=db` and `mesa_glthread=true`;
+neither stood out of the noise.
+
+What this shows:
+- **The gap is about 0.15 ms per frame, not 3.4 ms.** The 3.4 ms figure ("Results") came from
+  single runs on a busy GPU while the world was still generating. Zink on Mesa 26.3.1 gives
+  about 80 % of native fps in this CPU-bound scene (1300-1400 vs 1630-1770 fps).
+- **No environment variable helps on Mesa 26.3.1.** None of the variants moved the frame time
+  by more than the noise, so the launcher sets no tuning variables. Notes on each:
+  - **glthread is already on.** Zink enables it by default: the profile shows Mesa's `gl0`
+    glthread worker without `mesa_glthread` set. So `mesa_glthread=true` changes nothing.
+    `mesa_glthread=false` was not slower here either.
+  - **Descriptor mode.** `db` (descriptor buffer) and `lazy` were within the noise of `auto`.
+  - **`ZINK_DEBUG` flags.** `noreorder` (no command reordering) was within the noise. The
+    other flags (`norp`, `nobgc`, `noshobj`, ...) are debug switches without a performance
+    rationale on this driver and were not tried.
+  - **Implicit Vulkan layers.** Every Vulkan app loads them, and native GL doesn't. Here that is
+    `VK_LAYER_NV_dlssnr` (dlss5all, always on, "inert unless armed") and
+    `VK_LAYER_MESA_device_select`. Turning both off made no difference: dlssnr showed up in 1
+    thread stack across all 40 profile snapshots.
+  - **vblank / present mode.** Minecraft has VSync off, so it requests swap interval 0, and Zink
+    presents immediately. `vblank_mode=0` is only needed for apps that force VSync. The
+    launcher doesn't set it, because it would override the player's VSync choice. Under
+    gamescope (overlay mode) Zink is never used: gamescope sees the GL frames directly.
+  - **EGL vendor order vs GLX.** Minecraft (GLFW on X11/XWayland) uses GLX. The process doesn't
+    load `libEGL` at all (checked in `/proc/<pid>/maps`), so the EGL vendor list costs nothing.
+    `libGLX_nvidia` and `libnvidia-glcore` are loaded anyway, by the NVIDIA Vulkan ICD.
+- **Mesa 27.0.0-devel (CachyOS `mesa-git`) closes the gap, and is a little faster than
+  native** in both rounds: 0.50-0.53 ms vs native 0.57-0.61 ms. The profile shows the same
+  thread layout (render thread, `gl0` glthread, `gdrv0` threaded context, `zfq0` flush queue),
+  but the render thread's CPU use drops from 78 % (26.3.1) to 50 % of a core. Most of what
+  Zink 26.3.1 spends is CPU time on the app side. The package was only extracted into the
+  agent's scratch folder and loaded with `LD_LIBRARY_PATH` / `LIBGL_DRIVERS_PATH`, not
+  installed. Its renderer string was `Mesa 27.0.0-devel (git-7866a3d4e5)` (Minecraft log).
+  A debug_depth run on it looked right: the picture matched native, and the layer found the
+  main depth (X8D24, bottom-up FBO), flipped it upright and lined it up with the picture
+  (dump `zp/dump27/0000_f40000/processed.png` in the agent's scratch folder, not in git). To
+  use it for Zink games only, see "A newer Mesa for Zink games only" under "Launcher".
+- **The refrakt layer's own cost is small.** The draw hooks (`vkCmdDrawMultiEXT` and the rest)
+  cost two thread-local cached lookups and a few adds per call. Zink records few Vulkan draw
+  calls per frame for Minecraft, because Sodium's draws become multi-draws (the layer logged 7
+  draws in the main pass). So counting costs far below 0.01 ms. Most of what the layer costs in injector mode is the per-frame depth copy.
+  It runs even with an empty chain, and costs about +0.0-0.1 ms on Mesa 27 and up to
+  +0.25 ms (noisy) on 26.3.1. The launcher now avoids it: with an empty chain, `auto` runs
+  native GL.
+- **Profile** (eu-stack, 40 snapshots plus per-thread CPU over 15 s, without symbols for
+  `libgallium` / `libnvidia-glcore`):
+  - Native: the render thread uses 81 % of a core, about 35 % of its samples in
+    `libnvidia-glcore` and 29 % waiting in `glXSwapBuffers` (`drmSyncobjTimelineWait`). The
+    whole process uses 113 %.
+  - Zink 26.3.1: the render thread uses 78 %, plus `gl0` 22 %, `zfq0` 21 % and `gdrv0` 14 %
+    (process 181 %). Over 40 % of the render thread's samples are a futex wait inside
+    `glXSwapBuffers`, where the app thread waits for the glthread / threaded-context / flush
+    pipeline at the swap.
+  - So Zink 26.3.1 spends more total CPU per frame than native, spread over four threads. On a
+    machine with free cores that hides well. Here the game ran at nice 19 next to a CPU-heavy
+    job, and the extra threads competed for CPU, which also explains why Zink was more
+    sensitive to load than native.
+- **GPU contention:** sharing the GPU with training costs Zink more than native (fitted GPU
+  slope 0.9-1.5 ms per 100 % of other SM load, while the native runs barely moved). Zink submits
+  and waits for fences on the Vulkan queue at every swap, so it pays the time-slice wait every
+  frame. Always interleave Zink A/B runs when the GPU is shared.
+
+What is left, and what would close it:
+- On the system Mesa 26.3.1 the gap is about 0.15 ms/frame (−20 % fps in a 1600 fps scene;
+  negligible at 60-240 fps, where a frame takes 4-16 ms). No environment variable closes it.
+- The newer Mesa closes it today. Use `tools/zink/fetch-mesa-dev.sh` with `zink.mesa_dir`, or
+  wait for the Mesa 27 release to reach the system package. Installing `mesa-git` system-wide
+  would also replace the desktop's `libgbm` / EGL. That wasn't done and needs the user's go.
+- With effects off, the launcher no longer pays anything: `auto` runs native GL.
+- Not done: a symbol-level profile (needs `perf` or debug symbols for this Mesa build), a
+  quiet-machine run, and other GL games (only Minecraft and glxgears are verified).
 
 ### Not tested / breakages / limits
 

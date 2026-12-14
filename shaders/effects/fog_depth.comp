@@ -3,6 +3,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "include/refrakt_common.glsl"
 #include "include/refrakt_depth.glsl"
+#include "include/refrakt_camera.glsl"
 
 // Depth fog for affine inverse depth (uDepth.r: 1 near .. 0 far, per-frame
 // normalised; see include/refrakt_depth.glsl). Distance is the pseudo
@@ -13,12 +14,67 @@
 // p2..p4 fog colour (sRGB), p5 max opacity, p6 sky fog (opacity where
 // inverse depth < p8), p7 respect HUD mask (0/1), p8 sky cutoff,
 // p9 scene depth ratio far/near (higher = fog concentrates in the distance).
+// Height fog (p10 on, injector with the engine camera only, include/refrakt_camera.glsl):
+// p11 fog height (world height in metres), p12 falloff (metres above it where
+// the fog thins by e), density p0 = optical depth per 100 m inside the fog.
+// Falls back to the distance fog below when the camera is unknown.
+
+// Exponential height fog, integrated exactly along the view ray (density 1
+// below the fog height, exp(-h / falloff) above it). Density profile adapted
+// from Photon's fog (github.com/MiyaSHs/photon, MIT-0: fog_ps.hlsl
+// density_at, heightfog pack); Photon ray-marches it, here it is closed form.
+// G = antiderivative of the density over height h (metres above the fog height).
+float heightFogG(float h, float k)
+{
+    return h <= 0.0 ? h : k * (1.0 - exp(-h / k));
+}
+// Optical length (metres of full-density fog) from height h0 to h1 over a path of length L (metres).
+float heightFogOptical(float h0, float h1, float L, float k)
+{
+    float dh = h1 - h0;
+    if (abs(dh) < 1e-3 * max(L, 1.0)) {
+        float hm = 0.5 * (h0 + h1);
+        return L * (hm <= 0.0 ? 1.0 : exp(-hm / k));
+    }
+    return L * (heightFogG(h1, k) - heightFogG(h0, k)) / dh;
+}
+
+// Fog opacity (before max opacity / HUD) from the engine camera; false = camera unknown.
+bool heightFog(vec2 uv, float invd, out float f)
+{
+    f = 0.0;
+    if (pc.p[10] < 0.5 || !rfx_cam_world()) return false;
+    float zdev = rfx_cam_device_z(invd);
+    bool sky = rfx_cam_is_far(zdev) || invd < pc.p[8];
+    float upm = max(uCam.eye.w, 1e-3);  // world units per metre
+    vec3 eye = uCam.eye.xyz;
+    vec3 up = uCam.up.xyz;
+    // the sky: the ray through 2 km of air
+    vec3 p = sky ? eye + rfx_cam_ray(uv) * (2000.0 * upm) : rfx_cam_world_pos_z(uv, zdev);
+    float L = length(p - eye) / upm;
+    float k = max(pc.p[12], 0.1);
+    float h0 = dot(eye, up) / upm - pc.p[11];
+    float h1 = dot(p, up) / upm - pc.p[11];
+    float od = max(pc.p[0], 0.0) * heightFogOptical(h0, h1, L, k) / 100.0;
+    f = 1.0 - exp(-max(od, 0.0));
+    if (sky) f = min(f, clamp(pc.p[6], 0.0, 1.0));
+    return true;
+}
+
 void main()
 {
     ivec2 px; vec2 uv;
     if (!rfx_coords(px, uv)) return;
     vec4 src = imageLoad(uColor, px);
     float invd = texture(uDepth, uv).r;
+    float hf;
+    if (heightFog(uv, invd, hf)) {
+        hf *= clamp(pc.p[5], 0.0, 1.0);
+        if (pc.p[7] > 0.5) hf *= 1.0 - texture(uHudMask, uv).r;
+        vec3 fogLinH = rfx_srgb_to_linear(vec3(pc.p[2], pc.p[3], pc.p[4]));
+        rfx_store(px, rfx_from_linear(mix(rfx_to_linear(src.rgb), fogLinH, hf)), src.a);
+        return;
+    }
     const bool skyDepth = invd < pc.p[8];  // the pixel's own depth decides sky, never the pulls below
     // Scene scale (depth.2 G = 1 / estimated scene far/near; 0 = far content in
     // view, unknown, or engine depth). `inter` = refraktd sees a closed scene

@@ -6,8 +6,10 @@
 // Filmic re-tonemap of the frame. SDR: maps to 0..1 display. HDR (linear scRGB):
 // the curve maps scene light to 0..rfx_peak() (paper white-relative), so the
 // result fits the display's peak instead of being clipped to SDR.
-// p0 exposure (EV), p1 mode (0 = ACES fit, 1 = AgX-like), p2 white scale
-// (how far the input range is stretched into the curve), p3 strength (mix),
+// p0 exposure (EV), p1 mode (0 = ACES fit, 1 = AgX-like, 2 = neutral
+// highlight roll-off), p2 white scale (how far the input range is stretched
+// into the curve; mode 2: the input level that reaches full white), p3
+// strength (mix),
 // p4 AgX-like contrast. SDR: the toe is faded out below mid grey (shadows
 // kept, see main()).
 vec3 aces_fit(vec3 x)
@@ -50,7 +52,19 @@ void main()
     vec3 lin = rfx_to_linear(src.rgb) * exp2(pc.p[0]) / peak;
     float w = max(pc.p[2], 0.05);
     vec3 y;  // linear 0..1 (of peak)
-    if (pc.p[1] < 0.5) {
+    if (pc.p[1] > 1.5) {
+        // Neutral roll-off for a high-dynamic-range look: identity up to a knee,
+        // then a C1 quadratic ease that reaches white at `w` (knee = 2 - w).
+        // Applied to the largest channel and scaled back (hue and saturation
+        // kept, no per-channel skew): hot highlights keep their detail instead
+        // of clipping flat.
+        float wq = clamp(w, 1.05, 1.8);
+        float k = 2.0 - wq;
+        float m = max(lin.r, max(lin.g, lin.b));
+        float t = clamp((m - k) / (wq - k), 0.0, 1.0);
+        float ym = m <= k ? m : k + (1.0 - k) * (1.0 - (1.0 - t) * (1.0 - t));
+        y = m > 1e-6 ? lin * (ym / m) : lin;
+    } else if (pc.p[1] < 0.5) {
         // The fit is steep at the bottom: at the default white scale 1.5 an
         // unscaled input lifted mid grey 0.18 -> 0.46 (washed-out SDR frames).
         // w / 3 keeps 0.18 ~ 0.18 at the default; larger w still brightens.

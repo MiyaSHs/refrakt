@@ -290,6 +290,13 @@ void Backend::setLatency(int choice, int capFps, int leadUs, bool smooth) {
     edit([ls](IniDoc& d) { writeLatency(d, ls); });
 }
 
+void Backend::setFpsTarget(bool on, int fps) {
+    FpsTargetSetting t;
+    t.on = on;
+    t.fps = std::clamp(fps, 10, 1000);
+    edit([t](IniDoc& d) { writeFpsTarget(d, t); });
+}
+
 void Backend::setUpscale(const QString& filter, const QString& scale) {
     const std::string f = filter.toStdString(), s = scale.toStdString();
     edit([f, s](IniDoc& d) {
@@ -817,9 +824,10 @@ QString Backend::formatValue(double v, double step) const { return qs(refrakt::p
 
 static std::string presetText(const std::string& name) {
     std::string t;
-    if (readFile(presetsDir() + "/" + name + ".ini", &t)) return t;
+    // built-ins first, as loadAnyPreset: a user file never shadows one
     for (const auto& d : systemPresetsDirs())
         if (readFile(d + "/" + name + ".ini", &t)) return t;
+    if (readFile(presetsDir() + "/" + name + ".ini", &t)) return t;
     return {};
 }
 
@@ -854,15 +862,22 @@ void Backend::refreshPresetAvailability() {
 void Backend::refreshPresets() {
     QVariantList out;
     const auto user = listPresets();
-    const std::string current = doc_.get("panel", "preset", "");
+    const std::string current = ss(currentPreset());
+    const std::string stored = doc_.get("panel", "preset", "");
+    // (after the CLI availability answer: by then the window listens for toasts)
+    if (!retiredNoteShown_ && presetAvail_.known && current != stored) {
+        retiredNoteShown_ = true;
+        emit toast(QStringLiteral("The %1 look was merged into %2.").arg(qs(stored), qs(current)), false);
+    }
     for (const auto& n : listAllPresets()) {
         if (!presetVisible(presetAvail_, n, current)) continue;
         PresetSummary s = summarizePreset(presetText(n));
-        bool isUser = std::find(user.begin(), user.end(), n) != user.end();
         bool shipped = false;
         for (const auto& d : systemPresetsDirs())
             if (loadPreset(n, d)) shipped = true;
-        bool isDebug = n == "Debug";
+        // a user file under a built-in's name is ignored: built-ins are read-only
+        bool isUser = !shipped && std::find(user.begin(), user.end(), n) != user.end();
+        bool isDebug = hiddenPreset(n);
         out << QVariantMap{{"name", qs(n)},
                            {"user", isUser},
                            {"shipped", shipped},
@@ -886,15 +901,26 @@ QVariantMap Backend::presetInfo(const QString& name) const {
     return {};
 }
 
-QString Backend::currentPreset() const { return qs(doc_.get("panel", "preset", "")); }
+QString Backend::currentPreset() const {
+    // A merged built-in (Photoreal, Realism, ...) shows as its replacement,
+    // unless the user has an own preset of that name. The config is not edited:
+    // the chain stays as it was until a look is chosen ("modified" until then).
+    const std::string n = doc_.get("panel", "preset", "");
+    const std::string t = retiredPresetTarget(n);
+    if (!t.empty()) {
+        const auto user = listPresets();
+        if (std::find(user.begin(), user.end(), n) == user.end()) return qs(t);
+    }
+    return qs(n);
+}
 
 bool Backend::presetModified() const {
     const QString cur = currentPreset();
     if (cur.isEmpty()) return false;
     auto p = loadAnyPreset(ss(cur));
     if (!p) return false;
-    auto norm = [](const std::string& c) { return splitList(c); };
-    if (norm(p->get("general", "chain", "")) != norm(doc_.get("general", "chain", ""))) return true;
+    if (refrakt::panel::presetChain(*p, presetEnabled(cur, *p)) != splitList(doc_.get("general", "chain", "")))
+        return true;
     for (const auto& sec : p->sections())
         if (sec.rfind("effect.", 0) == 0)
             for (const auto& k : p->keys(sec))
@@ -906,7 +932,87 @@ bool Backend::presetModified() const {
     return false;
 }
 
-void Backend::applyPreset(const QString& name) {
+refrakt::panel::OptionCaps Backend::optionCaps() const {
+    refrakt::panel::OptionCaps c;
+    if (!caps_.known) return c;  // unknown: everything offered
+    // AI depth on this GPU, or the game's own depth in Inject mode
+    c.depth = caps_.aiDepth || panelMode() == QLatin1String("inject");
+    c.nvidia = caps_.nvidia;
+    c.dlss5 = caps_.nvidia && caps_.dlss5;
+    return c;
+}
+
+std::set<std::string> Backend::presetEnabled(const QString& name, const IniDoc& preset,
+                                             const std::vector<std::string>& with) const {
+    return refrakt::panel::enabledOptions(refrakt::panel::presetOptions(preset),
+                                          doc_.get("panel", "options." + ss(name)), optionCaps(), with);
+}
+
+QVariantList Backend::presetOptions(const QString& name) const {
+    QVariantList out;
+    auto p = loadAnyPreset(ss(name));
+    if (!p) return out;
+    const auto opts = refrakt::panel::presetOptions(*p);
+    const auto on = presetEnabled(name, *p);
+    const int h = live_ && stats_.height > 0 ? stats_.height : 0;
+    for (const auto& o : opts) {
+        const std::string why = refrakt::panel::optionUnavailableReason(o, optionCaps());
+        const double ms = refrakt::panel::costForHeight(o.costs, h);
+        out << QVariantMap{{"id", qs(o.id)},
+                           {"label", qs(o.label)},
+                           {"cost", ms < 0 ? QString() : QStringLiteral("\u2248%1 ms").arg(ms, 0, 'g', 3)},
+                           {"costMs", ms},
+                           {"available", why.empty()},
+                           {"reason", qs(why)},
+                           {"enabled", on.count(o.id) > 0}};
+    }
+    return out;
+}
+
+bool Backend::presetAsk(const QString& name) const { return doc_.getBool("panel", "ask." + ss(name), true); }
+
+void Backend::setPresetOptions(const QString& name, const QStringList& enabled, bool dontAsk) {
+    auto p = loadAnyPreset(ss(name));
+    if (!p) return;
+    const std::string n = ss(name);
+    std::string list;
+    for (const auto& e : enabled) list += (list.empty() ? "" : ", ") + ss(e);
+    const bool current = currentPreset() == name;
+    IniDoc preset = *p;
+    edit([preset, n, list, dontAsk, current](IniDoc& d) {
+        d.set("panel", "options." + n, list);
+        if (dontAsk)
+            d.set("panel", "ask." + n, "false");
+        else
+            d.remove("panel", "ask." + n);
+        if (!current) return;
+        // only the chain changes: tweaks to the look's settings stay
+        std::set<std::string> on;
+        for (const auto& e : splitList(list)) on.insert(e);
+        std::string v;
+        for (const auto& e : refrakt::panel::presetChain(preset, on)) {
+            v += (v.empty() ? "" : ", ") + e;
+            const std::string sec = "effect." + e;
+            if (!d.hasSection(sec))
+                for (const auto& k : preset.keys(sec)) d.set(sec, k, *preset.get(sec, k));
+        }
+        d.set("general", "chain", v);
+    }, true);
+    if (current) rebuildChain();
+}
+
+void Backend::applyPreset(const QString& requested) {
+    // A merged look (Cinematic-GI, Realism-DLSS5) is its base look with that part on.
+    QString name = requested;
+    std::vector<std::string> with;
+    const std::string target = retiredPresetTarget(ss(requested));
+    if (!target.empty()) {
+        const auto user = listPresets();
+        if (std::find(user.begin(), user.end(), ss(requested)) == user.end()) {
+            name = qs(target);
+            with = refrakt::panel::retiredPresetOptions(ss(requested));
+        }
+    }
     auto p = loadAnyPreset(ss(name));
     if (!p) {
         emit toast(QStringLiteral("Could not read the preset \"%1\".").arg(name), true);
@@ -914,8 +1020,16 @@ void Backend::applyPreset(const QString& name) {
     }
     IniDoc preset = *p;
     std::string n = ss(name);
-    edit([preset, n](IniDoc& d) {
-        refrakt::panel::applyPreset(d, preset);
+    const auto opts = refrakt::panel::presetOptions(preset);
+    const bool hasOptions = !opts.empty();
+    const std::set<std::string> on = presetEnabled(name, preset, with);
+    std::string remember;
+    for (const auto& o : opts)
+        if (on.count(o.id)) remember += (remember.empty() ? "" : ", ") + o.id;
+    const bool rememberIt = !with.empty();
+    edit([preset, n, on, remember, rememberIt](IniDoc& d) {
+        refrakt::panel::applyPreset(d, preset, on);
+        if (rememberIt) d.set("panel", "options." + n, remember);
         // Choosing a look means "show me this look": effects on. Switching them
         // off afterwards (status strip) stays off until the next look is chosen.
         d.set("general", "enabled", "true");
@@ -924,16 +1038,29 @@ void Backend::applyPreset(const QString& name) {
     }, true);
     rebuildChain();
     emit toast(QStringLiteral("Look: %1").arg(name), false);
+    if (hasOptions && presetAsk(name)) emit presetOptionsRequested(name);
+}
+
+QVariantMap Backend::checkSaveName(const QString& name) const {
+    const SaveCheck c = refrakt::panel::checkSaveName(ss(name), listPresets(), builtinPresets());
+    return {{"ok", c.ok}, {"overwrite", c.overwrite}, {"message", qs(c.message)}};
+}
+
+QString Backend::defaultSaveName() const {
+    const std::string cur = ss(currentPreset());
+    return qs(refrakt::panel::defaultSaveName(cur, !builtinMatch(cur, builtinPresets()).empty()));
 }
 
 bool Backend::savePreset(const QString& name) {
     flush();
     QString n = name.trimmed();
-    if (!validPresetName(ss(n))) {
-        emit toast(QStringLiteral("Use letters, digits, spaces, _ - or . for the name."), true);
+    const auto builtins = builtinPresets();
+    const SaveCheck c = refrakt::panel::checkSaveName(ss(n), listPresets(), builtins);
+    if (!c.ok) {  // the dialog already shows why; built-ins are never written
+        emit toast(c.message.empty() ? QStringLiteral("Type a name for the look.") : qs(c.message), true);
         return false;
     }
-    if (!refrakt::panel::savePreset(doc_, ss(n))) {
+    if (!saveUserPreset(doc_, ss(n), builtins)) {
         emit toast(QStringLiteral("Could not write the preset to %1.").arg(presetsDirQ()), true);
         return false;
     }
@@ -941,20 +1068,13 @@ bool Backend::savePreset(const QString& name) {
     edit([nn](IniDoc& d) { d.set("panel", "preset", nn); }, true);
     refreshPresets();
     refreshPresetAvailability();
-    emit toast(QStringLiteral("Saved as \"%1\"").arg(n), false);
+    emit toast(c.overwrite ? QStringLiteral("Replaced \"%1\"").arg(qs(c.existing))
+                           : QStringLiteral("Saved as \"%1\"").arg(n), false);
     return true;
 }
 
-void Backend::resetPresetToDefault(const QString& name) {
-    if (!presetInfo(name).value("shipped").toBool()) return;
-    refrakt::panel::deletePreset(ss(name));
-    refreshPresets();
-    applyPreset(name);
-    emit toast(QStringLiteral("“%1” is back to the shipped version").arg(name), false);
-}
-
 void Backend::deletePreset(const QString& name) {
-    if (!refrakt::panel::deletePreset(ss(name))) {
+    if (!builtinMatch(ss(name), builtinPresets()).empty() || !refrakt::panel::deletePreset(ss(name))) {
         emit toast(QStringLiteral("Built-in looks cannot be deleted."), true);
         return;
     }
@@ -1405,7 +1525,10 @@ void Backend::refreshGpu() {
     // a mocked `refraktd --providers` too: the CLI (same environment) evaluates both
     if (gpuOverride_.isEmpty() && qEnvironmentVariableIsSet("REFRAKT_PROVIDERS_JSON")) mock.clear();
     if (!mock.isEmpty()) {
-        apply(mockGpuCaps(ss(mock.trimmed().toLower())));
+        GpuCaps c = mockGpuCaps(ss(mock.trimmed().toLower()));
+        const QString rt = qEnvironmentVariable("REFRAKT_DLSS5_RUNTIME");  // same mock as the CLI
+        if (c.dlss5 && !rt.isNull()) c.dlss5 = !(rt.trimmed().isEmpty() || rt.trimmed() == QLatin1String("0"));
+        apply(c);
         return;
     }
     runCli({QStringLiteral("gpu"), QStringLiteral("--json")}, [this, apply](int code, const QByteArray& out, const QByteArray&) {
@@ -1422,6 +1545,8 @@ void Backend::refreshGpu() {
             c.aiDepthExperimental = o.value(QStringLiteral("ai_depth_experimental")).toBool(false);
             c.aiDepthMs = o.value(QStringLiteral("ai_depth_ms")).toDouble(0);
             c.nvidiaReason = ss(o.value(QStringLiteral("nvidia_reason")).toString());
+            c.dlss5 = o.value(QStringLiteral("dlss5")).toBool(true);
+            c.dlss5Reason = ss(o.value(QStringLiteral("dlss5_reason")).toString());
         }
         apply(c);
     }, 15000);

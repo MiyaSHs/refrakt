@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: MIT-0
+// dlss_dlaa: "bias current colour" mask for NGX (1 = trust this frame, little history).
+// Input: the motion provider's confidence (motion.2). With engine-reproject motion
+// (injector, Source) it is 1 where the camera reprojection explains the pixel and the
+// optical-flow fallback's confidence (or 0) on dynamic pixels (characters, props,
+// viewmodel, disocclusions): those pixels get the mask, so DLSS does not drag their
+// history along vectors that may be wrong. Same pipeline layout as dlss_normals.comp
+// (binding 2 unused).
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D tConf;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D oBias;
+layout(set = 0, binding = 2) uniform sampler2D tUnused;
+
+layout(push_constant) uniform Push {
+  vec2 size;
+  float threshold;  // confidence below this -> bias 1
+  float strength;   // mask value written (0..1)
+  float pad0, pad1, pad2;
+} pc;
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(p, ivec2(pc.size)))) return;
+  vec2 uv = (vec2(p) + 0.5) / pc.size;
+  float c = textureLod(tConf, uv, 0.0).r;
+  float b = c < pc.threshold ? pc.strength : 0.0;
+  imageStore(oBias, p, vec4(b, 0.0, 0.0, 0.0));
+}

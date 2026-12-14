@@ -32,6 +32,23 @@ LatencySettings readLatency(const IniDoc& d)
     return s;
 }
 
+FpsTargetSetting readFpsTarget(const IniDoc& d)
+{
+    FpsTargetSetting s;
+    const std::string v = d.get("general", "fps_target", "0");
+    const int fps = v == "off" || v == "false" ? 0 : std::max(0, toInt(v, 0));
+    s.on = fps > 0;
+    s.fps = std::clamp(fps > 0 ? fps : toInt(d.get("panel", "fps_target", "60"), 60), 10, 1000);
+    return s;
+}
+
+void writeFpsTarget(IniDoc& d, const FpsTargetSetting& s)
+{
+    const int fps = std::clamp(s.fps, 10, 1000);
+    d.set("general", "fps_target", s.on ? std::to_string(fps) : std::string("0"));
+    d.set("panel", "fps_target", std::to_string(fps));
+}
+
 void writeLatency(IniDoc& d, const LatencySettings& s)
 {
     const int cap = std::clamp(s.capFps, 1, 1000);

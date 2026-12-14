@@ -56,6 +56,19 @@ Item {
 
     function openPicker() { openGroup("ReShade effects", true); rk.listReshadeEffects() }
     function openSave() { saveDialog.open() }
+    // Optional heavy parts of a look ([preset] optional): non-blocking popup,
+    // opened after choosing such a look (unless "Don't ask again") or by Options….
+    function openOptions(name) {
+        optionsPopup.preset = name
+        optionsPopup.rows = rk.presetOptions(name)
+        dontAsk.checked = !rk.presetAsk(name)
+        if (optionsPopup.rows.length > 0) optionsPopup.open()
+    }
+    property bool quietApply: false   // Discard changes: no popup
+    Connections {
+        target: rk
+        function onPresetOptionsRequested(name) { if (!look.quietApply) look.openOptions(name) }
+    }
     function expandFirst() {
         for (const e of rk.enabledEffects)
             if (e.hasParams) { selected = e.name; return }
@@ -74,7 +87,8 @@ Item {
         onAccepted: rk.importReshade(selectedFile.toString())
     }
 
-    // Save: overwrite the current look or save as a new one.
+    // Save: always asks for a name. Built-in looks are read-only (refused,
+    // Save off); the name of one of your own looks replaces it.
     Dialog {
         id: saveDialog
         title: "Save this look"
@@ -82,54 +96,137 @@ Item {
         parent: Overlay.overlay
         anchors.centerIn: parent
         width: Math.min(parent ? parent.width - 2 * Theme.s6 : 420, 440)
-        property bool asNew: rk.currentPreset === ""
-        readonly property bool shipped: look.cur.shipped === true
+        readonly property var check: rk.checkSaveName(nameField.text)
         onOpened: {
-            asNew = rk.currentPreset === ""
-            nameField.text = rk.currentPreset !== "" ? rk.currentPreset + " custom" : ""
+            nameField.text = rk.defaultSaveName()
+            nameField.forceActiveFocus()
+            nameField.selectAll()
         }
         footer: DialogButtonBox {
             Button {
-                text: saveDialog.asNew ? "Save as new" : "Overwrite"
+                objectName: "saveLookButton"
+                text: saveDialog.check.overwrite ? "Replace" : "Save"
                 highlighted: true
-                enabled: !saveDialog.asNew || nameField.text.trim() !== ""
+                enabled: saveDialog.check.ok === true
                 DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
             }
             Button { text: "Cancel"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole }
         }
-        onAccepted: rk.savePreset(asNew ? nameField.text : rk.currentPreset)
+        onAccepted: rk.savePreset(nameField.text)
         ColumnLayout {
             anchors.fill: parent
             spacing: Theme.s2
-            RadioButton {
-                visible: rk.currentPreset !== ""
-                checked: !saveDialog.asNew
-                text: "Overwrite “" + rk.currentPreset + "”"
-                onClicked: saveDialog.asNew = false
-            }
-            Label {
-                visible: rk.currentPreset !== "" && saveDialog.shipped
-                Layout.fillWidth: true
-                Layout.leftMargin: 32
-                wrapMode: Text.WordWrap
-                color: Theme.subtext
-                font.pointSize: Theme.fCaption
-                text: "“" + rk.currentPreset + "” ships with refrakt: your version is saved as your own copy under the same name. "
-                      + "“Reset to default” brings the shipped one back."
-            }
-            RadioButton {
-                checked: saveDialog.asNew
-                text: "Save as new…"
-                onClicked: { saveDialog.asNew = true; nameField.forceActiveFocus(); nameField.selectAll() }
-            }
             TextField {
                 id: nameField
+                objectName: "saveLookName"
                 Layout.fillWidth: true
-                Layout.leftMargin: 32
-                enabled: saveDialog.asNew
-                placeholderText: "Name of the new look"
-                onAccepted: if (text.trim() !== "") saveDialog.accept()
-                Accessible.name: "Name of the new look"
+                placeholderText: "Name of the look"
+                onAccepted: if (saveDialog.check.ok === true) saveDialog.accept()
+                Accessible.name: "Name of the look"
+            }
+            Label {
+                objectName: "saveLookNote"
+                visible: text !== ""
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                color: saveDialog.check.ok === true ? Theme.subtext : Theme.warn
+                font.pointSize: Theme.fCaption
+                text: saveDialog.check.message || ""
+            }
+        }
+    }
+    Popup {
+        id: optionsPopup
+        property string preset: ""
+        property var rows: []
+        modal: false
+        focus: true
+        closePolicy: Popup.CloseOnEscape
+        parent: Overlay.overlay
+        x: Math.round((parent.width - width) / 2)
+        y: Theme.s6 * 3
+        width: Math.min(parent ? parent.width - 2 * Theme.s4 : 440, 460)
+        padding: Theme.s4
+        background: Rectangle {
+            color: Theme.card
+            radius: 8
+            border.color: Qt.rgba(Theme.subtext.r, Theme.subtext.g, Theme.subtext.b, 0.35)
+        }
+        function apply() {
+            const on = []
+            for (let i = 0; i < optRepeater.count; ++i) {
+                const cb = optRepeater.itemAt(i)
+                if (cb && cb.checked) on.push(rows[i].id)
+            }
+            rk.setPresetOptions(preset, on, dontAsk.checked)
+        }
+        ColumnLayout {
+            objectName: "presetOptionsPopup"
+            anchors.left: parent.left
+            anchors.right: parent.right
+            spacing: Theme.s2
+            Label {
+                text: optionsPopup.preset + ": optional parts"
+                font.bold: true
+                font.pointSize: Theme.fTitle
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+            }
+            Label {
+                text: "Heavier extras of this look. They cost frame time; switch on what your GPU has room for."
+                color: Theme.subtext
+                font.pointSize: Theme.fCaption
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+            Repeater {
+                id: optRepeater
+                model: optionsPopup.rows
+                delegate: ColumnLayout {
+                    id: optRow
+                    required property var modelData
+                    property alias checked: optBox.checked
+                    Layout.fillWidth: true
+                    spacing: 0
+                    CheckBox {
+                        id: optBox
+                        objectName: "presetOption_" + optRow.modelData.id
+                        Layout.fillWidth: true
+                        enabled: optRow.modelData.available
+                        checked: optRow.modelData.enabled && optRow.modelData.available
+                        text: optRow.modelData.label + " (HEAVY" +
+                              (optRow.modelData.cost !== "" ? ", " + optRow.modelData.cost : "") + ")"
+                        onToggled: optionsPopup.apply()
+                        Accessible.description: optRow.modelData.reason
+                    }
+                    Label {
+                        visible: !optRow.modelData.available
+                        text: optRow.modelData.reason
+                        color: Theme.warn
+                        font.pointSize: Theme.fCaption
+                        leftPadding: optBox.indicator ? optBox.indicator.width + optBox.spacing + optBox.leftPadding : Theme.s6
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                    }
+                }
+            }
+            CheckBox {
+                id: dontAsk
+                objectName: "presetOptionsDontAsk"
+                Layout.fillWidth: true
+                text: "Don't ask again for " + optionsPopup.preset
+                onToggled: optionsPopup.apply()
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    text: "Change later with Options… next to the look."
+                    color: Theme.subtext
+                    font.pointSize: Theme.fCaption
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+                Button { text: "Done"; highlighted: true; onClicked: optionsPopup.close() }
             }
         }
     }
@@ -353,7 +450,6 @@ Item {
                     Layout.fillWidth: true
                     Label { text: "Look"; font.pointSize: Theme.fTitle; font.bold: true; Layout.fillWidth: true }
                     Chip { visible: rk.presetModified; text: "modified"; tint: Theme.warn; strong: true }
-                    Chip { visible: look.cur.user === true && look.cur.shipped === true && !rk.presetModified; text: "your version"; tint: Theme.accent }
                 }
                 PresetPicker {
                     Layout.fillWidth: true
@@ -364,24 +460,24 @@ Item {
                     Layout.fillWidth: true
                     spacing: Theme.s2
                     Button {
-                        text: rk.presetModified ? "Save…" : "Save as…"
+                        text: "Save…"
                         icon.name: "document-save"
                         highlighted: rk.presetModified
                         onClicked: saveDialog.open()
                     }
                     Button {
-                        text: "Reset to default"
-                        icon.name: "edit-undo"
-                        visible: look.cur.user === true && look.cur.shipped === true
-                        onClicked: rk.resetPresetToDefault(rk.currentPreset)
-                        ToolTip.visible: hovered
-                        ToolTip.text: "Drop your copy and go back to the look shipped with refrakt"
-                    }
-                    Button {
                         text: "Discard changes"
                         flat: true
                         visible: rk.presetModified
-                        onClicked: rk.applyPreset(rk.currentPreset)
+                        onClicked: { look.quietApply = true; rk.applyPreset(rk.currentPreset); look.quietApply = false }
+                    }
+                    Button {
+                        objectName: "presetOptionsButton"
+                        text: "Options…"
+                        icon.name: "configure"
+                        flat: true
+                        visible: { rk.presets; rk.gpu; return rk.presetOptions(rk.currentPreset).length > 0 }
+                        onClicked: look.openOptions(rk.currentPreset)
                     }
                     Button {
                         text: "Delete"

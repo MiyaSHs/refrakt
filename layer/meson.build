@@ -14,7 +14,7 @@ layer_cpp_args = meson.get_compiler('cpp').get_supported_arguments(
 
 # ---- pure logic (also unit tested without core) --------------------------
 layer_logic = static_library('refrakt_layer_logic', 'src/logic.cpp', 'src/inj_logic.cpp', 'src/hdr.cpp', 'src/cam_logic.cpp',
-  'src/engine_profile.cpp', 'src/engine_rules.cpp',
+  'src/jitter_logic.cpp', 'src/engine_profile.cpp', 'src/engine_rules.cpp',
   include_directories : refrakt_core_inc,
   dependencies : vulkan_dep, pic : true, cpp_args : layer_cpp_args)
 
@@ -33,6 +33,10 @@ if get_option('tests')
       include_directories : include_directories('src'), cpp_args : layer_cpp_args))
   test('layer_cam_logic',
     executable('test_cam_logic', 'tests/test_cam_logic.cpp',
+      link_with : layer_logic, dependencies : vulkan_dep,
+      include_directories : include_directories('src'), cpp_args : layer_cpp_args))
+  test('layer_jitter_logic',
+    executable('test_jitter_logic', 'tests/test_jitter_logic.cpp',
       link_with : layer_logic, dependencies : vulkan_dep,
       include_directories : include_directories('src'), cpp_args : layer_cpp_args))
   test('layer_hdr',

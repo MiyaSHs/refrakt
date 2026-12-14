@@ -230,7 +230,8 @@ static void collectItems(QQuickItem* it, QList<QQuickItem*>* out) {
     }
 }
 
-static int checkTexts(QQuickWindow* win, QQuickItem* root, const QString& where) {
+// allowPathElide: file paths shown with ElideMiddle (Settings > Files) are elided on purpose.
+static int checkTexts(QQuickWindow* win, QQuickItem* root, const QString& where, bool allowPathElide = false) {
     int bad = 0;
     const qreal winW = win->width();
     QList<QQuickItem*> all;
@@ -240,6 +241,7 @@ static int checkTexts(QQuickWindow* win, QQuickItem* root, const QString& where)
         const QString text = it->property("text").toString();
         if (text.trimmed().isEmpty() || it->width() <= 0) continue;
         QString why;
+        if (allowPathElide && it->property("elide").toInt() == 2 /* Text.ElideMiddle */) continue;
         if (it->property("truncated").toBool()) why = QStringLiteral("elided/truncated");
         const int wrap = it->property("wrapMode").toInt();
         if (why.isEmpty() && wrap == 0 && it->implicitWidth() > it->width() + 1.5) why = QStringLiteral("wider than its box");
@@ -565,6 +567,12 @@ int main(int argc, char** argv) {
                 QQuickItem* it = win->contentItem()->findChild<QQuickItem*>(n);
                 if (!it && win->contentItem()->parentItem()) it = win->findChild<QQuickItem*>(n);
                 if (!it) it = win->findChild<QQuickItem*>(n);
+                if (!it) {  // Repeater delegates are only in the visual tree
+                    QList<QQuickItem*> all;
+                    collectItems(win->contentItem(), &all);
+                    for (QQuickItem* c : all)
+                        if (c->objectName() == n && (!it || (c->isVisible() && !it->isVisible()))) it = c;
+                }
                 const bool vis = it && it->isVisible();
                 QTextStream(stdout) << "item " << n << ": " << (it ? (vis ? "shown" : "hidden") : "missing") << '\n';
                 if (!it || vis != want) {
@@ -580,7 +588,15 @@ int main(int argc, char** argv) {
                 win->show();
                 spin(300);
             }
-            const int bad = checkAllEffectTexts(win);
+            // --page settings: the Settings page's own texts (latency, fps target, ...)
+            int bad = 0;
+            if (cli.value(page) == QLatin1String("settings")) {
+                QQuickItem* sp = win->findChild<QQuickItem*>(QStringLiteral("settingsPage"));
+                bad = sp ? checkTexts(win, sp, QStringLiteral("settings"), true) : 1;
+                if (!sp) QTextStream(stderr) << "text check: settingsPage not found\n";
+            } else {
+                bad = checkAllEffectTexts(win);
+            }
             QTextStream(stdout) << "text check: " << bad << " problem(s)\n";
             if (bad > 0 && rc == 0) rc = 4;
         }

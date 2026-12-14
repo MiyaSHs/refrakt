@@ -134,6 +134,9 @@ GPU timings (`timing.json`). Built with `-Dscreenspace=enabled`.
         --effect refrakt_gtao --out DIR [--param k=v ...] [--ai-depth PAT | --engine-depth PAT] \
         [--flow PAT] [--res WxH] [--repeat N] [--save-from K] [--rgb] [--no-save]
 
+Shader-only effects from effects.json (e.g. `outline`, `toon`) also run: set
+`REFRAKT_EFFECTS_DIR=<build>/shaders/effects`.
+
 `{id}` in PAT is the frame stem; `--ai-depth` feeds the depth provider's file
 mode (needs `[depth] enabled = true` in the config), `--engine-depth` uploads an
 R32F `depth` image. Metrics: `tools/visual-qa/ao_quality.py` (static: noise,

@@ -4,6 +4,7 @@
 
 #include <refrakt/config.h>
 #include <refrakt/effect.h>
+#include <refrakt/fps_target.h>
 #include <refrakt/governor.h>
 
 #include <atomic>
@@ -153,6 +154,9 @@ public:
     // Frame-time governor status for stats.json ("" when the governor is off).
     std::string governorJson() const;
     const Governor& governor() const { return governor_; }
+    // Frame-rate target ([general] fps_target) status for stats.json ("" when off).
+    std::string fpsTargetJson() const;
+    const FpsController& fpsTarget() const { return fps_; }
 
     // Rebuild now, synchronously: creates, initialises and waits until every
     // effect is ready (normally done in the background by recordFrame).
@@ -191,7 +195,11 @@ private:
     std::set<std::string> neededProviders(const std::vector<Slot>& slots) const;
     void applyParams(std::vector<Slot>& slots);
     void applyParams();
-    void applyGovernor();  // push governor scale factors into the effects
+    void applyGovernor();  // push governor x fps-target scale factors and quality caps into the effects
+    void buildQualitySteps();
+    void updateQualitySteps(const FrameContext& ctx);  // estimates + availability from the GPU timer
+    float fpsScale(const std::string& effect) const;   // deepest engaged Scale step, 1 = none
+    float userParam(const Effect& e, const std::string& param) const;
     void destroyRetired(uint64_t frameIndex, bool all);
 
     Config cfg_;
@@ -219,6 +227,9 @@ private:
     uint64_t prevInputFrame_ = UINT64_MAX - 1;
     Governor governor_;
     uint64_t governorSerial_ = 0;
+    FpsController fps_;
+    uint64_t fpsSerial_ = 0;
+    std::set<std::string> qualityCapped_;  // "effect\nparam" currently capped by the fps target
 };
 
 }  // namespace refrakt

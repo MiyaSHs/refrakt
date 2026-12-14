@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT-0
 // GenericComputeEffect: runs a shader-only effect from effects.json.
+#include <refrakt/camera.h>
 #include <refrakt/dispatch.h>
 #include <refrakt/effect.h>
 #include <refrakt/log.h>
@@ -14,7 +15,7 @@ namespace refrakt {
 GenericComputeEffect::GenericComputeEffect(GenericEffectDesc desc, std::string spirvPath)
     : desc_(std::move(desc)), spirvPath_(std::move(spirvPath))
 {
-    for (size_t i = 0; i < desc_.info.params.size() && i < 10; ++i) params_[i] = desc_.info.params[i].def;
+    for (size_t i = 0; i < desc_.info.params.size() && i < kMaxGenericParams; ++i) params_[i] = desc_.info.params[i].def;
     baseScale_ = desc_.info.resolutionScale;
 }
 
@@ -76,13 +77,14 @@ bool GenericComputeEffect::init(FrameContext& ctx)
     }
     const uint32_t ring = frameRingSize(ctx);
     const uint32_t kSets = 2 * ring;  // effect + guided-upsample set per frame slot
-    VkDescriptorPoolSize sizes[2] = {
+    VkDescriptorPoolSize sizes[3] = {
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kSets},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kSets * (ShaderCache::kStandardBindings - 1)},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kSets * (ShaderCache::kStandardBindings - 2)},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kSets},
     };
     VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pci.maxSets = kSets;
-    pci.poolSizeCount = 2;
+    pci.poolSizeCount = 3;
     pci.pPoolSizes = sizes;
     if (vk_->CreateDescriptorPool(device_, &pci, nullptr, &descPool_) != VK_SUCCESS) return false;
     std::vector<VkDescriptorSetLayout> layouts(ring, ctx.shaders->standardSetLayout());
@@ -103,7 +105,7 @@ bool GenericComputeEffect::init(FrameContext& ctx)
 void GenericComputeEffect::setParam(std::string_view name, float v)
 {
     const auto& ps = desc_.info.params;
-    for (size_t i = 0; i < ps.size() && i < 10; ++i) {
+    for (size_t i = 0; i < ps.size() && i < kMaxGenericParams; ++i) {
         if (ps[i].name != name) continue;
         if (std::isfinite(v) && ps[i].min < ps[i].max) v = std::clamp(v, ps[i].min, ps[i].max);
         if (ps[i].type == ParamDesc::Int || ps[i].type == ParamDesc::Bool) v = std::round(v);
@@ -295,7 +297,7 @@ void GenericComputeEffect::dispatch(FrameContext& ctx, VkDescriptorSet set)
     };
     for (int i = 1; i < 7; ++i)
         if (infos[i].imageLayout == VK_IMAGE_LAYOUT_UNDEFINED) infos[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-    VkWriteDescriptorSet w[7]{};
+    VkWriteDescriptorSet w[8]{};
     for (uint32_t i = 0; i < 7; ++i) {
         w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         w[i].dstSet = set;
@@ -304,7 +306,21 @@ void GenericComputeEffect::dispatch(FrameContext& ctx, VkDescriptorSet set)
         w[i].descriptorType = i == 0 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         w[i].pImageInfo = &infos[i];
     }
-    vk_->UpdateDescriptorSets(device_, 7, w, 0, nullptr);
+    // Binding 7: the camera uniform block (flags 0 = unknown camera). The chain
+    // publishes it once per frame; tools running an effect alone get it here.
+    if (!ctx.cameraBuffer) publishCameraUbo(ctx);
+    const VkDescriptorBufferInfo cam{ctx.cameraBuffer, ctx.cameraOffset, sizeof(CameraUbo)};
+    uint32_t nw = 7;
+    if (ctx.cameraBuffer) {
+        w[7].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w[7].dstSet = set;
+        w[7].dstBinding = ShaderCache::kCameraBinding;
+        w[7].descriptorCount = 1;
+        w[7].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        w[7].pBufferInfo = &cam;
+        nw = 8;
+    }
+    vk_->UpdateDescriptorSets(device_, nw, w, 0, nullptr);
 
     const VkExtent2D e = ctx.color.extent;
     GenericPushConstants pc{};

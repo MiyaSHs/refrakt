@@ -690,7 +690,17 @@ struct SwapchainState {
     ctx.shaders = dd->shaders.get();
     ctx.framesInFlight = inFlight;
     ctx.apiVersion = apiVersion;
-    if (dd->mode == Mode::Injector) inj::frameJitter(dd, ctx.jitter, ctx.jitterPhases);
+    refrakt::CameraInfo camera;
+    if (dd->mode == Mode::Injector) {
+      inj::frameJitter(dd, ctx.jitter, ctx.jitterPhases);
+      if (inj::frameCamera(dd, camera)) ctx.camera = &camera;
+      // engine_jitter = auto: jitter only for jitter-aware temporal effects (taa is not: it shimmers more)
+      if (chain && frameIndex % 30 == 0) {
+        bool temporal = false;
+        for (const std::string& n : chain->activeNames()) temporal |= n == "dlss_dlaa" || n == "accumulate";
+        inj::setTemporalChain(dd, temporal);
+      }
+    }
     rpool->beginFrame(frameIndex);
     feedFxInput(frameIndex, extent);  // .fx mouse/key uniforms (input_feed.cpp)
 
@@ -907,6 +917,7 @@ struct SwapchainState {
       statsData.chain = chain->activeNames();
       statsData.warnings = chain->statusWarnings();
       statsData.governorJson = chain->governorJson();
+      statsData.fpsTargetJson = chain->fpsTargetJson();
     }
     // Real sources for the panel / `refrakt status` (engine depth / engine motion
     // in injector mode, the model / optical flow otherwise).
@@ -918,6 +929,7 @@ struct SwapchainState {
       if (dp) statsData.depthSource = refrakt::depthSourceName(refrakt::depthSourceOf(dp));
       if (mp) statsData.motionSource = refrakt::motionSourceName(refrakt::motionSourceOf(mp), mp->output() != nullptr);
     }
+    statsData.jitterSource = dd->mode == Mode::Injector ? inj::jitterStatus(dd) : std::string();
     if (failed) statsData.warnings.push_back("layer: processing disabled for this swapchain (fail-open)");
     stats.maybeWrite(statsData, now);
   }

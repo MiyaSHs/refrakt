@@ -64,7 +64,7 @@ NVSDK_NGX_Result DlaaFeature::evaluate(VkCommandBuffer cmd, const NgxImage& colo
   if (!handle_ || !params_) return NVSDK_NGX_Result_FAIL_NotInitialized;
   // NGX keeps the pointers only for the duration of the call.
   NVSDK_NGX_Resource_VK rc = toRes(color), ro = toRes(output), rd = toRes(depth), rm = toRes(motion);
-  NVSDK_NGX_Resource_VK ra{}, rs{}, rn{}, rr{};
+  NVSDK_NGX_Resource_VK ra{}, rs{}, rn{}, rr{}, rb{};
   NVSDK_NGX_Parameter* p = params_;
   p->Set(NVSDK_NGX_Parameter_Color, static_cast<void*>(&rc));
   p->Set(NVSDK_NGX_Parameter_Output, static_cast<void*>(&ro));
@@ -80,6 +80,12 @@ NVSDK_NGX_Result DlaaFeature::evaluate(VkCommandBuffer cmd, const NgxImage& colo
   p->Set(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, 1.f);
   p->Set(NVSDK_NGX_Parameter_DLSS_Exposure_Scale, 1.f);
   p->Set(NVSDK_NGX_Parameter_FrameTimeDeltaInMsec, frameTimeMs);
+  if (g && g->biasMask) {
+    rb = toRes(*g->biasMask);
+    p->Set(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, static_cast<void*>(&rb));
+  } else {
+    p->Set(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, static_cast<void*>(nullptr));
+  }
   if (kind_ == FeatureKind::RayReconstruction) {
     auto setOpt = [&](const char* name, const NgxImage* img, NVSDK_NGX_Resource_VK& slot) {
       if (img) {
@@ -127,6 +133,25 @@ std::string capabilitySummary() {
                 "SuperSamplingDenoising.Available=%d init=0x%x(%s) needsDriver=%d",
                 ssAvail, ssInit, resultName(static_cast<uint32_t>(ssInit)), ssUpd, rrAvail, rrInit,
                 resultName(static_cast<uint32_t>(rrInit)), rrUpd);
+  if (c.DestroyParameters) ngxCall([&] { c.DestroyParameters(caps); });
+  return buf;
+}
+
+std::string latewarpCapabilitySummary() {
+  NgxCore& c = core();
+  NVSDK_NGX_Parameter* caps = nullptr;
+  if (!c.GetCapabilityParameters || !succeeded(ngxCall([&] { return c.GetCapabilityParameters(&caps); })) || !caps)
+    return "capability parameters unavailable";
+  int avail = -1, init = 0, upd = -1;
+  unsigned minMaj = 0, minMin = 0;
+  caps->Get("Latewarp.Available", &avail);
+  caps->Get("Latewarp.FeatureInitResult", &init);
+  caps->Get("Latewarp.NeedsUpdatedDriver", &upd);
+  caps->Get("Latewarp.MinDriverVersionMajor", &minMaj);
+  caps->Get("Latewarp.MinDriverVersionMinor", &minMin);
+  char buf[256];
+  std::snprintf(buf, sizeof buf, "Latewarp.Available=%d init=0x%x(%s) needsDriver=%d minDriver=%u.%u", avail,
+                init, resultName(static_cast<uint32_t>(init)), upd, minMaj, minMin);
   if (c.DestroyParameters) ngxCall([&] { c.DestroyParameters(caps); });
   return buf;
 }

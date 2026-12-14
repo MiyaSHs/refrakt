@@ -131,8 +131,8 @@ bool parseEntry(const json::Value& e, GenericEffectDesc* d, std::string* err)
             else pd.label = pd.name;
             d->info.params.push_back(std::move(pd));
         }
-        if (!d->native && d->info.params.size() > 10)  // native effects take any number
-            log(Level::Warn, "effects.json: %s has %zu params, only 10 reach the shader",
+        if (!d->native && d->info.params.size() > kMaxGenericParams)  // native effects take any number
+            log(Level::Warn, "effects.json: %s has %zu params, only 16 reach the shader",
                 d->info.name.c_str(), d->info.params.size());
     }
     return true;

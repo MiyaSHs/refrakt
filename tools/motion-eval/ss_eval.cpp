@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include <refrakt/camera.h>
 #include <refrakt/dispatch.h>
 #include <refrakt/effect.h>
 #include <refrakt/frame.h>
@@ -172,6 +173,7 @@ struct Args {
     std::string engineDepth;  // .npy pattern ({id} = frame stem), refrakt engine format 0..1
     std::string aiDepth;      // model-res .npy pattern through the depth provider (file mode)
     std::string flow;         // .npy pattern, HxWx2 current -> previous px (at the PNG size)
+    std::string camera;       // engine camera for every frame (camera uniforms, docs/contracts.md)
     uint32_t resW = 0, resH = 0;
     int repeat = 1;           // records per frame (static accumulation)
     int saveFrom = 0;         // save records with index >= this (default: the last record of every frame)
@@ -215,6 +217,7 @@ Args parseArgs(int argc, char** argv)
         } else if (s == "--engine-depth") a.engineDepth = next();
         else if (s == "--ai-depth") a.aiDepth = next();
         else if (s == "--flow") a.flow = next();
+        else if (s == "--camera") a.camera = next();
         else if (s == "--res") {
             std::string v = next();
             if (std::sscanf(v.c_str(), "%ux%u", &a.resW, &a.resH) != 2) die("--res WxH");
@@ -232,6 +235,9 @@ Args parseArgs(int argc, char** argv)
                 "  --engine-depth PAT   engine inverse depth .npy (refrakt format 0..1, {id} = frame stem)\n"
                 "  --ai-depth PAT       model-res depth .npy through the depth provider (upsample, refine, depth.2)\n"
                 "  --flow PAT           ground-truth motion .npy HxWx2 (current -> previous px)\n"
+                "  --camera FILE        Source engine camera for every frame: 16 floats clip-from-world\n"
+                "                       (row-major, as frames.jsonl \"viewproj\"), then the depth decode\n"
+                "                       device z = A * depth + B (A B) of the --engine-depth values\n"
                 "  --res WxH --repeat N --save-from K --rgb --no-save\n"
                 "  --save-depth         also save the AI depth provider output as <n>_<id>_depth.npy\n"
                 "  --time-depth         GPU time of the depth provider record() (timing.json depth_*)");
@@ -601,8 +607,20 @@ int main(int argc, char** argv)
         VKCHECK(vkWaitForFences(c.dev, 1, &fence, VK_TRUE, 20'000'000'000ull));
         VKCHECK(vkResetFences(c.dev, 1, &fence));
     };
+    refrakt::CameraInfo camera;
+    if (!a.camera.empty()) {
+        std::ifstream cf(a.camera);
+        for (float& v : camera.viewProj) cf >> v;
+        cf >> camera.depthScale >> camera.depthBias;
+        if (!cf) die("--camera: need 18 numbers in " + a.camera);
+        camera.valid = camera.depthValid = true;
+        camera.engine = refrakt::CameraEngine::Source;
+        refrakt::engineWorldFrame(camera.engine, camera.worldUp, camera.unitsPerMeter);
+        if (!refrakt::deriveCamera(camera.viewProj).ok) die("--camera: not a perspective camera");
+    }
     auto makeCtx = [&](uint64_t frame) {
         refrakt::FrameContext ctx;
+        if (camera.valid) ctx.camera = &camera;
         ctx.device = c.dev;
         ctx.phys = c.phys;
         ctx.vk = &dispatch;
@@ -640,6 +658,8 @@ int main(int argc, char** argv)
         die("built without the depth provider");
 #endif
     }
+    // shader-only effects from effects.json (REFRAKT_EFFECTS_DIR=<build>/shaders/effects first)
+    if (!refrakt::hasEffect(a.effect)) refrakt::registerGenericEffectsFromDefaultDirs();
     std::unique_ptr<refrakt::Effect> effect = refrakt::createEffect(a.effect);
     if (!effect) die("unknown effect " + a.effect);
     for (auto& [k, v] : a.params) effect->setParam(k, v);

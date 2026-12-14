@@ -14,6 +14,7 @@
 #include "ngx_runtime.h"
 
 #include "dlss_normals_spv.h"
+#include "dlss_bias_spv.h"
 
 #include <refrakt_dlss/dlss_layer.h>
 
@@ -183,6 +184,9 @@ public:
         {"sky_cutoff", ParamDesc::Float, 0.02f, 0, 0.2f, "Sky cutoff (inverse depth)"},
         {"debug", ParamDesc::Int, 0, 0, 1, "1 = show the normals guide instead of DLSS"},
         {"jitter_sign", ParamDesc::Float, kJitterSignDefault, -1, 1, "Engine jitter sign for NGX (+1 / -1)"},
+        {"bias_mask", ParamDesc::Int, 1, 0, 2,
+         "Trust-current-frame mask on pixels without reliable motion: 0 off, 1 engine motion only, 2 any motion"},
+        {"bias_threshold", ParamDesc::Float, 0.5f, 0, 1, "Motion confidence below which a pixel gets the mask"},
     };
     std::snprintf(owner_, sizeof owner_, "%s@%p", kOwnerPrefix, static_cast<void*>(this));
   }
@@ -221,6 +225,8 @@ public:
     else if (n == "sky_cutoff") skyCutoff_ = v;
     else if (n == "debug") debug_ = v > 0.5f;
     else if (n == "jitter_sign") jitterSign_ = v < 0.f ? -1.f : 1.f;
+    else if (n == "bias_mask") biasMode_ = static_cast<int>(v + 0.5f);
+    else if (n == "bias_threshold") biasThreshold_ = v;
     else if (n == "feature") {
       FeatureKind k = v > 0.5f ? FeatureKind::SuperSampling : FeatureKind::RayReconstruction;
       if (k != kind_) {
@@ -403,6 +409,13 @@ public:
              nMv = ngx(*mvImg, false), nNrm = ngx(*nrm, false);
     GuideImages g;
     g.normals = &nNrm;
+    // Dynamic pixels engine-reproject could not explain (characters, props, viewmodel): bias to the
+    // current frame there (no object motion vectors in Source; docs/injector.md "Camera jitter").
+    NgxImage nBias;
+    if (const ImageRef* bias = recordBias(ctx, ext)) {
+      nBias = ngx(*bias, false);
+      g.biasMask = &nBias;
+    }
     if (matrices_) {
       identityMatrix(worldToView_);
       viewToClipMatrix(fov_, static_cast<float>(ext.width) / static_cast<float>(ext.height), 1.f, depthRatio_,
@@ -462,10 +475,11 @@ private:
       nPipe_ = VK_NULL_HANDLE;
       return;
     }
-    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * kRing},
-                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kRing}};
+    bPipe_ = ctx.shaders->computePipeline(std::span<const uint32_t>(rdlss_bias_spv, sizeof(rdlss_bias_spv) / 4), nPl_);
+    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * kRing},
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * kRing}};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpi.maxSets = kRing;
+    dpi.maxSets = 2 * kRing;
     dpi.poolSizeCount = 2;
     dpi.pPoolSizes = ps;
     if (vk_->CreateDescriptorPool(device_, &dpi, nullptr, &nPool_) != VK_SUCCESS) {
@@ -480,6 +494,71 @@ private:
     ai.descriptorSetCount = kRing;
     ai.pSetLayouts = ls;
     if (vk_->AllocateDescriptorSets(device_, &ai, nSets_) != VK_SUCCESS) nPipe_ = VK_NULL_HANDLE;
+    if (bPipe_ && vk_->AllocateDescriptorSets(device_, &ai, bSets_) != VK_SUCCESS) bPipe_ = VK_NULL_HANDLE;
+  }
+
+  // Bias mask from the motion confidence (dlss_bias.comp, normals pipeline layout).
+  const ImageRef* recordBias(FrameContext& ctx, VkExtent2D ext) {
+    if (biasMode_ == 0 || !bPipe_ || !ctx.providers) return nullptr;
+    if (biasMode_ == 1 && ctx.providers->scalar("motion") != float(kMotionEngine)) return nullptr;
+    const ImageRef* conf = ctx.providers->image("motion.2");
+    if (!conf || !conf->image || !conf->view || conf->layout != VK_IMAGE_LAYOUT_GENERAL) return nullptr;
+    ImageRef* out = ctx.pool->image(owner_, "bias", ext, VK_FORMAT_R16G16B16A16_SFLOAT);
+    if (!out) return nullptr;
+    VkCommandBuffer cmd = ctx.cmd;
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;  // overwritten entirely
+    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = out->image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vk_->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb,
+                            0, nullptr, 1, &b);
+    out->layout = VK_IMAGE_LAYOUT_GENERAL;
+    const uint32_t ring = std::min(kRing, frameRingSize(ctx, 2));
+    VkDescriptorSet set = bSets_[ctx.frameIndex % ring];
+    VkDescriptorImageInfo ci{sampler_, conf->view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo oi{VK_NULL_HANDLE, out->view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w[3] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET},
+                                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+    w[0].dstSet = w[1].dstSet = w[2].dstSet = set;
+    w[0].dstBinding = 0;
+    w[0].descriptorCount = 1;
+    w[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w[0].pImageInfo = &ci;
+    w[1].dstBinding = 1;
+    w[1].descriptorCount = 1;
+    w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    w[1].pImageInfo = &oi;
+    w[2].dstBinding = 2;
+    w[2].descriptorCount = 1;
+    w[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w[2].pImageInfo = &ci;
+    vk_->UpdateDescriptorSets(device_, 3, w, 0, nullptr);
+    struct {
+      float size[2];
+      float threshold, strength, pad[3];
+    } pc{{static_cast<float>(ext.width), static_cast<float>(ext.height)}, biasThreshold_, 1.f, {0, 0, 0}};
+    static_assert(sizeof(pc) == sizeof(NormalsPush));
+    vk_->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bPipe_);
+    vk_->CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nPl_, 0, 1, &set, 0, nullptr);
+    vk_->CmdPushConstants(cmd, nPl_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    vk_->CmdDispatch(cmd, (ext.width + 7) / 8, (ext.height + 7) / 8, 1);
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+    vk_->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb,
+                            0, nullptr, 0, nullptr);
+    if (!loggedBias_) {
+      log(Level::Info, "dlss_dlaa: bias-current-colour mask from the motion confidence (< %.2f) on",
+          static_cast<double>(biasThreshold_));
+      loggedBias_ = true;
+    }
+    return out;
   }
 
   struct NormalsPush {
@@ -559,6 +638,11 @@ private:
   VkSampler sampler_ = VK_NULL_HANDLE;
   VkDescriptorPool nPool_ = VK_NULL_HANDLE;
   VkDescriptorSet nSets_[kRing]{};
+  VkPipeline bPipe_ = VK_NULL_HANDLE;  // dlss_bias.comp
+  VkDescriptorSet bSets_[kRing]{};
+  int biasMode_ = 1;
+  float biasThreshold_ = 0.5f;
+  bool loggedBias_ = false;
   int createFailures_ = 0;
   float mvScale_ = 1.f;
   float jitterSign_ = kJitterSignDefault;

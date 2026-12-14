@@ -224,13 +224,15 @@ while `gi = 1`, `before = {fog_depth, dof, bloom, bloom_lite}`, `after = {ssao}`
 
 ## 15. Presets
 
-| Preset | Change |
+Done 2026-12-14 (presets rework, docs/depth-effects.md "Presets"):
+
+| Preset | AO / GI |
 |---|---|
-| Natural | `refrakt_gtao` -> `refrakt_ssgi`, gi 0, quality 4, resolution 2 |
-| Performance | -> `refrakt_ssgi`, gi 0, quality 1, resolution 1, denoise 1 |
-| Realism, Realism-DLSS5 | -> `refrakt_ssgi`, gi 1, gi_strength 0.6, quality 4 (gi 0 if the 4K gate fails with the motion provider) |
-| Cinematic | -> `refrakt_ssgi`, gi 1, gi_strength 1.0, quality 4 |
-| Cinematic-GI | -> `refrakt_ssgi` gi 0 with CRCGI (never two GIs at once) |
+| Natural, Bodycam | `refrakt_gtao` (contact shadows only, cheaper) |
+| Performance | `refrakt_gtao` quality 1, resolution 1, denoise 1 |
+| Cinematic | `refrakt_ssgi` gi 1, gi_strength 1.0, quality 4, as the optional part "Bounced light (SSGI)", on by default; `refrakt_gtao` when it is off |
+
+Realism, Realism-DLSS5 and Cinematic-GI were merged into Natural / Cinematic.
 
 ## 16. Sources and licences
 

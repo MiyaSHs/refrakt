@@ -99,8 +99,85 @@ int main() {
     fs::remove_all(dir);
 
     CHECK(validPresetName("a-b_c.d 1"));
+    CHECK(validPresetName("Bodycam (custom)"));
     CHECK(!validPresetName(".hidden"));
     CHECK(!validPresetName("a/b"));
+
+    // frame-rate target: [general] fps_target, last value remembered while off
+    {
+        IniDoc e("");
+        FpsTargetSetting f = readFpsTarget(e);
+        CHECK(!f.on && f.fps == 60);
+        f.on = true;
+        f.fps = 72;
+        writeFpsTarget(e, f);
+        CHECK(e.get("general", "fps_target").value() == "72");
+        CHECK(readFpsTarget(e).on && readFpsTarget(e).fps == 72);
+        f.on = false;
+        writeFpsTarget(e, f);
+        CHECK(e.get("general", "fps_target").value() == "0");
+        CHECK(!readFpsTarget(e).on && readFpsTarget(e).fps == 72);
+        f.on = true;
+        f.fps = 5;  // clamped
+        writeFpsTarget(e, f);
+        CHECK(e.get("general", "fps_target").value() == "10");
+        IniDoc o("[general]\nfps_target = off\n");
+        CHECK(!readFpsTarget(o).on);
+    }
+    {   // save rules: built-ins are read-only, own presets are replaced
+        const std::vector<std::string> builtins{"Bodycam", "Natural", "None"};
+        const std::vector<std::string> user{"Mine", "Night (custom)"};
+        auto c = checkSaveName("Bodycam", user, builtins);
+        CHECK(!c.ok && c.message == "Bodycam is a built-in look: choose another name");
+        c = checkSaveName("  bodyCAM ", user, builtins);  // case-insensitive, trimmed
+        CHECK(!c.ok && c.message == "Bodycam is a built-in look: choose another name");
+        c = checkSaveName("none", user, {});  // None is built-in even when not shipped
+        CHECK(!c.ok && c.message == "None is a built-in look: choose another name");
+        c = checkSaveName("mine", user, builtins);
+        CHECK(c.ok && c.overwrite && c.existing == "Mine" && c.message == "Will replace Mine");
+        c = checkSaveName("Bodycam (custom)", user, builtins);
+        CHECK(c.ok && !c.overwrite && c.message.empty());
+        c = checkSaveName("", user, builtins);
+        CHECK(!c.ok && c.message.empty());
+        c = checkSaveName("a/b", user, builtins);
+        CHECK(!c.ok && !c.message.empty());
+        CHECK(builtinMatch("NATURAL", builtins) == "Natural");
+        CHECK(builtinMatch("Naturally", builtins).empty());
+
+        CHECK(defaultSaveName("Bodycam", true) == "Bodycam (custom)");
+        CHECK(defaultSaveName("None", true) == "None (custom)");
+        CHECK(defaultSaveName("Mine", false) == "Mine");
+        // merged looks map to their replacement (same table as the CLI)
+        CHECK(retiredPresetTarget("Photoreal") == "Bodycam");
+        CHECK(retiredPresetTarget("realism") == "Natural");
+        CHECK(retiredPresetTarget("Realism-DLSS5") == "Natural");
+        CHECK(retiredPresetTarget("Cinematic-GI") == "Cinematic");
+        CHECK(retiredPresetTarget("Film") == "Cinematic");
+        CHECK(retiredPresetTarget("Competitive") == "Performance");
+        CHECK(retiredPresetTarget("Sharp") == "Performance");
+        CHECK(retiredPresetTarget("Bodycam").empty() && retiredPresetTarget("Mine").empty());
+        CHECK(hiddenPreset("Debug") && !hiddenPreset("None"));
+        CHECK(defaultSaveName("", false).empty());
+
+        fs::path d2 = fs::temp_directory_path() / ("refrakt-panel-save-" + std::to_string(std::rand()));
+        IniDoc none("[general]\nenabled = true\norder = auto\nchain =\n");  // saving from None
+        CHECK(!saveUserPreset(none, "None", builtins, d2.string()));
+        CHECK(!saveUserPreset(none, "natural", builtins, d2.string()));
+        CHECK(listPresets(d2.string()).empty());  // nothing written for built-in names
+        CHECK(saveUserPreset(none, "Blank", builtins, d2.string()));
+        auto b = loadPreset("Blank", d2.string());
+        CHECK(b.has_value() && b->get("general", "chain").value_or("x").empty());
+        IniDoc applied(kIni);
+        applyPreset(applied, *b);
+        CHECK(applied.get("general", "chain").value_or("x").empty());
+        // replace in another case: one file, no twin
+        IniDoc crisp(kIni);
+        CHECK(saveUserPreset(crisp, "blank", builtins, d2.string()));
+        auto names = listPresets(d2.string());
+        CHECK(names.size() == 1 && names[0] == "blank");
+        CHECK(loadPreset("blank", d2.string())->get("general", "chain").value() == "taa, sharpen, vignette");
+        fs::remove_all(d2);
+    }
 
     // latency section: plain choices <-> refrakt.ini
     {
@@ -345,6 +422,62 @@ int main() {
         CHECK(orderWarningSubject("film_grain before taa (Temporal)", n) == "film_grain");
         CHECK(orderWarningSubject("film_grainy: no metadata", n).empty());
         CHECK(orderWarningSubject("split_view should be last", n).empty());
+    }
+    {   // optional heavy parts ([preset] section)
+        IniDoc pre("[general]\nchain = refrakt_ssgi, refrakt_ssr, dlss5, sharpen\n"
+                   "[preset]\noptional = refrakt_ssgi, dlss5\n"
+                   "label.refrakt_ssgi = Bounced light (SSGI)\nneeds.refrakt_ssgi = depth\n"
+                   "default.refrakt_ssgi = 1\nfallback.refrakt_ssgi = refrakt_gtao\n"
+                   "cost.refrakt_ssgi = 1080p 1.1 ms, 1440p 1.7 ms, 4K 3.2 ms\n"
+                   "label.dlss5 = DLSS 5 neural rendering\nneeds.dlss5 = dlss5\ndefault.dlss5 = 0\n"
+                   "cost.dlss5 = 1080p 9 ms, 1440p 12 ms, 4K 20 ms\n"
+                   "[effect.refrakt_gtao]\nradius = 1.0\n[effect.sharpen]\nstrength = 0.3\n");
+        const auto opts = presetOptions(pre);
+        CHECK(opts.size() == 2 && opts[0].id == "refrakt_ssgi" && opts[1].id == "dlss5");
+        CHECK(opts[0].label == "Bounced light (SSGI)" && opts[0].def && !opts[1].def);
+        CHECK(opts[0].fallback == "refrakt_gtao" && opts[1].fallback.empty());
+        CHECK(opts[0].needs == std::vector<std::string>{"depth"});
+        // cost pick: nearest declared resolution, 1080p when unknown
+        CHECK(opts[0].costs.size() == 3 && opts[0].costs[2].first == 2160);
+        CHECK(costForHeight(opts[0].costs, 0) == 1.1);
+        CHECK(costForHeight(opts[0].costs, 1600) == 1.7);
+        CHECK(costForHeight(opts[1].costs, 2160) == 20.0);
+        CHECK(costForHeight({}, 1080) < 0);
+        // aliases
+        CHECK(resolveOption("SSGI", opts) == "refrakt_ssgi" && resolveOption("dlss5", opts) == "dlss5");
+        CHECK(resolveOption("ssr", opts).empty());
+        // precedence: with/without > remembered (even empty) > default
+        OptionCaps all;
+        CHECK(enabledOptions(opts, std::nullopt, all) == std::set<std::string>{"refrakt_ssgi"});
+        CHECK(enabledOptions(opts, std::string(""), all).empty());
+        CHECK(enabledOptions(opts, std::string("dlss5"), all) == std::set<std::string>{"dlss5"});
+        CHECK(enabledOptions(opts, std::string("dlss5"), all, {"ssgi"}, {"dlss5"}) ==
+              std::set<std::string>{"refrakt_ssgi"});
+        // effective chain: off = fallback or dropped
+        using V = std::vector<std::string>;
+        const V chain{"refrakt_ssgi", "refrakt_ssr", "dlss5", "sharpen"};
+        CHECK(effectiveChain(chain, opts, {"refrakt_ssgi"}) == (V{"refrakt_ssgi", "refrakt_ssr", "sharpen"}));
+        CHECK(effectiveChain(chain, opts, {"dlss5"}) == (V{"refrakt_gtao", "refrakt_ssr", "dlss5", "sharpen"}));
+        IniDoc cfg("[general]\nenabled = true\nchain = vignette\n");
+        applyPreset(cfg, pre, std::set<std::string>{});
+        CHECK(cfg.get("general", "chain", "") == "refrakt_gtao, refrakt_ssr, sharpen");
+        CHECK(!cfg.hasSection("preset") && cfg.hasSection("effect.refrakt_gtao"));
+        CHECK(presetChain(IniDoc("[general]\nchain = a, b\n"), {}) == (V{"a", "b"}));
+        // availability reasons; unavailable parts are off unless asked for
+        OptionCaps amd;
+        amd.depth = amd.nvidia = amd.dlss5 = false;
+        CHECK(optionUnavailableReason(opts[0], amd) == "needs depth (AI depth off)");
+        CHECK(optionUnavailableReason(opts[1], amd) == "needs an NVIDIA GPU");
+        OptionCaps noRt;
+        noRt.dlss5 = false;
+        CHECK(optionUnavailableReason(opts[1], noRt) == "needs the DLSS 5 runtime");
+        CHECK(optionUnavailableReason(opts[0], noRt).empty());
+        CHECK(enabledOptions(opts, std::string("refrakt_ssgi, dlss5"), noRt) == std::set<std::string>{"refrakt_ssgi"});
+        CHECK(enabledOptions(opts, std::nullopt, noRt, {"dlss5"}).count("dlss5"));
+        // retired looks switch their part on
+        CHECK(retiredPresetOptions("Realism-DLSS5") == V{"dlss5"});
+        CHECK(retiredPresetOptions("cinematic-gi") == V{"refrakt_ssgi"});
+        CHECK(retiredPresetOptions("Film").empty());
     }
 
     if (failures) std::fprintf(stderr, "%d failure(s)\n", failures);

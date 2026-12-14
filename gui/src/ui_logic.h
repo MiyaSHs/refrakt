@@ -105,6 +105,8 @@ struct GpuCaps {
     double aiDepthMs = 0;      // measured ms per frame of the slow path (0 = not measured)
     bool nvidia = true;        // NVIDIA GPU + driver: DLSS, NV low-latency sleep, Smooth Motion, Frame Warp
     std::string aiDepthReason, nvidiaReason;
+    bool dlss5 = true;         // dlssnr-helper + nvngx_dlssnr runtime (`refrakt gpu --json` "dlss5")
+    std::string dlss5Reason;
 };
 // Same mock as the CLI's $REFRAKT_GPU_VENDOR: nvidia | amd | intel | none, optionally with
 // the Vulkan path the mocked `refraktd --providers` would report: "amd:coopmat", "intel:fma".

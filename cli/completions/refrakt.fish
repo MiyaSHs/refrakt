@@ -80,12 +80,14 @@ complete -c refrakt -n "__fish_seen_subcommand_from fx; and __fish_seen_subcomma
 complete -c refrakt -n "__fish_seen_subcommand_from fx; and __fish_seen_subcommand_from fetch" -a 'all reshade-core vort prod80 sweetfx fxshaders acerola cshade daodan niceguy insane corgifx'
 # presets
 complete -c refrakt -n "not __fish_seen_subcommand_from $cmds" -a preset -d 'List/show/apply presets'
-complete -c refrakt -n "__fish_seen_subcommand_from preset; and not __fish_seen_subcommand_from list show apply import" -a 'list show apply import'
+complete -c refrakt -n "__fish_seen_subcommand_from preset; and not __fish_seen_subcommand_from list show apply import" -a 'list show apply save import'
 complete -c refrakt -n "__fish_seen_subcommand_from preset; and __fish_seen_subcommand_from import" -r -a '(__fish_complete_suffix .ini)'
 complete -c refrakt -n "__fish_seen_subcommand_from preset; and __fish_seen_subcommand_from import" -l name -x -d 'Preset name'
 complete -c refrakt -n "__fish_seen_subcommand_from preset; and __fish_seen_subcommand_from import" -l apply -d 'Apply after import'
 complete -c refrakt -n "__fish_seen_subcommand_from preset; and __fish_seen_subcommand_from show apply" -a '(refrakt preset list 2>/dev/null)'
 complete -c refrakt -n "__fish_seen_subcommand_from run inject" -l preset -x -a '(refrakt preset list 2>/dev/null)' -d 'Apply a preset first'
+complete -c refrakt -n "__fish_seen_subcommand_from run inject play preset" -l with -x -a 'ssgi dlss5' -d 'Switch on optional preset parts'
+complete -c refrakt -n "__fish_seen_subcommand_from run inject play preset" -l without -x -a 'ssgi dlss5' -d 'Leave optional preset parts out'
 # gamescope (soft fork)
 complete -c refrakt -n "not __fish_seen_subcommand_from $cmds" -a gamescope -d 'Patched gamescope: update/status/use-stock'
 complete -c refrakt -n "__fish_seen_subcommand_from gamescope" -a 'update status use-stock use-patched check-patches setcap'

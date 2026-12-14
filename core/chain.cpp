@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT-0
 // Chain runner + GPU timer.
+#include <refrakt/cnum.h>
 #include "hdr_pass.h"
 #include "lowres.h"
 
@@ -10,6 +11,7 @@
 #include <refrakt/resources.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <set>
@@ -245,6 +247,8 @@ void Chain::configure(const Config& cfg)
     cfg_ = cfg;
     const bool govWasOn = governor_.enabled();
     governor_.configure(governorSettingsFromConfig(cfg_));
+    const bool fpsWasOn = fps_.enabled();
+    fps_.configure(fpsTargetFromConfig(cfg_));
     // A gate parameter of an optional provider changed (dof respect_hud):
     // rebuild so the provider set follows.
     if (!structural && !dirty_)
@@ -252,13 +256,153 @@ void Chain::configure(const Config& cfg)
             if (sl.effect && activeOptionalNeeds(cfg_, sl.effect->info()) != sl.optional) structural = true;
     if (structural) dirty_ = true;
     else applyParams();
-    if (govWasOn != governor_.enabled()) applyGovernor();
+    // applyParams() put the user's values back: re-apply the fps target's caps
+    if (govWasOn != governor_.enabled() || fpsWasOn != fps_.enabled() || !qualityCapped_.empty()) applyGovernor();
+}
+
+float Chain::fpsScale(const std::string& effect) const
+{
+    float f = 1.f;
+    const auto& st = fps_.steps();
+    for (size_t i = 0; i < st.size(); ++i)
+        if (fps_.enabled() && fps_.engaged(i) && st[i].kind == StepKind::Scale && st[i].effect == effect)
+            f = std::min(f, st[i].value);
+    return f;
+}
+
+float Chain::userParam(const Effect& e, const std::string& param) const
+{
+    const auto& inf = e.info();
+    if (auto it = cfg_.effectParams.find(inf.name); it != cfg_.effectParams.end())
+        if (auto jt = it->second.find(param); jt != it->second.end()) return jt->second;
+    for (const auto& p : inf.params)
+        if (p.name == param) return p.def;
+    return 0.f;
 }
 
 void Chain::applyGovernor()
 {
-    for (auto& s : slots_)
-        if (s.effect && s.ok) s.effect->setScaleFactor(governor_.scale(s.effect->info().name));
+    // depth model rate (read by the depth provider every frame)
+    float rate = 0.f;
+    const auto& st = fps_.steps();
+    for (size_t i = 0; i < st.size(); ++i)
+        if (fps_.enabled() && fps_.engaged(i) && st[i].kind == StepKind::DepthRate)
+            rate = rate > 0.f ? std::min(rate, st[i].value) : st[i].value;
+    setFpsTargetDepthRateCap(rate);
+    std::set<std::string> capped;
+    for (auto& s : slots_) {
+        if (!s.effect || !s.ok) continue;
+        const std::string& name = s.effect->info().name;
+        s.effect->setScaleFactor(governor_.scale(name) * fpsScale(name));
+        // quality knobs: capped at the deepest engaged level, never above the user's value
+        const QualityKnob* k = qualityKnob(name);
+        if (!k) continue;
+        float cap = -1.f;
+        for (size_t i = 0; i < st.size(); ++i)
+            if (fps_.enabled() && fps_.engaged(i) && st[i].kind == StepKind::Param && st[i].effect == name &&
+                st[i].param == k->param)
+                cap = cap < 0.f ? st[i].value : std::min(cap, st[i].value);
+        const float user = userParam(*s.effect, k->param);
+        const std::string key = name + "\n" + k->param;
+        if (cap >= 0.f && knobLevel(*k, user) > cap) {
+            s.effect->setParam(k->param, cap);
+            capped.insert(key);
+        } else if (qualityCapped_.count(key)) {
+            s.effect->setParam(k->param, user);  // released: the user's own value again
+        }
+    }
+    qualityCapped_ = std::move(capped);
+}
+
+std::string Chain::fpsTargetJson() const
+{
+    return fps_.enabled() ? fps_.statusJson() : std::string();
+}
+
+void Chain::buildQualitySteps()
+{
+    std::vector<QualityStep> steps;
+    for (auto& s : slots_) {
+        if (!s.ok) continue;
+        const auto& inf = s.effect->info();
+        float minScale = inf.minScale;
+        // only effects that can actually run at lower resolution are scalable
+        if (minScale < 1.f && !s.effect->setScaleFactor(1.f)) minScale = 1.f;
+        for (auto& q : qualityStepsFor(inf.name, minScale)) steps.push_back(std::move(q));
+    }
+    for (auto& q : depthRateSteps()) steps.push_back(std::move(q));
+    fps_.setSteps(std::move(steps));
+}
+
+void Chain::updateQualitySteps(const FrameContext& ctx)
+{
+    const auto& r = timer_.results();
+    auto costOf = [&](const std::string& n) {
+        for (const auto& [k, ms] : r)
+            if (k == n) return ms;
+        return -1.0;
+    };
+    // the AI model is the depth source (not the engine): its rate can be lowered
+    const Provider* dp = ctx.providers ? ctx.providers->get("depth") : nullptr;
+    const DepthSource ds = depthSourceOf(dp);
+    const bool modelDepth = dp && dp->output() && (ds == kDepthModel || ds == kDepthModelCalibrated);
+    double userHz = 60;  // [depth] rate_hz default
+    if (auto v = cfg_.get("depth", "rate_hz")) {
+        double d = 0;
+        bool b = true;
+        if (parseBool(*v, &b) && !b) userHz = 0;
+        else if (*v == "every") userHz = 0;
+        else if (parseDouble(v->c_str(), &d) != v->c_str() && std::isfinite(d)) userHz = d;
+    }
+    const auto& st = fps_.steps();
+    for (size_t i = 0; i < st.size(); ++i) {
+        const QualityStep& q = st[i];
+        bool avail = true;
+        double exp = -1;
+        if (q.kind == StepKind::DepthRate) {
+            avail = modelDepth && (userHz <= 0 || userHz > q.value);
+            const double top = userHz <= 0 ? 1e9 : userHz;  // one level at a time: 20 Hz only after 30 Hz
+            for (size_t j = 0; j < st.size() && avail; ++j)
+                if (j != i && st[j].kind == StepKind::DepthRate && !fps_.engaged(j) && st[j].value > q.value &&
+                    st[j].value < top)
+                    avail = false;
+        } else {
+            const Slot* sl = nullptr;
+            for (const auto& s : slots_)
+                if (s.ok && s.effect->info().name == q.effect) sl = &s;
+            const double cost = costOf(q.effect);
+            avail = sl && !sl->building && !governor_.disabled(q.effect) && cost >= 0;
+            if (avail && q.kind == StepKind::Scale) {
+                const float cur = fpsScale(q.effect);
+                avail = q.value < cur - 1e-3f;
+                // one level at a time: 0.5 only after 0.75
+                for (size_t j = 0; j < st.size() && avail; ++j)
+                    if (j != i && st[j].kind == StepKind::Scale && st[j].effect == q.effect && !fps_.engaged(j) &&
+                        st[j].value > q.value + 1e-3f && st[j].value < cur - 1e-3f)
+                        avail = false;
+                const double rr = double(q.value) / cur;
+                exp = cost * (1.0 - rr * rr);
+            } else if (avail && q.kind == StepKind::Param) {
+                const QualityKnob* k = qualityKnob(q.effect);
+                float capNow = 1e9f;  // a deeper cap already engaged makes this one moot
+                for (size_t j = 0; j < st.size(); ++j)
+                    if (fps_.engaged(j) && st[j].kind == StepKind::Param && st[j].effect == q.effect &&
+                        st[j].param == q.param)
+                        capNow = std::min(capNow, st[j].value);
+                const float lvl = k ? std::min(knobLevel(*k, userParam(*sl->effect, q.param)), capNow) : 0.f;
+                avail = k && lvl > q.value;
+                // one level at a time: low only after medium (unless the user's own level is medium)
+                for (size_t j = 0; j < st.size() && avail; ++j)
+                    if (j != i && st[j].kind == StepKind::Param && st[j].effect == q.effect &&
+                        st[j].param == q.param && !fps_.engaged(j) && st[j].value > q.value && st[j].value < lvl)
+                        avail = false;
+                exp = 0.3 * cost;  // fewer samples: a guess the checks correct
+            }
+        }
+        if (fps_.engaged(i)) avail = true;  // engaged steps stay releasable
+        fps_.setAvailable(q.name, avail);
+        fps_.setExpected(q.name, exp);
+    }
 }
 
 std::string Chain::governorJson() const
@@ -503,6 +647,7 @@ bool Chain::trySwap(FrameContext& ctx)
             ge.push_back(std::move(g));
         }
         governor_.setEffects(ge);
+        buildQualitySteps();
         applyGovernor();
     }
 
@@ -552,6 +697,9 @@ bool Chain::recordFrame(FrameContext& in)
     FrameContext ctx = in;
     ctx.color = *work;
     ctx.color.layout = VK_IMAGE_LAYOUT_GENERAL;
+    // Camera uniforms for every effect (binding 7; flags 0 when the camera is unknown).
+    ctx.cameraBuffer = VK_NULL_HANDLE;
+    publishCameraUbo(ctx);
     if (ext.width != extent_.width || ext.height != extent_.height) resize(ext);
     // Async rebuild: never blocks this (present) path on effect builds.
     if (syncBuildRequested()) {
@@ -588,6 +736,14 @@ bool Chain::recordFrame(FrameContext& in)
         governorSerial_ = timer_.serial();
         const auto& r = timer_.results();
         if (!r.empty() && governor_.update(r.front().second, r)) applyGovernor();
+    }
+    // Frame-rate target: present interval of every frame, step estimates from the GPU timer.
+    if (fps_.enabled()) {
+        if (timer_.serial() != fpsSerial_) {
+            fpsSerial_ = timer_.serial();
+            updateQualitySteps(ctx);
+        }
+        if (in.deltaSeconds > 0 && fps_.onFrame(in.timeSeconds, in.deltaSeconds * 1000.0)) applyGovernor();
     }
     timer_.mark(ctx, 0);
     pool.dummy(ctx);  // records its one-time clear outside the effect sequence

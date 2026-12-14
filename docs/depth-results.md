@@ -263,43 +263,68 @@ Speed and art check, same run (2026-12-10 22:15–22:36; TensorRT fp16 at 518x29
 | main5 best (step ~39k) | 83.5 / 81.3 / 50.0 | 1.751 (1.746) | 1.872 (1.872) | 1.75 |
 | DA3-Mono-L zero-shot (HQ base) | see table above | 11.70 (1.74) | 12.54 (1.78) | 1.33 |
 
+## refrakt-depth-v11 - default (2026-12-14)
+
+G@15k with weight averaging (EMA 0.999), from the from-base G run (DA2-S, F mix, B recipe, no halo loss,
+`exp/base-G/ema15000.pt`). The user approved it as the default, and `refrakt-depth-best` points at it. v6 stays
+on disk for rollback. It passes every hard guard of the from-base eval: accuracy vs v6, sep_global / bleed_global,
+photo noise and photo flat. Its photo flat score is 0.42, against v6 2.52 and B@20k 1.60. TensorRT fp16 A/B
+(H paused): median 1.697 / p95 1.700 ms against v6's 1.705 / 1.709 ms, 72 MB each. refraktd TensorRT p50 2.96 ms.
+Two gates are waived by the user's decision:
+- palworld `d1_cap` against v6 (Palworld is eval-only and its HUD cannot be removed);
+- wobble (mean 2.19 % against v6 2.94; the real-game pans are 1.3-1.8x v6 at under 1 % of the depth range,
+  not visible by eye).
+
+## refrakt-depth-v10 (2026-12-14)
+
+E@15k of the from-base E arm (DA2-S, B recipe + 5 % halo loss; `exp/base-E/step15000.pt`), registered by hand
+after promote.py crashed on a half-written dataset index. The user approved installing it. promote's post-effect
+rule against v9 failed only on the palworld `d1_cap` guard (-4.4 points), tf2 accuracy and wobble. The palworld
+gate is waived: Palworld is eval-only from 2026-12-14 (its HUD cannot be removed). It is not the default:
+`refrakt-depth-best` stays v6 pending the wobble review. Wobble (tools/depth-flicker 'raw', % of depth range):
+mean 2.09 vs v6 2.94. The mean is lower because of the anime sequences (gmod pan 3.25 vs 6.74, ggst chains
+3.9-5.3 vs 6.0-8.0), but the real-game pans and jitters are 1.5-2x v6 (tf2 / cp2077 / palworld 0.23-0.93 vs
+0.13-0.76).
+
 ## Results (auto-generated)
 
 <!-- auto:begin -->
-Held-out sets (median AbsRel / delta1 / edge F1 per set; combined = mean of per-set medians; '<game>/stylized' = held-out stylized characters, reported separately, not in the combined score), latest scoring 2026-12-11 06:33:38:
+Held-out sets (median AbsRel / delta1 / edge F1 per set; combined = mean of per-set medians; '<game>/stylized' = held-out stylized characters, reported separately, not in the combined score), latest scoring 2026-12-14 12:24:01:
 
 Effects-QA columns (combined sets, see 'Effects QA metrics' below): texture copy (lower is better), sky farthest share (higher is better); '—' = scored before these metrics existed.
 
-| model | input | combined AbsRel | combined delta1 | combined edge F1 | texture copy | sky farthest | cp2077 | anime-3D (ggst) | gmod-anime | gmod-anime/stylized | palworld | tf2 | notes |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| refrakt-depth-tf2-v0 (reference) | 518x294 | **0.2381** | 0.811 | 0.553 | 1.424 | 0.930 | 0.384 / 0.835 / 0.516 | 0.474 / 0.463 / 0.655 | 0.187 / 0.752 / 0.568 | 0.178 / 0.763 / 0.563 | 6.220 / 0.162 / 0.365 | 0.143 / 0.847 / 0.576 |  |
-| DA2-Small pretrained (reference) | 518x294 | **0.7587** | 0.787 | 0.494 | 1.928 | 0.981 | 1.897 / 0.826 / 0.483 | 1.583 / 0.525 / 0.653 | 0.200 / 0.757 / 0.433 | 0.279 / 0.720 / 0.473 | 4.033 / 0.182 / 0.338 | 0.179 / 0.778 / 0.566 | scored 2026-12-10 19:54:46 |
-| MoGe-3 ViT-L SSR0, full res (teacher reference) | 1918x1078 | **0.1065** | 0.883 | 0.714 | 1.755 | 0.000 | 0.091 / 0.892 / 0.720 | 0.619 / 0.545 / 0.752 | 0.124 / 0.863 / 0.644 | 0.144 / 0.811 / 0.655 | 1.042 / 0.217 / 0.350 | 0.104 / 0.893 / 0.777 | scored 2026-12-10 19:54:46 |
-| refrakt-depth-v1 (quality) | 518x294 | **0.2216** | 0.837 | 0.555 | — | — | 0.296 / 0.845 / 0.551 | — | — | — | — | 0.148 / 0.829 / 0.559 | da2s, step 10534; refraktd TRT p50 20.93 ms (min 6.08) |
-| refrakt-depth-v2 (quality) | 518x294 | **0.1861** | 0.843 | 0.582 | — | — | 0.226 / 0.847 / 0.578 | — | — | — | — | 0.146 / 0.839 / 0.586 | da2s, step 18749; refraktd TRT p50 19.64 ms (min 4.71) |
-| refrakt-depth-v3 (quality) | 518x294 | **0.1603** | 0.833 | 0.534 | — | — | 0.166 / 0.839 / 0.533 | — | — | — | — | 0.155 / 0.826 / 0.535 | da2s, step 25472; TRT check failed |
-| refrakt-depth-fast-v1 (fast) | 392x224 | **2.0382** | 0.551 | 0.343 | — | — | 0.275 / 0.754 / 0.398 | — | — | — | 5.660 / 0.142 / 0.211 | 0.179 / 0.757 / 0.419 | da2s, step 0; TRT check failed |
-| refrakt-depth-fast-v2 (fast) | 392x224 | **0.2255** | 0.788 | 0.449 | — | — | 0.288 / 0.792 / 0.444 | — | — | — | 12.534 / 0.153 / 0.209 | 0.163 / 0.783 / 0.455 | da2s, step 1465; refraktd TRT p50 1.14 ms (min 1.11) |
-| refrakt-depth-v4 (quality) | 518x294 | **0.1566** | 0.833 | 0.552 | — | — | 0.174 / 0.844 / 0.545 | — | — | — | 27.695 / 0.150 / 0.216 | 0.139 / 0.823 / 0.559 | da2s, step 33807; refraktd TRT p50 1.85 ms (min 1.82); beats tf2-v0 on every set |
-| refrakt-depth-fast-v3 (fast) | 392x224 | **0.2095** | 0.760 | 0.437 | — | — | 0.231 / 0.800 / 0.449 | — | 0.246 / 0.670 / 0.393 | 0.246 / 0.670 / 0.388 | 11.954 / 0.168 / 0.230 | 0.151 / 0.810 / 0.469 | da2s, step 7008; refraktd TRT p50 5.82 ms (min 1.14) |
-| refrakt-depth-v5 (quality) | 518x294 | **0.1859** | 0.783 | 0.486 | 0.997 | 0.696 | 0.165 / 0.845 / 0.533 | — | 0.226 / 0.712 / 0.385 | 0.216 / 0.732 / 0.395 | 27.743 / 0.155 / 0.300 | 0.167 / 0.791 / 0.540 | da2s, step 0; refraktd TRT p50 8.77 ms (min 1.87) |
-| refrakt-depth-v6 (quality) | 518x294 | **0.1692** | 0.792 | 0.470 | 0.871 | 0.000 | 0.172 / 0.804 / 0.490 | — | 0.186 / 0.762 / 0.367 | 0.177 / 0.767 / 0.360 | 10.926 / 0.187 / 0.289 | 0.150 / 0.811 / 0.553 | da2s, step 1567; refraktd TRT p50 8.03 ms (min 1.88) |
-| refrakt-depth-v7 (quality) | 518x294 | **0.1668** | 0.810 | 0.490 | 0.834 | 0.000 | 0.169 / 0.833 / 0.513 | 3.186 / 0.504 / 0.644 | 0.181 / 0.794 / 0.402 | 0.220 / 0.746 / 0.360 | 18.703 / 0.167 / 0.285 | 0.151 / 0.803 / 0.554 | da2s, step 18330; refraktd TRT p50 10.21 ms (min 3.56) |
-| refrakt-depth-v8 (quality) | 518x294 | **0.1508** | 0.831 | 0.577 | 0.961 | 0.000 | 0.173 / 0.849 / 0.522 | 3.326 / 0.503 / 0.662 | 0.134 / 0.822 / 0.630 | 0.138 / 0.833 / 0.620 | 18.159 / 0.162 / 0.298 | 0.145 / 0.821 / 0.577 | da2s, step 74125; refraktd TRT p50 8.82 ms (min 2.08); TRT fp16 A/B median 1.692 / p95 1.716 ms, VRAM 72 MB (default 1.68 / 1.707 ms); art flat 3.676 (v6 2.519) |
-| refrakt-depth-v9 (quality) | 518x294 | **0.1405** | 0.853 | 0.573 | 0.941 | 0.000 | 0.155 / 0.856 / 0.529 | 3.001 / 0.503 / 0.672 | 0.127 / 0.859 / 0.614 | 0.144 / 0.817 / 0.591 | 16.238 / 0.165 / 0.300 | 0.139 / 0.842 / 0.577 | da2s, step 102000; refraktd TRT p50 2.10 ms (min 2.01); beats tf2-v0 on every set; TRT fp16 A/B median 1.7 / p95 1.719 ms, VRAM 72 MB (default 1.693 / 1.716 ms); art flat 4.049 (v6 2.519) |
+| model | input | combined AbsRel | combined delta1 | combined edge F1 | texture copy | sky farthest | cp2077 | anime-3D (ggst) | gmod-anime | gmod-anime/hero-test | gmod-anime/hero-test-focus | gmod-anime/stylized | gmod-anime/void | palworld | synth-maps | synth-maps-posed | synth-maps-posed/synth-focus | synth-maps/synth-focus | synth-posed | synth-posed/synth-focus | synth-studio | synth-studio/synth-focus | tf2 | notes |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| refrakt-depth-tf2-v0 (reference) | 518x294 | **0.2381** | 0.811 | 0.553 | 1.424 | 0.930 | 0.384 / 0.835 / 0.516 | 0.474 / 0.463 / 0.655 | 0.187 / 0.752 / 0.568 | — | — | 0.178 / 0.763 / 0.563 | — | 6.220 / 0.162 / 0.365 | — | — | — | — | — | — | — | — | 0.143 / 0.847 / 0.576 |  |
+| DA2-Small pretrained (reference) | 518x294 | **0.7587** | 0.787 | 0.494 | 1.928 | 0.981 | 1.897 / 0.826 / 0.483 | 1.583 / 0.525 / 0.653 | 0.200 / 0.757 / 0.433 | — | — | 0.279 / 0.720 / 0.473 | — | 4.033 / 0.182 / 0.338 | — | — | — | — | — | — | — | — | 0.179 / 0.778 / 0.566 | scored 2026-12-10 19:54:46 |
+| MoGe-3 ViT-L SSR0, full res (teacher reference) | 1918x1078 | **0.1065** | 0.883 | 0.714 | 1.755 | 0.000 | 0.091 / 0.892 / 0.720 | 0.619 / 0.545 / 0.752 | 0.124 / 0.863 / 0.644 | — | — | 0.144 / 0.811 / 0.655 | — | 1.042 / 0.217 / 0.350 | — | — | — | — | — | — | — | — | 0.104 / 0.893 / 0.777 | scored 2026-12-10 19:54:46 |
+| refrakt-depth-v1 (quality) | 518x294 | **0.2216** | 0.837 | 0.555 | — | — | 0.296 / 0.845 / 0.551 | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | 0.148 / 0.829 / 0.559 | da2s, step 10534; refraktd TRT p50 20.93 ms (min 6.08) |
+| refrakt-depth-v2 (quality) | 518x294 | **0.1861** | 0.843 | 0.582 | — | — | 0.226 / 0.847 / 0.578 | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | 0.146 / 0.839 / 0.586 | da2s, step 18749; refraktd TRT p50 19.64 ms (min 4.71) |
+| refrakt-depth-v3 (quality) | 518x294 | **0.1603** | 0.833 | 0.534 | — | — | 0.166 / 0.839 / 0.533 | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | 0.155 / 0.826 / 0.535 | da2s, step 25472; TRT check failed |
+| refrakt-depth-fast-v1 (fast) | 392x224 | **2.0382** | 0.551 | 0.343 | — | — | 0.275 / 0.754 / 0.398 | — | — | — | — | — | — | 5.660 / 0.142 / 0.211 | — | — | — | — | — | — | — | — | 0.179 / 0.757 / 0.419 | da2s, step 0; TRT check failed |
+| refrakt-depth-fast-v2 (fast) | 392x224 | **0.2255** | 0.788 | 0.449 | — | — | 0.288 / 0.792 / 0.444 | — | — | — | — | — | — | 12.534 / 0.153 / 0.209 | — | — | — | — | — | — | — | — | 0.163 / 0.783 / 0.455 | da2s, step 1465; refraktd TRT p50 1.14 ms (min 1.11) |
+| refrakt-depth-v4 (quality) | 518x294 | **0.1566** | 0.833 | 0.552 | — | — | 0.174 / 0.844 / 0.545 | — | — | — | — | — | — | 27.695 / 0.150 / 0.216 | — | — | — | — | — | — | — | — | 0.139 / 0.823 / 0.559 | da2s, step 33807; refraktd TRT p50 1.85 ms (min 1.82); beats tf2-v0 on every set |
+| refrakt-depth-fast-v3 (fast) | 392x224 | **0.2095** | 0.760 | 0.437 | — | — | 0.231 / 0.800 / 0.449 | — | 0.246 / 0.670 / 0.393 | — | — | 0.246 / 0.670 / 0.388 | — | 11.954 / 0.168 / 0.230 | — | — | — | — | — | — | — | — | 0.151 / 0.810 / 0.469 | da2s, step 7008; refraktd TRT p50 5.82 ms (min 1.14) |
+| refrakt-depth-v5 (quality) | 518x294 | **0.1859** | 0.783 | 0.486 | 0.997 | 0.696 | 0.165 / 0.845 / 0.533 | — | 0.226 / 0.712 / 0.385 | — | — | 0.216 / 0.732 / 0.395 | — | 27.743 / 0.155 / 0.300 | — | — | — | — | — | — | — | — | 0.167 / 0.791 / 0.540 | da2s, step 0; refraktd TRT p50 8.77 ms (min 1.87) |
+| refrakt-depth-v6 (quality) | 518x294 | **0.1692** | 0.792 | 0.470 | 0.871 | 0.000 | 0.172 / 0.804 / 0.490 | — | 0.186 / 0.762 / 0.367 | — | — | 0.177 / 0.767 / 0.360 | — | 10.926 / 0.187 / 0.289 | — | — | — | — | — | — | — | — | 0.150 / 0.811 / 0.553 | da2s, step 1567; refraktd TRT p50 8.03 ms (min 1.88) |
+| refrakt-depth-v7 (quality) | 518x294 | **0.1668** | 0.810 | 0.490 | 0.834 | 0.000 | 0.169 / 0.833 / 0.513 | 3.186 / 0.504 / 0.644 | 0.181 / 0.794 / 0.402 | — | — | 0.220 / 0.746 / 0.360 | — | 18.703 / 0.167 / 0.285 | — | — | — | — | — | — | — | — | 0.151 / 0.803 / 0.554 | da2s, step 18330; refraktd TRT p50 10.21 ms (min 3.56) |
+| refrakt-depth-v8 (quality) | 518x294 | **0.1508** | 0.831 | 0.577 | 0.961 | 0.000 | 0.173 / 0.849 / 0.522 | 3.326 / 0.503 / 0.662 | 0.134 / 0.822 / 0.630 | — | — | 0.138 / 0.833 / 0.620 | — | 18.159 / 0.162 / 0.298 | — | — | — | — | — | — | — | — | 0.145 / 0.821 / 0.577 | da2s, step 74125; refraktd TRT p50 8.82 ms (min 2.08); TRT fp16 A/B median 1.692 / p95 1.716 ms, VRAM 72 MB (default 1.68 / 1.707 ms); art flat 3.676 (v6 2.519) |
+| refrakt-depth-v9 (quality) | 518x294 | **0.1405** | 0.853 | 0.573 | 0.941 | 0.000 | 0.155 / 0.856 / 0.529 | 3.001 / 0.503 / 0.672 | 0.127 / 0.859 / 0.614 | — | — | 0.144 / 0.817 / 0.591 | — | 16.238 / 0.165 / 0.300 | — | — | — | — | — | — | — | — | 0.139 / 0.842 / 0.577 | da2s, step 102000; refraktd TRT p50 2.10 ms (min 2.01); beats tf2-v0 on every set; TRT fp16 A/B median 1.7 / p95 1.719 ms, VRAM 72 MB (default 1.693 / 1.716 ms); art flat 4.049 (v6 2.519) |
+| refrakt-depth-v10 (quality) | 518x294 | **0.1353** | 0.853 | 0.729 | 1.987 | 0.396 | 0.272 / 0.694 / 0.596 | 0.464 / 0.549 / 0.690 | 0.152 / 0.798 / 0.622 | 0.216 / 0.707 / 0.589 | 0.229 / 0.677 / 0.525 | 0.157 / 0.797 / 0.593 | 0.044 / 0.987 / 0.932 | 12.650 / 0.171 / 0.308 | 0.143 / 0.827 / 0.751 | 0.130 / 0.861 / 0.741 | 0.115 / 0.878 / 0.790 | 0.149 / 0.828 / 0.778 | 0.060 / 0.986 / 0.918 | 0.058 / 0.990 / 0.920 | 0.046 / 0.992 / 0.927 | 0.053 / 0.994 / 0.937 | 0.145 / 0.812 / 0.545 | da2s, step 15000; refraktd TRT p50 3.54 ms (min 2.13); TRT fp16 A/B median 1.698 / p95 1.726 ms, VRAM 72 MB (default 1.702 / 1.726 ms) |
+| refrakt-depth-v11 (quality) | 518x294 | **0.1295** | 0.865 | 0.733 | 1.917 | 0.395 | 0.261 / 0.713 / 0.597 | 0.450 / 0.543 / 0.692 | 0.148 / 0.832 / 0.618 | 0.205 / 0.743 / 0.585 | 0.218 / 0.691 / 0.530 | 0.153 / 0.807 / 0.588 | 0.038 / 0.989 / 0.934 | 22.335 / 0.152 / 0.290 | 0.133 / 0.846 / 0.760 | 0.125 / 0.867 / 0.755 | 0.107 / 0.908 / 0.784 | 0.131 / 0.847 / 0.774 | 0.053 / 0.987 / 0.916 | 0.053 / 0.991 / 0.922 | 0.046 / 0.991 / 0.925 | 0.049 / 0.994 / 0.942 | 0.141 / 0.819 / 0.557 | da2s, step 15000; refraktd TRT p50 2.96 ms (min 2.27); TRT fp16 A/B median 1.697 / p95 1.7 ms, VRAM 72 MB (default 1.705 / 1.709 ms) |
 
 Each row was scored when it was registered (later rows may include more held-out sets). `refraktd --model refrakt-depth-best` / `refrakt-depth-fast` load the latest of each track; the default model is unchanged.
 
 
 Range flattening per set (fitted exponent g: 1 = engine range, > 1 compressed, < 1 over-expanded; track |log g|) / AbsRel after the power fit, latest models:
 
-| model | cp2077 | anime-3D (ggst) | gmod-anime | gmod-anime/stylized | palworld | tf2 |
-|---|---|---|---|---|---|---|
-| refrakt-depth-tf2-v0 (reference) | 1.59 / 0.264 | 2.43 / 1.520 | 1.29 / 0.170 | 1.26 / 0.154 | 1.23 / 1.711 | 1.17 / 0.124 |
-| refrakt-depth-v6 | 0.76 / 0.242 | — | 0.62 / 0.262 | 0.62 / 0.222 | 0.71 / 0.904 | 0.57 / 0.209 |
-| refrakt-depth-v7 | 0.87 / 0.238 | 1.21 / 0.992 | 0.69 / 0.261 | 0.68 / 0.262 | 0.86 / 0.773 | 0.63 / 0.190 |
-| refrakt-depth-v8 | 0.87 / 0.254 | 1.22 / 0.746 | 0.57 / 0.198 | 0.58 / 0.191 | 0.80 / 0.727 | 0.57 / 0.204 |
-| refrakt-depth-v9 | 0.86 / 0.246 | 1.31 / 0.967 | 0.57 / 0.200 | 0.60 / 0.207 | 0.83 / 0.727 | 0.58 / 0.204 |
+| model | cp2077 | anime-3D (ggst) | gmod-anime | gmod-anime/hero-test | gmod-anime/hero-test-focus | gmod-anime/stylized | gmod-anime/void | palworld | synth-maps | synth-maps-posed | synth-maps-posed/synth-focus | synth-maps/synth-focus | synth-posed | synth-posed/synth-focus | synth-studio | synth-studio/synth-focus | tf2 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| refrakt-depth-tf2-v0 (reference) | 1.59 / 0.264 | 2.43 / 1.520 | 1.29 / 0.170 | — | — | 1.26 / 0.154 | — | 1.23 / 1.711 | — | — | — | — | — | — | — | — | 1.17 / 0.124 |
+| refrakt-depth-v8 | 0.87 / 0.254 | 1.22 / 0.746 | 0.57 / 0.198 | — | — | 0.58 / 0.191 | — | 0.80 / 0.727 | — | — | — | — | — | — | — | — | 0.57 / 0.204 |
+| refrakt-depth-v9 | 0.86 / 0.246 | 1.31 / 0.967 | 0.57 / 0.200 | — | — | 0.60 / 0.207 | — | 0.83 / 0.727 | — | — | — | — | — | — | — | — | 0.58 / 0.204 |
+| refrakt-depth-v10 | 0.74 / 0.452 | 1.08 / 3.778 | 0.57 / 0.210 | 0.60 / 0.339 | 0.60 / 0.343 | 0.57 / 0.225 | 0.19 / 0.157 | 0.69 / 1.083 | 0.62 / 0.202 | 0.61 / 0.202 | 0.61 / 0.186 | 0.63 / 0.221 | 0.33 / 0.129 | 0.34 / 0.114 | 0.28 / 0.117 | 0.29 / 0.114 | 0.55 / 0.198 |
+| refrakt-depth-v11 | 0.82 / 0.579 | 1.14 / 4.196 | 0.61 / 0.195 | 0.65 / 0.314 | 0.65 / 0.329 | 0.60 / 0.205 | 0.19 / 0.144 | 0.73 / 1.026 | 0.64 / 0.179 | 0.65 / 0.186 | 0.67 / 0.150 | 0.67 / 0.170 | 0.37 / 0.121 | 0.38 / 0.104 | 0.32 / 0.103 | 0.32 / 0.104 | 0.60 / 0.174 |
 
 TensorRT latency, RTX 5060 Ti (`refrakt_ml.trt_bench`, enqueueV3 timed with CUDA events, 300 iterations, GPU otherwise idle unless noted):
 

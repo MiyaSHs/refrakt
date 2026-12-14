@@ -167,6 +167,7 @@ class DepthProvider final : public Provider {
   bool warping_ = false;
   RateSettings rate_;
   RateController rateCtl_;
+  float rateCapLast_ = -1.f;  // effective rate last frame ([general] fps_target cap applied)
   double lastTime_ = -1.0;
   // counters for the periodic log
   uint32_t rateFrames_ = 0, rateSubmits_ = 0, rateWarps_ = 0;

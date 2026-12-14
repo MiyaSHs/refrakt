@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: MIT-0
+// Adapted from Photon (github.com/MiyaSHs/photon), tests/packs/photon_pack_toontex.lua (the "cartoon"
+// texture filter), MIT-0. Changes: runs on the finished frame instead of each base texture (so the
+// lighting is banded too: cel shading), GLSL compute, soft band edges against flicker, smoothing and
+// strength controls, line width scaled with the resolution, HUD mask.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "include/refrakt_common.glsl"
+
+// Cartoon look: smooth away fine noise (3x3 mean), snap brightness into a few flat bands while keeping
+// the hue, push saturation, and ink strong edges of the picture (Sobel on brightness).
+// p0 bands (2..8), p1 band softness (0 = hard steps; width of the blend at each step, share of a band),
+// p2 saturation boost, p3 ink strength, p4 ink threshold (Sobel magnitude; full ink at twice it),
+// p5 smoothing (0..1: share of the 3x3 mean), p6 strength (mix with the original), p7 respect HUD (0/1),
+// p8 ink width (px at 1080p).
+float lumD(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+
+void main()
+{
+    ivec2 px; vec2 uv;
+    if (!rfx_coords(px, uv)) return;
+    vec4 src = imageLoad(uColor, px);
+    float strength = clamp(pc.p[6], 0.0, 1.0);
+    float hud = pc.p[7] > 0.5 ? clamp(texture(uHudMask, uv).r, 0.0, 1.0) : 0.0;
+    if (strength <= 0.0 || hud >= 0.999) return;
+    vec3 c0 = rfx_to_display(texture(uInput, uv).rgb);
+    vec2 d = max(pc.p[8], 0.5) * (pc.size.y / 1080.0) * pc.invSize;
+    vec3 m = vec3(0.0);
+    float lx = 0.0, ly = 0.0;
+    for (int j = -1; j <= 1; j++)
+        for (int i = -1; i <= 1; i++) {
+            vec3 s = rfx_to_display(texture(uInput, uv + vec2(i, j) * d).rgb);
+            m += s;
+            float l = lumD(s);
+            lx += l * float(i) * (j == 0 ? 2.0 : 1.0);   // Sobel
+            ly += l * float(j) * (i == 0 ? 2.0 : 1.0);
+        }
+    m = mix(c0, m / 9.0, clamp(pc.p[5], 0.0, 1.0));
+    float l = max(lumD(m), 1e-3);
+    float bands = max(pc.p[0], 2.0);
+    // banded on sqrt(brightness): finer steps in the darks, so dark scenes keep their shapes instead of
+    // collapsing to black (refrakt change)
+    float x = sqrt(l) * bands, f = floor(x), t = x - f;
+    float w = clamp(pc.p[1], 0.0, 1.0);
+    // rounded to the nearest level (black stays black, white white; Photon's texture filter used the band
+    // centre, which lifts the blacks of a finished, lit frame), the step blended over w of a band
+    float lq = (f + (w > 0.0 ? smoothstep(0.5 - 0.5 * w, 0.5 + 0.5 * w, t) : step(0.5, t))) / bands;
+    lq *= lq;
+    vec3 c = m / l * lq;                                     // hue kept, brightness in bands
+    c = mix(vec3(lumD(c)), c, 1.0 + pc.p[2]);                // more saturated
+    c = max(c, vec3(0.0));
+    float edge = sqrt(lx * lx + ly * ly);
+    float thr = max(pc.p[4], 1e-3);
+    c *= 1.0 - clamp(pc.p[3], 0.0, 1.0) * smoothstep(thr, thr * 2.0, edge);   // ink
+    vec3 outD = mix(c0, c, strength * (1.0 - hud));
+    rfx_store(px, rfx_from_display(outD), src.a);
+}

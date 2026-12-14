@@ -14,6 +14,7 @@ struct DeviceDispatch;  // include/refrakt/dispatch.h
 class ProviderSet;      // include/refrakt/provider.h
 class ResourcePool;     // include/refrakt/resources.h
 class ShaderCache;      // include/refrakt/resources.h
+struct CameraInfo;      // include/refrakt/camera.h
 
 enum class Stage : uint8_t { Analysis, Scene, Neural, Temporal, FinalLook };
 
@@ -89,6 +90,15 @@ struct FrameContext {
     // The "motion" provider's vectors are unjittered when this is set.
     float jitter[2] = {0.0f, 0.0f};
     uint32_t jitterPhases = 0;
+    // Engine camera of this frame (injector, engine camera scan; docs/contracts.md
+    // "Camera uniforms"). nullptr or !valid = unknown (post mode, unknown games,
+    // frames without a camera): effects fall back to depth-only maths.
+    const CameraInfo* camera = nullptr;
+    // Set by Chain::recordFrame for the effects: this frame's camera uniform block
+    // (refrakt/camera.h CameraUbo, std140, host-visible ring) at cameraOffset,
+    // always valid while the chain records (flags 0 when the camera is unknown).
+    VkBuffer cameraBuffer = VK_NULL_HANDLE;
+    VkDeviceSize cameraOffset = 0;
 };
 
 // Ring size for per-frame resources: max(ctx.framesInFlight (or 8 if unknown), minimum).

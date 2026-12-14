@@ -47,6 +47,7 @@ std::string statsToJson(const Stats& s)
     o += "  \"mode\": " + json::quote(s.mode) + ",\n";
     if (!s.depthSource.empty()) o += "  \"depth_source\": " + json::quote(s.depthSource) + ",\n";
     if (!s.motionSource.empty()) o += "  \"motion_source\": " + json::quote(s.motionSource) + ",\n";
+    if (!s.jitterSource.empty()) o += "  \"jitter_source\": " + json::quote(s.jitterSource) + ",\n";
     if (!s.profile.empty()) o += "  \"profile\": " + json::quote(s.profile) + ",\n";
     if (isBackgroundProcess()) o += "  \"background\": true,\n";
     o += std::string("  \"enabled\": ") + (s.enabled ? "true" : "false") + ",\n";
@@ -61,6 +62,7 @@ std::string statsToJson(const Stats& s)
         o += (i ? ", " : "") + json::quote(s.gpuPasses[i].first) + ": " + num(s.gpuPasses[i].second);
     o += "}},\n";
     if (!s.governorJson.empty()) o += "  \"governor\": " + s.governorJson + ",\n";
+    if (!s.fpsTargetJson.empty()) o += "  \"fps_target\": " + s.fpsTargetJson + ",\n";
     o += "  \"chain\": " + strArray(s.chain) + ",\n";
     o += "  \"warnings\": " + strArray(s.warnings) + "\n";
     o += "}\n";

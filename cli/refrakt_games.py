@@ -1890,7 +1890,8 @@ def cmd_launch(a) -> int:
 
 
 def play(cmd: list[str], *, mode: str | None, preset: str | None, dry_run: bool,
-         gl_backend: str | None = None) -> int:
+         gl_backend: str | None = None, with_: list[str] | None = None,
+         without: list[str] | None = None) -> int:
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
     if not cmd:
@@ -1911,6 +1912,10 @@ def play(cmd: list[str], *, mode: str | None, preset: str | None, dry_run: bool,
     sub = ["run" if mode == "overlay" else "inject"]
     if preset:
         sub += ["--preset", preset]
+        for w in with_ or []:
+            sub += ["--with", w]
+        for w in without or []:
+            sub += ["--without", w]
     if mode == "overlay":  # games.ini per-game post-mode upscaling (docs/upscale.md)
         if s.get("upscaler") in RF.UPSCALE_CHOICES:
             sub += ["--upscaler", s["upscaler"]]
@@ -1928,7 +1933,8 @@ def play(cmd: list[str], *, mode: str | None, preset: str | None, dry_run: bool,
 
 def cmd_play(a) -> int:
     return play(list(a.cmd), mode=a.mode, preset=a.preset, dry_run=a.dry_run,
-                gl_backend=getattr(a, "gl_backend", None))
+                gl_backend=getattr(a, "gl_backend", None),
+                with_=getattr(a, "with_", None), without=getattr(a, "without", None))
 
 
 # --------------------------------------------------------------------------
@@ -2114,6 +2120,10 @@ def add_parser(sub) -> None:
                                     "(Steam launch options: refrakt play -- %%command%%)")
     p.add_argument("--mode", choices=("overlay", "inject"))
     p.add_argument("--preset", metavar="NAME")
+    p.add_argument("--with", dest="with_", action="append", metavar="PARTS",
+                   help="with --preset: switch on optional parts (e.g. ssgi,dlss5)")
+    p.add_argument("--without", action="append", metavar="PARTS",
+                   help="with --preset: leave optional parts out")
     p.add_argument("--gl-backend", choices=("auto", "native", "zink"),
                    help="Inject mode, OpenGL games: Mesa Zink or the native driver (default: games.ini)")
     p.add_argument("-n", "--dry-run", action="store_true")

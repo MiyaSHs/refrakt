@@ -51,9 +51,13 @@ struct FrameContext {
   class ProviderSet* providers;         // lookup by name, see below
   class ResourcePool* pool;             // transient images/buffers keyed by (owner, name, extent, format)
   class ShaderCache* shaders;           // compute pipeline creation from SPIR-V words
-  float jitter[2]; uint32_t jitterPhases; // injector engine_jitter: sub-pixel offset (px, content shift,
-                                        // +x right, +y down) this frame was rendered with; 0 = none.
-                                        // "motion" is unjittered then (temporal effects resolve it)
+  float jitter[2]; uint32_t jitterPhases; // injector: sub-pixel offset (px, content shift, +x right,
+                                        // +y down) this frame was rendered with: refrakt's own viewport
+                                        // jitter, or the jitter the game / a mod put into its projection
+                                        // (detected, jitter_logic.h); 0 = none. "motion" is unjittered
+                                        // then (temporal effects resolve it)
+  const CameraInfo* camera;             // engine camera (refrakt/camera.h), nullptr/!valid = unknown
+  VkBuffer cameraBuffer; VkDeviceSize cameraOffset; // this frame's camera uniform block (set by the chain)
 };
 
 struct ParamDesc { std::string name; enum Type{Float,Int,Bool,Color} type;
@@ -151,8 +155,56 @@ Generic compute shader interface (GLSL, `#version 460`):
 - `layout(set=0,binding=3) uniform sampler2D uMotion;` (RG = px offset to previous frame)
 - `layout(set=0,binding=4) uniform sampler2D uHudMask;`
 - `layout(set=0,binding=5) uniform sampler2D uSource;` (unmodified input of this frame, for split view)
-- `layout(push_constant) uniform PC { vec2 size; vec2 invSize; float time; uint frame; float p[10]; } pc;` — `p[i]` = params in declared order.
+- `layout(set=0,binding=7, std140) uniform RfxCamera {...} uCam;` camera uniforms (below; include
+  `include/refrakt_camera.glsl`; shaders that do not include it ignore the binding).
+- `layout(push_constant) uniform PC { vec2 size; vec2 invSize; float time; uint frame; float p[16]; } pc;` — `p[i]` = params in declared order (88 bytes; up to 16 params per shader-only effect, `kMaxGenericParams`).
 Missing providers are bound to a 1x1 black dummy.
+
+## Camera uniforms (`include/refrakt/camera.h`, `shaders/effects/include/refrakt_camera.glsl`)
+
+Idea adapted from Photon (github.com/MiyaSHs/photon, MIT-0): its screen passes get the inverse
+view-projection, the eye and the previous frame's matrix. When the injector knows the game's camera
+(engine camera scan, `REFRAKT_CAMERA` / Source profile, docs/injector.md "Engine camera") it fills a
+`CameraInfo` per present and sets `FrameContext::camera`; `Chain::recordFrame` packs it into a
+host-visible ring (`publishCameraUbo`, `kCameraUboStride` 768 B per frame slot) and every generic
+effect gets it at set 0 binding 7 (C++ effects read `ctx.camera` / `ctx.cameraBuffer` themselves).
+
+```cpp
+struct CameraInfo {                 // pure data, filled by the layer (inj::frameCamera)
+  bool valid, prevValid, depthValid;
+  CameraEngine engine;              // Unknown | Source | Unreal | RedEngine | Unity
+  std::array<float,16> viewProj, prevViewProj;   // clip from world, row-major
+  float worldUp[3]; float unitsPerMeter;          // engineWorldFrame(): Source +z, 52.49 units/m
+  float depthScale, depthBias;      // device z = depthScale * depth.r + depthBias
+};
+CameraDerived deriveCamera(const Mat4f& viewProj);  // view/proj/inverses, eye, axes, near/far, reversed-Z, fov
+CameraUbo packCameraUbo(const CameraInfo*, uint64_t frame, const float jitter[2]);  // std140, 544 B
+```
+
+GLSL block (std140, matrices column-major so `M * v` works):
+`mat4 viewProj, invViewProj, view, invView, proj, invProj, prevViewProj; vec4 eye (xyz, w units per
+metre), up (unit world up), forward (view forward), nearFar (near, far or 0 = infinite, 1 = reversed-Z,
+vertical fov rad), depthDecode (device z = x * depth.r + y; zw jitter px); uvec4 flags (x bits:
+1 valid, 2 prev valid, 4 depth decode valid, 8 world up known; y frame; z engine; w layout version 1)`.
+
+- **Conventions** (refrakt clip space = what Source gives): `ndc = (2u - 1, 1 - 2v, device z)` with
+  u, v the frame's 0..1 coordinates (top-left origin), device z as stored in the game's depth buffer,
+  `clip.w` = view depth; view space x right, y up, z forward, world units. A future engine with another
+  convention converts in the layer.
+- **Validity**: flags 0 (identity matrices) in post mode, for unknown games, and for every frame whose
+  engine depth was not resolved with a camera in the same present (the camera stamped on that depth,
+  same condition as engine-reproject). `depthValid` only when the depth provider is that engine depth
+  (`inv = disp * scale` from `depth_resolve`, not flipped); `prevValid` when the previous present had
+  a camera too (else prevViewProj = viewProj). **Effects must fall back** to their depth-only maths
+  when `rfx_cam_valid()` / `rfx_cam_world()` is false.
+- GLSL helpers: `rfx_cam_valid()`, `rfx_cam_world()` (camera + depth decode + world up),
+  `rfx_cam_device_z(inv)`, `rfx_cam_is_far(z)`, `rfx_cam_world_pos(uv, inv)`, `rfx_cam_world_pos_z(uv, z)`,
+  `rfx_cam_ray(uv)`, `rfx_cam_prev_uv(world, uv)`.
+- Precision: the depth provider is R16F, so far world positions are coarse (fine for fog; not for
+  reprojection, which keeps using the raw z in engine-reproject).
+- Consumers: `fog_depth` height fog (`height_fog`, `fog_height` m, `height_falloff` m). Tests:
+  `core/tests/test_camera.cpp` (decomposition, std140 offsets, packing, GLSL-side reconstruction);
+  offline `refrakt-ss-eval --camera FILE` (16 floats viewproj + decode A B).
 
 ## Injector pre-UI grab (`layer/src/injector.h`, `inj_logic.h`, `layer/shaders/hud_split.comp`)
 
@@ -224,6 +276,49 @@ void noteTarget(BoundaryState&, w, h, uiW, uiH);  // downscaled target seen (blo
 - Planned (not implemented): `normals` / `material` providers from the engine G-buffer
   (docs/engine-profiles.md "G-buffer material capture"); the contract is to be added here first.
 
+### Camera jitter policy (`layer/src/jitter_logic.h`, injector; docs/injector.md "Camera jitter")
+
+- `[provider.motion] engine_jitter = auto` (default) | `on` | `off`: refrakt shifts the viewport of
+  main-depth, depth-tested draws only while the engine camera is found, the chain has a jitter-aware
+  temporal effect (`dlss_dlaa`, `accumulate`; `swapchain.cpp` -> `inj::setTemporalChain`), the game is
+  not online (`+connect`) and the game does not jitter itself. `on` drops the chain condition.
+- Game jitter detection: the off-centre term of the found camera (`projOffCentreNdc`: dot(r0, r3) /
+  |r3|^2, independent of the camera pose) taking >= 4 distinct sub-pixel values in a 32-frame window ->
+  detected; then refrakt injects nothing, the camera handed to engine-reproject is unjittered
+  (`stripOffCentre`) and the game's offset becomes `FrameContext::jitter` (phases = distinct positions).
+- Phases: `jitterPhasesForScale(output / render)` = 8 * scale^2 (8 for DLAA / native-res accumulate);
+  `engine_jitter_phases` overrides.
+- Status: stats.json `jitter_source` ("refrakt (...)", "game (...)", "none: <why>"), `refrakt status`
+  line `jitter`.
+- Camera uniforms ("Camera uniforms", binding 7): `viewProj` / `prevViewProj` are the UNJITTERED
+  cameras (a detected game off-centre is stripped before the camera is stored), and the frame's
+  jitter (refrakt's or the game's, px) is `depthDecode.zw` (= `FrameContext::jitter`). One source for
+  both: no parallel jitter mechanism.
+
+### Draw replay (planned; `layer/src/draw_replay.h` is the API stub, nothing records yet)
+
+Shared groundwork for per-object motion vectors (first consumer), sun / lamp shadow maps and volumetric
+fog in forward engines (Source): re-issue selected game draws, recorded from the game's command stream,
+into refrakt-owned targets with substituted shaders and patched constants. Design adapted from Photon's
+`dmirror` (github.com/MiyaSHs/photon, MIT-0); API in the stub header:
+
+- `replay::DrawKey`: identity of a draw across frames (vertex / fragment shader hashes, vertex buffer +
+  offset, first / count).
+- `replay::RecordedDraw`: the game's pipeline (its vertex input state is reused), vertex / index buffer
+  bindings, draw arguments and a host copy of the VS constant block (the same source the camera scan
+  reads), per main-depth pass.
+- `replay::Recorder`: fed by the injector's draw hooks (main depth only, capped per frame); `frame()` this
+  frame's draws, `previous(key)` the same object last frame (model / bone matrices).
+- `replay::ReplayPass`: consumer-defined substituted VS / FS, a constant patch callback (cur, prev ->
+  constants), target + depth views; `replay(cmd, pass, draws)` re-issues the draws at frame end.
+
+Motion vectors: patch = current constants + the previous frame's model / bone matrices of the same key
+(Source: cModel c58+, 3-bone skinning in the VS); the substituted VS outputs both clip positions, the FS
+writes (prev - cur) px into an RG16F target where an EQUAL depth test against our depth copy passes.
+Open problems: identity of draws from DXVK's streaming (UP) vertex ring, flex / morph deltas, and pipeline
+compatibility of substituted shaders with DXVK's vertex input. Until then dynamic pixels get the
+`dlss_dlaa` bias mask (`bias_mask`, from the motion confidence) instead of object motion.
+
 ## Auto order (core/chain)
 1. Sort by `Stage` (enum order).
 2. Within a stage, topological sort on `before/after` (edges only between effects present in the chain), ties broken by registry order.
@@ -238,6 +333,8 @@ enabled = true
 order = auto            ; or manual
 chain = taa, sharpen, vignette
 fps_limit = 0
+fps_target = 0          ; opt-in: hold N fps by lowering effect quality (core fps_target.h,
+                        ; docs/depth-effects.md "Frame-rate target"); 0 = off
 low_latency = auto      ; auto (default) | off | limiter | nv_sleep; see latency/README.md
 smooth_motion = false   ; read by CLI only
 nested_vblank_lead_us = 6000  ; read by CLI only: `refrakt run` sets gamescope_nested_vblank_lead_us
@@ -247,6 +344,7 @@ render_scale = 1        ; output / game resolution: 1 native, 1.5, 2 or "67%" ->
 sharpness = auto        ; gamescope --sharpness 0 (max) .. 20; auto = per filter default
 [panel]
 fps_cap = 60            ; panel only: last "Cap FPS at" value (fps_limit is 0 while Off)
+fps_target = 60         ; panel only: last "Hold a frame rate" value (general fps_target is 0 while off)
 preset = Natural        ; panel only: the look last chosen (shown as "changed" when edited)
 rows = ssao             ; panel only: effects switched off but kept in the list
 [effect.sharpen]
@@ -276,7 +374,7 @@ sliders from it. Values go to `[effect.fx:...]` like any other parameter.
 ## Runtime files
 `$XDG_RUNTIME_DIR/refrakt/` : `layer.log`, `stats.json` (written ≤1 Hz by layer:
 fps, present interval p50/p99, GPU ms total and per effect/provider, enabled chain,
-warnings), `session.json` (written by `refrakt run|inject|play` just before
+warnings, `"governor"` / `"fps_target"` status when on), `session.json` (written by `refrakt run|inject|play` just before
 exec: `{id, name, mode, preset, command, started, pid}`; stale when the pid is
 gone; the panel shows the current game from it), `control` (optional, later).
 

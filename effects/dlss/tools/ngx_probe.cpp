@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT-0
 // refrakt-ngx-probe: offscreen check whether the driver's NGX core can create
 // and evaluate DLSS (DLAA) on this machine. No window, no swapchain.
-//   refrakt-ngx-probe [--init init|ext2|auto] [--feature rr|ss] [--guides]
+//   refrakt-ngx-probe [--init init|ext2|auto] [--feature rr|ss|lw] [--guides]
+//   --feature lw: Reflex 2 Frame Warp (NGX feature 15) availability + create test
 //                     [--size WxH] [--out-size WxH --quality q|b|p|u] [--frames N] [--depth16] [--no-features]
 //   --out-size: output larger than --size (DLSS as an upscaler, e.g. post-mode feasibility);
 //   --quality: NGX PerfQuality for it (quality / balanced / performance / ultra performance)
@@ -295,6 +296,27 @@ int main(int argc, char** argv) {
   }
   endSubmitWait(c, cmd);
 
+  if (feat == "lw") {
+    // Reflex 2 Frame Warp (NGX feature 15, "latewarp") on the Linux core: is there a
+    // Linux snippet the core can load? (docs/framewarp.md "Native Vulkan route")
+    std::printf("caps: %s\n", latewarpCapabilitySummary().c_str());
+    NVSDK_NGX_Parameter* p = nullptr;
+    r = ngxCall([&] { return ngx.AllocateParameters(&p); });
+    if (!succeeded(r) || !p) { std::printf("RESULT allocate = 0x%x %s\n", r, resultName(r)); return 6; }
+    p->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1u);
+    p->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
+    p->Set(NVSDK_NGX_Parameter_Width, W);
+    p->Set(NVSDK_NGX_Parameter_Height, H);
+    p->Set(NVSDK_NGX_Parameter_OutWidth, W);
+    p->Set(NVSDK_NGX_Parameter_OutHeight, H);
+    NVSDK_NGX_Handle* h = nullptr;
+    cmd = beginCmd(c);
+    r = ngxCall([&] { return ngx.CreateFeature1(c.dev, cmd, static_cast<NVSDK_NGX_Feature>(kNgxFeatureLatewarp), p, &h); });
+    endSubmitWait(c, cmd);
+    std::printf("RESULT create(latewarp=15, %ux%u) = 0x%x %s handle=%p\n", W, H, r, resultName(r),
+                static_cast<void*>(h));
+    return succeeded(r) ? 0 : 6;
+  }
   FeatureKind kind = feat == "ss" ? FeatureKind::SuperSampling : FeatureKind::RayReconstruction;
   DlaaFeature f;
   cmd = beginCmd(c);

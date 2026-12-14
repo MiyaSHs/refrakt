@@ -7,6 +7,8 @@
 
 #include "layer.h"
 
+#include <refrakt/camera.h>
+
 #include <string>
 
 namespace refrakt::layer::inj {
@@ -33,6 +35,16 @@ const VkPresentInfoKHR* onPresent(DeviceData* dd, VkQueue queue, const VkPresent
 // frame just presented was rendered with and the sequence length; false (0, 0)
 // when not jittering. Valid after onPresent for that present.
 bool frameJitter(DeviceData* dd, float out[2], uint32_t& phases);
+// The active chain has a jitter-aware temporal effect (dlss_dlaa, accumulate): engine_jitter = auto
+// jitters only then. Called by swapchain.cpp once per frame.
+void setTemporalChain(DeviceData* dd, bool on);
+// "refrakt (...)", "game (...)", "none: ..." for stats.json jitter_source; empty without engine camera.
+std::string jitterStatus(DeviceData* dd);
+
+// Engine camera of the frame just presented (camera scan on, the camera stamped on this
+// present's engine depth) for FrameContext::camera; false (out.valid = false) otherwise.
+// Valid after onPresent for that present.
+bool frameCamera(DeviceData* dd, refrakt::CameraInfo& out);
 
 // ---- pre-UI colour grab (HUD) ------------------------------------------------------
 // The injector snapshots the image that reaches the screen right after the 3D scene

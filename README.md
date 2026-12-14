@@ -66,8 +66,10 @@ inherits the layer's environment (refrakt launches it with a clean one).
   permissive shader packs compile, ReShade presets import, a curated pack list
   can be fetched (opt-in "from author" tier for packs that can't be
   redistributed). See [docs/fx.md](docs/fx.md).
-- **Presets**: Natural, Realism, Realism-DLSS5, Cinematic, Cinematic-GI, Film,
-  Photoreal, Bodycam, Competitive, Performance, Sharp.
+- **Presets**: None, Natural, Bodycam, Cinematic, Performance (refrakt's own
+  effects only, same look in post and injector mode). Heavy parts (SSGI,
+  DLSS 5) are per-preset options, asked once in the panel or set with
+  `--with` / `--without`.
 - **Depth**: refraktd runs refrakt's own depth model (trained on real engine
   depth and synthetic renders; ONNX Runtime CUDA/TensorRT, a few ms per frame),
   with temporal filtering, edge snapping to colour edges, an uncertainty map

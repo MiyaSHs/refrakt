@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: MIT-0
+// "auto_exposure" apply pass (own implementation): exposure from the adapted
+// log2 luminance in the 1x1 state, scaled in linear light. When it brightens,
+// a soft shoulder from 80% of white keeps every value that was below white
+// below white (no new clipping); hue kept.
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba16f) uniform image2D uColor;
+layout(set = 0, binding = 1) uniform sampler2D uState;
+layout(push_constant) uniform PC {
+    float key;        // target linear luminance of the metered average
+    float strength;   // 0..1 share of the full correction
+    float minEv;
+    float maxEv;
+    float compensation;  // EV added after the clamp
+    float pad0, pad1, pad2;
+} pc;
+
+vec3 srgb_to_linear(vec3 c)
+{
+    c = max(c, vec3(0.0));
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
+}
+vec3 linear_to_srgb(vec3 c)
+{
+    c = max(c, vec3(0.0));
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
+}
+layout(constant_id = 100) const int kWorkingSpace = 0;
+const float PAPER_WHITE = 2.5375;
+const float HDR_PEAK = 1000.0 / 203.0;
+vec3 to_linear(vec3 c) { return kWorkingSpace == 1 ? max(c, vec3(0.0)) / PAPER_WHITE : srgb_to_linear(c); }
+vec3 from_linear(vec3 c) { return kWorkingSpace == 1 ? c * PAPER_WHITE : linear_to_srgb(c); }
+
+float shoulder(float x, float knee, float top)
+{
+    if (x <= knee) return x;
+    float r = top - knee;
+    return knee + r * (1.0 - exp(-(x - knee) / r));
+}
+
+void main()
+{
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(uColor);
+    if (any(greaterThanEqual(px, sz))) return;
+    vec4 st = texelFetch(uState, ivec2(0), 0);
+    float ev = clamp(pc.strength, 0.0, 1.0) * (log2(max(pc.key, 1e-4)) - st.r);
+    ev = clamp(ev, pc.minEv, pc.maxEv) + pc.compensation;
+    if (st.g < 0.5 || isnan(ev) || abs(ev) < 1e-3) return;
+    vec4 c = imageLoad(uColor, px);
+    vec3 lin = to_linear(c.rgb);
+    vec3 outl = lin * exp2(ev);
+    float top = kWorkingSpace == 1 ? HDR_PEAK : 1.0;
+    float mx = max(outl.r, max(outl.g, outl.b));
+    float srcMx = max(lin.r, max(lin.g, lin.b));
+    if (mx > 0.8 * top && mx > srcMx) {
+        float t = max(shoulder(mx, 0.8 * top, top), min(srcMx, top));
+        outl *= t / mx;
+    }
+    vec3 outc = from_linear(outl);
+    outc = mix(outc, vec3(0.0), isnan(outc));
+    imageStore(uColor, px, vec4(clamp(outc, 0.0, kWorkingSpace == 1 ? 125.0 : 1.0), c.a));
+}

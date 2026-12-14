@@ -23,12 +23,15 @@ struct Stats {
     // Where the live depth / motion come from (provider.h depthSourceName /
     // motionSourceName); empty = not reported (field omitted).
     std::string depthSource, motionSource;
+    // Camera jitter in injector mode: "refrakt (...)", "game (...)" or "none: <why>"; empty = omitted.
+    std::string jitterSource;
     std::string profile;  // active per-game profile file (empty = refrakt.ini only)
     unsigned width = 0, height = 0;
     // Monotonic counters since swapchain creation: every vkQueuePresentKHR seen,
     // and those that went through the effect chain (smoke tests check processed > 0).
     uint64_t presents = 0, processed = 0;
     std::string governorJson;  // raw JSON object (Chain::governorJson()); omitted if empty
+    std::string fpsTargetJson;  // raw JSON object (Chain::fpsTargetJson()); omitted if empty
 };
 
 std::string statsToJson(const Stats& s);

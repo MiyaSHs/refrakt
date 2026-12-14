@@ -9,6 +9,8 @@
 //   gamescope frame lead     nested_vblank_lead_us = 0 | 3000 | 6000  (refrakt run only)
 //   NVIDIA Smooth Motion     smooth_motion = true|false              (refrakt run/inject)
 // The last FPS cap is remembered in [panel] fps_cap so "Off" does not lose it.
+//   Hold a frame rate         fps_target = N | 0  (lowers effect quality to keep N fps;
+//                             the last N is remembered in [panel] fps_target)
 #pragma once
 
 #include "inidoc.h"
@@ -32,6 +34,14 @@ inline constexpr int kLeadOffUs = 0, kLead3Us = 3000, kLead6Us = 6000, kLeadDefa
 LatencySettings readLatency(const IniDoc& d);
 // Writes every key of the section (idempotent).
 void writeLatency(IniDoc& d, const LatencySettings& s);
+
+// Frame-rate target ([general] fps_target, core fps_target.h): off = 0.
+struct FpsTargetSetting {
+    bool on = false;
+    int fps = 60;  // shown in the field (remembered while off)
+};
+FpsTargetSetting readFpsTarget(const IniDoc& d);
+void writeFpsTarget(IniDoc& d, const FpsTargetSetting& s);
 
 // One-line explanation of what the latency choices act on, for the stats
 // "mode" ("post", "injector", "gamescope" = refrakt's gamescope hook) or ""

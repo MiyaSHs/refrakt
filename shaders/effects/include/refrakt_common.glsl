@@ -22,7 +22,7 @@ layout(push_constant) uniform PC {
     vec2 invSize;
     float time;
     uint frame;
-    float p[10];
+    float p[16];  // kMaxGenericParams (include/refrakt/effect.h)
 } pc;
 
 // Returns false for invocations outside the image. Sets pixel and uv (pixel centre).

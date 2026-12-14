@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT-0
 // ResourcePool + ShaderCache.
+#include <refrakt/camera.h>
 #include <refrakt/dispatch.h>
 #include <refrakt/log.h>
 #include <refrakt/resources.h>
@@ -393,7 +394,9 @@ VkDescriptorSetLayout ShaderCache::standardSetLayout()
     VkDescriptorSetLayoutBinding b[kStandardBindings]{};
     for (uint32_t i = 0; i < kStandardBindings; ++i) {
         b[i].binding = i;
-        b[i].descriptorType = i == 0 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        b[i].descriptorType = i == 0                ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                              : i == kCameraBinding ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                                                    : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         b[i].descriptorCount = 1;
         b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
@@ -486,6 +489,21 @@ void ShaderCache::destroy()
     if (cache_) vk_->DestroyPipelineCache(device_, cache_, nullptr);
     cache_ = VK_NULL_HANDLE;
     device_ = VK_NULL_HANDLE;
+}
+
+bool publishCameraUbo(FrameContext& ctx)
+{
+    if (!ctx.pool) return false;
+    const uint32_t ring = frameRingSize(ctx);
+    BufferRef* b = ctx.pool->buffer("core", "camera", VkDeviceSize(ring) * kCameraUboStride,
+                                    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
+    if (!b || !b->mapped) return false;
+    const VkDeviceSize off = VkDeviceSize(ctx.frameIndex % ring) * kCameraUboStride;
+    const CameraUbo u = packCameraUbo(ctx.camera, ctx.frameIndex, ctx.jitter);
+    std::memcpy(static_cast<char*>(b->mapped) + off, &u, sizeof u);
+    ctx.cameraBuffer = b->buffer;
+    ctx.cameraOffset = off;
+    return true;
 }
 
 }  // namespace refrakt

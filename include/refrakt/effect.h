@@ -121,15 +121,19 @@ int registerGenericEffects(const std::string& dir);
 // registerGenericEffects() for every default dir (first dir wins on duplicates).
 int registerGenericEffectsFromDefaultDirs();
 
-// Push-constant block of the generic compute shader interface (64 bytes).
+// Parameters a shader-only effect can have (push constants p[0..15]; GLSL
+// refrakt_common.glsl declares the same array).
+constexpr size_t kMaxGenericParams = 16;
+
+// Push-constant block of the generic compute shader interface (88 bytes).
 struct GenericPushConstants {
     float size[2];
     float invSize[2];
     float time;
     uint32_t frame;
-    float p[10];
+    float p[16];  // kMaxGenericParams
 };
-static_assert(sizeof(GenericPushConstants) == 64);
+static_assert(sizeof(GenericPushConstants) == 88);
 
 // Runs a shader-only effect: binds the standard set (see contracts.md), pushes
 // constants, dispatches ceil(extent / workgroup). Descriptor sets are a ring of
@@ -147,7 +151,7 @@ public:
     void record(FrameContext&) override;
     bool setScaleFactor(float f) override;
 
-    float param(size_t i) const { return i < 10 ? params_[i] : 0.f; }
+    float param(size_t i) const { return i < kMaxGenericParams ? params_[i] : 0.f; }
     // Effective resolution scale (effects.json/ini resolution_scale * governor).
     float effectiveScale() const;
 
@@ -158,7 +162,7 @@ private:
 
     GenericEffectDesc desc_;
     std::string spirvPath_;
-    float params_[10] = {};
+    float params_[kMaxGenericParams] = {};
     VkDevice device_ = VK_NULL_HANDLE;
     const DeviceDispatch* vk_ = nullptr;
     VkPipeline pipeline_ = VK_NULL_HANDLE;   // owned by ShaderCache

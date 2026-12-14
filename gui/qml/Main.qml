@@ -41,6 +41,9 @@ ApplicationWindow {
         } else if (startPage === "save") {
             goTo("look")
             lookPage.openSave()
+        } else if (startPage === "options") {
+            goTo("look")
+            lookPage.openOptions(rk.currentPreset)
         } else if (startPage === "effects" || startEffect !== "") {
             goTo("look")
             if (startEffect !== "") lookPage.showSettings(startEffect, startOpenAll)
@@ -130,7 +133,7 @@ ApplicationWindow {
             onEditLook: win.goTo("look")
         }
         LookPage { id: lookPage; objectName: "lookPage" }
-        SettingsPage { id: settingsPage; active: stack.currentIndex === 2 }
+        SettingsPage { id: settingsPage; objectName: "settingsPage"; active: stack.currentIndex === 2 }
     }
 
     footer: StatusStrip {

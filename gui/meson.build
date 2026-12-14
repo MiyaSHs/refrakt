@@ -160,6 +160,18 @@ if gui_enabled
                'REFRAKT_CLI' : '/nonexistent', 'REFRAKT_PRESETS_DIR' : meson.project_source_root() / 'data' / 'presets'},
         suite : 'gui', timeout : 60)
     endforeach
+    # Settings page texts (latency, frame-rate target, depth model ...) at the
+    # minimum width and the default overlay width.
+    foreach _sz : ['480x800', '560x1000']
+      test('gui_panel_text_fit_settings_' + _sz, refrakt_panel,
+        args : ['--selftest', '--page', 'settings', '--check-text', '--size', _sz, '--mode', 'overlay',
+                '--screenshot', _st / 'text-fit-settings-' + _sz + '.png', '--expect-shown', 'fpsTarget,fpsTargetHint'],
+        env : {'QT_QPA_PLATFORM' : 'offscreen', 'REFRAKT_CONFIG' : _st / 'refrakt-textfit-settings.ini',
+               'XDG_RUNTIME_DIR' : _st / 'run', 'XDG_CACHE_HOME' : _st / 'cache',
+               'XDG_CONFIG_HOME' : _st / 'config',
+               'REFRAKT_CLI' : '/nonexistent', 'REFRAKT_PRESETS_DIR' : meson.project_source_root() / 'data' / 'presets'},
+        suite : 'gui', timeout : 120)
+    endforeach
     # text fit with every gate note shown (AMD, Overlay mode)
     test('gui_panel_text_fit_amd', refrakt_panel,
       args : ['--selftest', '--page', 'look', '--check-text', '--size', '480x800', '--gpu-vendor', 'amd',
@@ -185,6 +197,29 @@ if gui_enabled
              'XDG_RUNTIME_DIR' : _st / 'run', 'XDG_CACHE_HOME' : _st / 'cache',
              'REFRAKT_CLI' : '/nonexistent', 'REFRAKT_PRESETS_DIR' : meson.project_source_root() / 'data' / 'presets'},
       suite : 'gui', timeout : 60)
+    # Optional heavy parts popup (fixture look tests/presets-options/Cinematic.ini):
+    # NVIDIA without the DLSS 5 runtime (DLSS 5 greyed, 4K costs from stats),
+    # AMD (both greyed), NVIDIA idle with everything available (1080p costs).
+    _opt_tests = [
+      ['nvidia-noruntime', ['--gpu-vendor', 'nvidia', '--stats-json', files('tests/stats-overlay.json')], '0',
+       'presetOptionsPopup,presetOption_refrakt_ssgi,presetOptionsButton', 'presetOption_dlss5'],
+      ['amd', ['--gpu-vendor', 'amd', '--mode', 'overlay'], '0',
+       'presetOptionsPopup', 'presetOption_refrakt_ssgi,presetOption_dlss5'],
+      ['nvidia', ['--gpu-vendor', 'nvidia'], '1', 'presetOptionsPopup,presetOption_dlss5', ''],
+    ]
+    foreach _t : _opt_tests
+      _ini = configure_file(input : 'tests/options.ini', output : 'options-' + _t[0] + '.ini', copy : true)
+      test('gui_panel_options_' + _t[0], refrakt_panel,
+        args : ['--selftest', '--page', 'options', '--size', '560x1000',
+                '--screenshot', _st / 'options-' + _t[0] + '.png',
+                '--expect-shown', _t[3], '--expect-disabled', _t[4]] + _t[1],
+        env : {'QT_QPA_PLATFORM' : 'offscreen', 'REFRAKT_CONFIG' : _ini.full_path(),
+               'REFRAKT_DLSS5_RUNTIME' : _t[2],
+               'XDG_RUNTIME_DIR' : _st / 'run', 'XDG_CACHE_HOME' : _st / 'cache',
+               'REFRAKT_CLI' : '/nonexistent',
+               'REFRAKT_PRESETS_DIR' : meson.current_source_dir() / 'tests' / 'presets-options'},
+        suite : 'gui', timeout : 60)
+    endforeach
 
     foreach _t : _mode_tests
       _ini = configure_file(input : 'tests/modes.ini', output : 'modes-' + _t[0] + '.ini', copy : true)

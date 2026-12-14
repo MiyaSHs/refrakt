@@ -28,8 +28,6 @@ What follows is what is still open, roughly by area.
 - TF2 / native Source camera one frame off on moving frames.
 - gamescope crashes on SIGINT inside the NVIDIA shader compiler (upstream).
 - NVIDIA optical-flow re-probe in-process (off by default).
-- Film / Photoreal / Bodycam lose their `.fx`-based look where only a
-  compute queue is available; decide how those presets behave there.
 - gamescope patches on real DRM KWin, high refresh and VRR; frame-lead default.
 - Tearing on the gamescope Wayland backend.
 

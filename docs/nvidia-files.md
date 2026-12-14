@@ -163,3 +163,6 @@ helper (like the helper today), fed with refrakt's colour, motion and depth.
 All of this is MIT-0 refrakt code plus a JSON list of public facts (game names,
 Steam AppIDs, versions from press reports and NVIDIA news). No NVIDIA file,
 header or code is in the repo; the tests build synthetic PE files.
+
+`refrakt ngx-helper` (docs/ngx-helper.md) links the newest `dlssnr` and
+`latewarp` from this store into its private prefix; it never copies from games.

@@ -79,6 +79,39 @@ Item {
                                 : "NVIDIA GPU only. On this GPU it acts like Automatic: refrakt's own queue limiter."
                 }
                 Rectangle { Layout.fillWidth: true; height: 1; color: Theme.border; Layout.topMargin: Theme.s2 }
+                // [general] fps_target (core fps_target.h): quality steps, not a cap
+                RowLayout {
+                    objectName: "fpsTarget"
+                    Layout.fillWidth: true
+                    spacing: Theme.s2
+                    Switch {
+                        id: fpsTargetSwitch
+                        objectName: "fpsTargetSwitch"
+                        text: "Hold a frame rate"
+                        checked: rk.fpsTargetOn
+                        onToggled: rk.setFpsTarget(checked, fpsTargetBox.value)
+                    }
+                    Item { Layout.fillWidth: true }
+                    SpinBox {
+                        id: fpsTargetBox
+                        from: 10
+                        to: 1000
+                        editable: true
+                        value: rk.fpsTarget
+                        onValueModified: rk.setFpsTarget(rk.fpsTargetOn, value)
+                        Accessible.name: "Frame rate to hold"
+                    }
+                    Label { text: "fps" }
+                }
+                Label {
+                    objectName: "fpsTargetHint"
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    color: Theme.subtext
+                    font.pointSize: Theme.fCaption
+                    text: "When the game drops below this rate, refrakt lowers its own effects step by step (fewer AO, reflection and GI samples, lower effect resolution, fewer AI depth updates) and raises them again once there is room. It never goes above your settings and does not cap the frame rate. If lowering does not help (the game itself is the limit), it stops trying for a while."
+                }
+                Rectangle { Layout.fillWidth: true; height: 1; color: Theme.border; Layout.topMargin: Theme.s2 }
                 Switch {
                     objectName: "smoothMotionSwitch"
                     text: "NVIDIA Smooth Motion (driver frame generation)"

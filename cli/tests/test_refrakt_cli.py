@@ -77,6 +77,290 @@ class Presets(unittest.TestCase):
         self.assertIsNone(R.find_preset(".hidden"))
 
 
+OPT_PRESET = """[general]
+chain = refrakt_ssgi, refrakt_ssr, dlss5, sharpen
+[preset]
+optional = refrakt_ssgi, dlss5
+label.refrakt_ssgi = Bounced light (SSGI)
+needs.refrakt_ssgi = depth
+default.refrakt_ssgi = 1
+fallback.refrakt_ssgi = refrakt_gtao
+cost.refrakt_ssgi = 1080p 1.1 ms, 1440p 1.7 ms, 4K 3.2 ms
+label.dlss5 = DLSS 5 neural rendering
+needs.dlss5 = dlss5
+default.dlss5 = 0
+cost.dlss5 = 1080p 9 ms, 1440p 12 ms, 4K 20 ms
+[effect.refrakt_gtao]
+radius = 1.0
+[effect.sharpen]
+strength = 0.3
+"""
+
+
+class PresetOptions(unittest.TestCase):
+    """Optional heavy parts ([preset] optional / fallback / default / needs)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = Path(self.tmp.name)
+        self.shipped = t / "shipped"
+        self.shipped.mkdir()
+        (self.shipped / "Cinematic.ini").write_text(OPT_PRESET)
+        (self.shipped / "Natural.ini").write_text(OPT_PRESET)
+        self.cfg = t / "cfg/refrakt.ini"
+        self.cfg.parent.mkdir()
+        self.cfg.write_text(INI)
+        self.env = {"REFRAKT_PRESETS_DIR": str(self.shipped), "REFRAKT_CONFIG": str(self.cfg),
+                    "REFRAKT_GPU_VENDOR": "nvidia", "REFRAKT_DLSS5_RUNTIME": "1"}
+        self.saved = {k: os.environ.get(k) for k in self.env}
+        os.environ.update(self.env)
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def run_cli(self, *argv):
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = R.main(list(argv))
+        return rc, err.getvalue()
+
+    def chain(self):
+        return R.parse_list(R.ini_get(self.cfg.read_text(), "general", "chain"))
+
+    def test_parse_and_cost(self):
+        o = R.preset_options(OPT_PRESET)
+        self.assertEqual([x["id"] for x in o], ["refrakt_ssgi", "dlss5"])
+        self.assertEqual(o[0]["fallback"], "refrakt_gtao")
+        self.assertTrue(o[0]["default"])
+        self.assertFalse(o[1]["default"])
+        self.assertEqual(o[0]["costs"], {1080: 1.1, 1440: 1.7, 2160: 3.2})
+        self.assertEqual(R.cost_for_height(o[0]["costs"], None), 1.1)
+        self.assertEqual(R.cost_for_height(o[0]["costs"], 1600), 1.7)
+        self.assertEqual(R.cost_for_height(o[1]["costs"], 2160), 20.0)
+
+    def test_defaults_and_fallback(self):
+        self.assertEqual(self.run_cli("preset", "apply", "Cinematic")[0], 0)
+        self.assertEqual(self.chain(), ["refrakt_ssgi", "refrakt_ssr", "sharpen"])
+        text = self.cfg.read_text()
+        self.assertNotIn("[preset]", text)
+        self.assertNotIn("options.Cinematic", text)  # defaults are not remembered
+        self.assertIn("[effect.refrakt_gtao]", text)  # fallback section comes along
+
+    def test_with_without_aliases(self):
+        rc, _ = self.run_cli("preset", "apply", "Cinematic", "--without", "SSGI", "--with", "dlss5")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.chain(), ["refrakt_gtao", "refrakt_ssr", "dlss5", "sharpen"])
+        self.assertEqual(R.ini_get(self.cfg.read_text(), "panel", "options.Cinematic"), "dlss5")
+        with self.assertRaises(SystemExit):
+            self.run_cli("preset", "apply", "Cinematic", "--with", "bogus")
+
+    def test_bare_name_means_apply(self):
+        self.assertEqual(self.run_cli("preset", "Cinematic", "--with", "ssgi,dlss5")[0], 0)
+        self.assertEqual(self.chain(), ["refrakt_ssgi", "refrakt_ssr", "dlss5", "sharpen"])
+
+    def test_precedence(self):
+        self.cfg.write_text(R.ini_set(INI, "panel", "options.Cinematic", ""))
+        self.run_cli("preset", "apply", "Cinematic")  # remembered empty set beats default.X
+        self.assertEqual(self.chain(), ["refrakt_gtao", "refrakt_ssr", "sharpen"])
+        self.run_cli("preset", "apply", "Cinematic", "--with", "ssgi")  # CLI beats remembered
+        self.assertEqual(self.chain(), ["refrakt_ssgi", "refrakt_ssr", "sharpen"])
+        self.assertEqual(R.ini_get(self.cfg.read_text(), "panel", "options.Cinematic"), "refrakt_ssgi")
+        self.run_cli("preset", "apply", "Cinematic")  # now remembered
+        self.assertEqual(self.chain(), ["refrakt_ssgi", "refrakt_ssr", "sharpen"])
+
+    def test_retired_name_enables_option(self):
+        rc, err = self.run_cli("preset", "apply", "Cinematic-GI")
+        self.assertEqual(rc, 0)
+        self.assertIn("merged into 'Cinematic'", err)
+        self.cfg.write_text(R.ini_set(INI, "panel", "options.Natural", ""))
+        self.run_cli("preset", "apply", "Realism-DLSS5")
+        self.assertIn("dlss5", self.chain())
+        self.assertEqual(R.ini_get(self.cfg.read_text(), "panel", "preset"), "Natural")
+
+    def test_unavailable(self):
+        os.environ["REFRAKT_DLSS5_RUNTIME"] = "0"
+        rc, err = self.run_cli("preset", "apply", "Cinematic", "--with", "dlss5")
+        self.assertEqual(rc, 0)
+        self.assertIn("needs the DLSS 5 runtime", err)
+        self.assertIn("dlss5", self.chain())  # fail-open: left on when asked for
+        self.run_cli("preset", "apply", "Cinematic")  # remembered but unavailable: off
+        self.assertNotIn("dlss5", self.chain())
+        os.environ["REFRAKT_GPU_VENDOR"] = "amd"
+        caps = R.option_caps()
+        self.assertEqual(R.option_available(["depth"], caps), (False, "needs depth (AI depth off)"))
+        self.assertEqual(R.option_available(["nvidia"], caps), (False, "needs an NVIDIA GPU"))
+        self.assertEqual(R.option_available(["dlss5"], caps), (False, "needs an NVIDIA GPU"))
+
+    def test_list_json_options(self):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            R.main(["preset", "list", "--json"])
+        rows = {r["name"]: r for r in json.loads(out.getvalue())}
+        opts = rows["Cinematic"]["options"]
+        self.assertEqual([o["id"] for o in opts], ["refrakt_ssgi", "dlss5"])
+        for k in ("id", "label", "needs", "default", "cost", "available", "reason"):
+            self.assertIn(k, opts[0])
+
+
+class RetiredPresets(unittest.TestCase):
+    """Merged built-in looks map to their replacement; Debug is hidden."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = Path(self.tmp.name)
+        self.shipped = t / "shipped"
+        self.shipped.mkdir()
+        # a stale copy from an older install, plus the replacement
+        (self.shipped / "Photoreal.ini").write_text("[general]\nchain = fx:old.fx:Old\n")
+        (self.shipped / "Bodycam.ini").write_text("[general]\nchain = local_tonemap\n")
+        self.cfg = t / "cfg/refrakt.ini"
+        self.cfg.parent.mkdir()
+        self.cfg.write_text(INI)
+        self.user = t / "cfg/presets"
+        self.env = {"REFRAKT_PRESETS_DIR": str(self.shipped), "REFRAKT_CONFIG": str(self.cfg)}
+        self.saved = {k: os.environ.get(k) for k in self.env}
+        os.environ.update(self.env)
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def test_shipped_set(self):
+        src = sorted(p.stem for p in (R.SOURCE_ROOT / "data/presets").glob("*.ini"))
+        self.assertEqual(src, ["Bodycam", "Cinematic", "Debug", "Natural", "None", "Performance"])
+        for old, new in R.RETIRED_PRESETS.items():
+            self.assertNotIn(old, src)
+            self.assertIn(new, src)
+
+    def test_old_name_maps_with_note(self):
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            f = R.find_preset("Photoreal")
+        self.assertEqual(f.stem, "Bodycam")
+        self.assertIn("merged into 'Bodycam'", err.getvalue())
+        self.assertEqual(R.find_preset("realism", quiet=True).stem, "Natural")
+        self.assertEqual(R.find_preset("Sharp", quiet=True).stem, "Performance")
+        self.assertNotIn("Photoreal", R.list_presets())
+        self.assertNotIn("Photoreal", R.builtin_presets())
+
+    def test_user_preset_of_old_name_wins(self):
+        self.user.mkdir()
+        (self.user / "Film.ini").write_text("[general]\nchain = vignette\n")
+        self.assertEqual(R.find_preset("Film"), self.user / "Film.ini")
+        self.assertIn("Film", R.list_presets())
+
+    def test_debug_hidden_from_list(self):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            R.main(["preset", "list"])
+        self.assertNotIn("Debug", out.getvalue().split())
+        self.assertIn("None", out.getvalue().split())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            R.main(["preset", "list", "--all"])
+        self.assertIn("Debug", out.getvalue())
+
+
+class PresetSave(unittest.TestCase):
+    """`refrakt preset save NAME`: built-ins refused, user presets replaced."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = Path(self.tmp.name)
+        self.shipped = t / "shipped"
+        self.shipped.mkdir()
+        (self.shipped / "Shipped.ini").write_text("[general]\nchain = sharpen\n")
+        self.cfg = t / "cfg/refrakt.ini"
+        self.cfg.parent.mkdir()
+        self.cfg.write_text(INI + "[panel]\nlist = taa, sharpen\n")
+        self.user = t / "cfg/presets"
+        self.env = {"REFRAKT_PRESETS_DIR": str(self.shipped), "REFRAKT_CONFIG": str(self.cfg)}
+        self.saved = {k: os.environ.get(k) for k in self.env}
+        os.environ.update(self.env)
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def save(self, name):
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = R.main(["preset", "save", name])
+        return code, err.getvalue()
+
+    def test_builtin_refused_case_insensitive_and_none(self):
+        for n, shown in (("Shipped", "Shipped"), ("shipped", "Shipped"), ("None", "None"),
+                         ("NONE", "None"), (" none ", "None")):
+            code, err = self.save(n)
+            self.assertEqual(code, 1, n)
+            self.assertIn(f"{shown} is a built-in look: choose another name", err)
+        self.assertFalse(self.user.exists())  # nothing written
+        self.assertEqual((self.shipped / "Shipped.ini").read_text(), "[general]\nchain = sharpen\n")
+        self.assertNotIn("preset", R.ini_parse(self.cfg.read_text()).get("panel", {}))
+
+    def test_new_then_overwrite(self):
+        code, err = self.save("Mine (custom)")
+        self.assertEqual(code, 0)
+        self.assertIn("saved Mine (custom)", err)
+        f = self.user / "Mine (custom).ini"
+        d = R.ini_parse(f.read_text())
+        self.assertEqual(d["general"]["chain"], "taa, sharpen")
+        self.assertEqual(d["effect.sharpen"]["strength"], "0.6")
+        self.assertEqual(d["panel"]["list"], "taa, sharpen")
+        self.assertNotIn("enabled", d["general"])
+        self.assertEqual(R.ini_parse(self.cfg.read_text())["panel"]["preset"], "Mine (custom)")
+        self.assertEqual(R.find_preset("Mine (custom)"), f)
+        # overwrite (any case) replaces the file, no twin
+        self.cfg.write_text(R.ini_set(self.cfg.read_text(), "effect.sharpen", "strength", "0.9"))
+        code, err = self.save("mine (CUSTOM)")
+        self.assertEqual(code, 0)
+        self.assertIn("replaced Mine (custom)", err)
+        files = sorted(p.name for p in self.user.iterdir())
+        self.assertEqual(files, ["mine (CUSTOM).ini"])
+        self.assertEqual(R.ini_parse((self.user / files[0]).read_text())["effect.sharpen"]["strength"], "0.9")
+
+    def test_from_empty_chain(self):
+        self.cfg.write_text("[general]\nenabled = true\nchain =\n")
+        code, _ = self.save("Blank")
+        self.assertEqual(code, 0)
+        text = (self.user / "Blank.ini").read_text()
+        self.assertEqual(R.ini_parse(text)["general"]["chain"], "")
+        # applying it back gives an empty chain
+        self.assertEqual(R.ini_parse(R.apply_preset(INI, text))["general"]["chain"], "")
+
+    def test_invalid_name(self):
+        self.assertEqual(self.save("../x")[0], 1)
+        self.assertEqual(self.save(".hidden")[0], 1)
+
+    def test_shipped_wins_over_old_user_copy(self):
+        self.user.mkdir()
+        (self.user / "Shipped.ini").write_text("[general]\nchain = vignette\n")
+        self.assertEqual(R.find_preset("Shipped"), self.shipped / "Shipped.ini")
+
+
 class PresetAvailability(unittest.TestCase):
     """Presets whose effects are not installed are hidden (preset list / panel)."""
 
@@ -757,6 +1041,11 @@ class GlBackend(unittest.TestCase):
         self.assertEqual(g, "native")
         self.assertIn("32-bit", why)
         self.assertEqual(c("bogus", api="vulkan", bits=64, verified=False, check=None)[0], "native")
+        # auto + idle layer (empty chain): native GL, Zink costs fps; an explicit zink keeps Zink
+        g, why = c("auto", api="opengl", bits=64, verified=True, check=self.OK, idle="no effects in the chain")
+        self.assertEqual(g, "native")
+        self.assertIn("no effects", why)
+        self.assertEqual(c("zink", api="opengl", bits=64, verified=True, check=self.OK, idle="x")[0], "zink")
 
     def test_env(self):
         e = R.zink_env()
@@ -764,6 +1053,31 @@ class GlBackend(unittest.TestCase):
         self.assertEqual(e["MESA_LOADER_DRIVER_OVERRIDE"], "zink")
         if "__EGL_VENDOR_LIBRARY_FILENAMES" in e:  # Mesa's vendor first, the others after it
             self.assertIn("mesa", e["__EGL_VENDOR_LIBRARY_FILENAMES"].split(":")[0])
+
+    def test_mesa_dir(self):
+        """[zink] mesa_dir / REFRAKT_ZINK_MESA: a newer Mesa for Zink games, fail-open."""
+        with tempfile.TemporaryDirectory() as d:
+            lib = Path(d) / "usr/lib"
+            (lib / "dri").mkdir(parents=True)
+            old = os.environ.get(R.ZINK_MESA_VAR)
+            os.environ[R.ZINK_MESA_VAR] = str(lib)
+            try:
+                self.assertIsNone(R.zink_mesa_dir(check=lambda **k: (True, "zink")))  # incomplete
+                for f in ("libGLX_mesa.so.0", "libEGL_mesa.so.0", "dri/zink_dri.so"):
+                    (lib / f).write_bytes(b"")
+                self.assertEqual(R.zink_mesa_dir(check=lambda **k: (True, "zink")), str(lib))
+                self.assertIsNone(R.zink_mesa_dir(check=lambda **k: (False, "llvmpipe")))  # Zink broken
+                os.environ[R.ZINK_MESA_VAR] = ""
+                self.assertIsNone(R.zink_mesa_dir(check=lambda **k: (True, "zink")))
+            finally:
+                if old is None:
+                    os.environ.pop(R.ZINK_MESA_VAR, None)
+                else:
+                    os.environ[R.ZINK_MESA_VAR] = old
+            e = R.zink_env(str(lib))
+            self.assertEqual(e["LD_LIBRARY_PATH"].split(":")[0], str(lib))
+            self.assertEqual(e["LIBGL_DRIVERS_PATH"], str(lib / "dri"))
+            self.assertNotIn("LD_LIBRARY_PATH", R.zink_env())
 
     def test_build_inject(self):
         _, env = R.build_inject(["glxgears"], gl_backend="zink")
@@ -787,7 +1101,11 @@ class GlBackend(unittest.TestCase):
             self.assertEqual(R.elf_bits(str(g32)), 32)
             self.assertIsNone(R.elf_bits(str(Path(d) / "missing")))
             self.assertEqual(R.game_binary(["env", "A=1", str(g64), "-w"]), str(g64))
+            cfg = Path(d) / "refrakt.ini"
+            cfg.write_text("[general]\nenabled = true\nchain = sharpen\n")
             old = os.environ.pop(R.GL_BACKEND_VAR, None)
+            old_cfg = os.environ.get("REFRAKT_CONFIG")
+            os.environ["REFRAKT_CONFIG"] = str(cfg)
             calls = []
             ck = lambda: calls.append(1) or self.OK  # noqa: E731
             try:
@@ -795,13 +1113,29 @@ class GlBackend(unittest.TestCase):
                 self.assertEqual(R.resolve_gl_backend([str(g32)], "zink", "x", checker=ck)[0], "native")
                 self.assertEqual(R.resolve_gl_backend(["java", "-jar", "mc.jar"], None, "java",
                                                       checker=ck)[0], "zink")
+                # empty chain: auto runs native GL (no check), unless the layer is needed
+                cfg.write_text("[general]\nenabled = true\nchain =\n")
+                self.assertEqual(R.layer_idle_reason("java"), "no effects in the chain")
+                self.assertEqual(R.resolve_gl_backend(["java"], None, "java", checker=ck)[0], "native")
+                self.assertEqual(R.resolve_gl_backend(["java"], None, "java", checker=ck,
+                                                      layer_needed=True)[0], "zink")
+                # a per-game profile chain wins over refrakt.ini's
+                (Path(d) / "profiles").mkdir()
+                (Path(d) / "profiles" / "java.ini").write_text("[general]\nchain = vignette\n")
+                self.assertIsNone(R.layer_idle_reason("java"))
+                cfg.write_text("[general]\nenabled = false\nchain = sharpen\n")
+                self.assertEqual(R.layer_idle_reason(None), "refrakt is disabled")
                 os.environ[R.GL_BACKEND_VAR] = "native"
                 self.assertEqual(R.resolve_gl_backend(["java"], None, "java", checker=ck)[0], "native")
             finally:
                 os.environ.pop(R.GL_BACKEND_VAR, None)
                 if old is not None:
                     os.environ[R.GL_BACKEND_VAR] = old
-            self.assertEqual(len(calls), 2)  # no check for 32-bit or native
+                if old_cfg is None:
+                    os.environ.pop("REFRAKT_CONFIG", None)
+                else:
+                    os.environ["REFRAKT_CONFIG"] = old_cfg
+            self.assertEqual(len(calls), 3)  # no check for 32-bit, native or an idle layer
 
     def test_check_detects_llvmpipe(self):
         class P:

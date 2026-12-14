@@ -60,8 +60,13 @@ _dlss_normals_spv = custom_target('dlss_normals_spv',
              '-I' + _dlss_ss / 'shaders', '-I' + _dlss_ss / 'third_party' / 'xegtao',
              '--vn', 'rdlss_normals_spv', '@INPUT@', '-o', '@OUTPUT@'])
 
+_dlss_bias_spv = custom_target('dlss_bias_spv',
+  input : 'shaders/dlss_bias.comp',
+  output : 'dlss_bias_spv.h',
+  command : [_dlss_glslang, '-V', '--target-env', 'vulkan1.0', '--vn', 'rdlss_bias_spv', '@INPUT@', '-o', '@OUTPUT@'])
+
 refrakt_dlss_lib = static_library('refrakt_dlss',
-  'src/dlss_effect.cpp', _dlss_normals_spv,
+  'src/dlss_effect.cpp', _dlss_normals_spv, _dlss_bias_spv,
   include_directories : dlss_inc,
   dependencies : [vulkan_dep, refrakt_core_dep, dlss_logic_dep, _ngx_hdr_dep],
   link_with : dlss_ngx_lib,

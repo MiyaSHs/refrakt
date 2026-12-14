@@ -37,8 +37,25 @@ bool applyParam(Params& p, std::string_view n, float v)
     else if (n == "ghost_guard") c.ghostGuard = clampF(v, 0.f, ComposeSettings::kGuardOff);
     else if (n == "send_every") c.sendEvery = clampU(v, 1, 8);
     else if (n == "max_age_ms") c.maxAgeMs = clampU(v, 20, 1000);
+    else if (n == "helper") p.helper = static_cast<HelperChoice>(clampU(v, 0, 2));
     else return false;
     return true;
+}
+
+HelperChoice resolveHelper(HelperChoice want, bool refraktHelperUsable)
+{
+    if (want != HelperChoice::Auto) return want;
+    return refraktHelperUsable ? HelperChoice::Refrakt : HelperChoice::External;
+}
+
+const char* helperName(HelperChoice h)
+{
+    switch (h) {
+    case HelperChoice::Auto: return "auto";
+    case HelperChoice::Refrakt: return "refrakt";
+    case HelperChoice::External: return "external";
+    }
+    return "?";
 }
 
 const char* styleName(uint32_t s)

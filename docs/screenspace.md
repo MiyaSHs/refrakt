@@ -285,17 +285,13 @@ a working alternative until cross-effect shared textures are supported.
 
 ## Presets
 
-`data/presets/Cinematic-GI.ini`: `refrakt_gtao` (intensity 0.5, CRCGI already
-shadows contact areas), CRCGI (intensity 0.8, saturationboost 0.8), light bloom, vibrance, sharpen, vignette, auto
-order, `[fx] depth_ratio = 40`.
-
-`Realism.ini` / `Realism-DLSS5.ini`: GTAO 0.55 + CRCGI at 0.6 (saturation
-boost 0.7, so warm scenes do not glow) + light `fog_depth` haze + filmic
-tonemap + light bloom + gentle sharpen (+ dlss5). `Cinematic.ini` and
-`Performance.ini` use `refrakt_gtao` too. (The presets stay on `refrakt_gtao`:
-`refrakt_ssgi`, docs/ssgi.md, is an opt-in alternative until it is no slower
-than GTAO for AO-only and its GI has passed the ghosting test.) Table with costs:
-docs/depth-effects.md "Presets".
+Historic (until 2026-12-14): Cinematic-GI used CRCGI (intensity 0.8,
+saturationboost 0.8, `[fx] depth_ratio = 40`) and Realism / Realism-DLSS5 used
+GTAO + CRCGI. Since the presets rework the built-in looks use only refrakt's
+own effects (CRCGI is a ReShade effect and is skipped in post mode): Natural,
+Bodycam and Performance use `refrakt_gtao`, Cinematic uses `refrakt_ssgi` with
+GI as an optional part (GTAO when off). CRCGI stays available as an `fx:`
+effect for user presets. Table with costs: docs/depth-effects.md "Presets".
 
 ## Not done
 

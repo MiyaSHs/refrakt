@@ -27,6 +27,23 @@ Status (2026-12-14 12:15):
   The warp can be judged in real play with it (steps below).
 - Unreal Engine is not started.
 
+Status of the Vulkan route (2026-12-14 15:00, "Vulkan route" below):
+- **Native Linux NGX can't run Frame Warp.** The Linux NGX core reports
+  `Latewarp.Available=0` (FeatureNotFound), and the driver ships no Linux
+  latewarp snippet.
+- **Through Wine it works.** A small Windows helper, `refrakt-lw-helper.exe`,
+  runs the warp on its own VkDevice. It uses the Wine NGX core's Vulkan API and
+  `nvngx_latewarp.dll` 310.7.0. The warp costs 0.087 ms GPU at 720p and
+  0.17-0.22 ms at 1080p.
+- **Zero-copy sharing with Linux processes works.** The helper exports its
+  images, and the Linux side imports them through `pidfd_getfd`.
+- The per-frame hop costs 0.74-0.88 ms median on the CPU clock from start to
+  output (`refrakt-lw-bench`, 1080p). From the mouse sample to the warped output
+  it is 0.55-0.61 ms.
+- Real GMod frames warp correctly offline, with the HUD kept in place.
+- **Not done:** the layer integration (present-path split), the camera and
+  mouse feed, and in-game runs.
+
 ## What the pieces are
 
 **The add-on**: [chasmlol/reflex2-framewarp-reshade](https://github.com/chasmlol/reflex2-framewarp-reshade)
@@ -371,6 +388,177 @@ terminal's display variables. Keep game exe paths out of the command lines of
 such tools (pass them through a variable or symlink), so process detectors
 don't mistake them for games.
 
+## Vulkan route: Frame Warp for any Vulkan/DXVK game (2026-12-14)
+
+Goal: Frame Warp from refrakt's own Vulkan layer. That covers GMod and TF2
+(DXVK / `-vulkan`), native Vulkan games and vkd3d games, with no ReShade and no
+per-game code hooks.
+
+### Native Linux NGX: not possible (driver 620.85.02)
+
+Run `refrakt-ngx-probe --feature lw` (built with `-Ddlss=enabled`):
+
+```
+caps: Latewarp.Available=0 init=0xbad00004(FeatureNotFound) needsDriver=0
+RESULT create(latewarp=15, 1920x1080) = 0xbad0000b UnableToInitializeFeature
+```
+
+`libnvidia-ngx.so` loads only snippets named `libnvidia-ngx-*.so`, signed by
+NVIDIA (it loads them through a memfd after a signature check). The driver
+ships only `libnvidia-ngx-builtin-dlssd.so`, and no Linux latewarp snippet
+exists. A native process can't load `nvngx_latewarp.dll` either: that would
+take a PE loader plus Windows-ABI thunks for every Vulkan call, against an
+internal core/snippet interface. So in-process Frame Warp in refrakt's layer
+waits on NVIDIA.
+
+### Through Wine: works
+
+`effects/framewarp/helper/lw_helper.cpp` builds `refrakt-lw-helper.exe` with
+clang-cl and the xwin toolchain (`helper/build.sh`).
+- **MSVC ABI is required, so not mingw.** `NVSDK_NGX_Parameter` has
+  overloaded virtuals, and MSVC and Itanium order them differently in the
+  vtable.
+- It runs under Wine with the driver's Wine NGX core
+  (`/usr/lib/nvidia/wine/_nvngx.dll`, copied into the prefix's `system32` as
+  Proton does).
+- It creates its own VkDevice through winevulkan and initialises NGX with the
+  core's `NVSDK_NGX_VULKAN_Init_Ext2`. The public `Init` signature answers
+  `OutOfDate`, as on Linux.
+- The core finds `nvngx_latewarp.dll` in the exe's folder.
+
+What the prefix needs:
+- dxvk-nvapi (`nvapi64.dll`). The core asks NvAPI for the GPU architecture;
+  without it, init fails with `PlatformError`.
+- DXVK's `dxgi.dll`. dxvk-nvapi needs a DXGI factory.
+- A display for the Vulkan surface extensions. The tests use a hidden kwin
+  from `tools/lib/hidden-display.sh`.
+
+GE-Proton ships both DLLs; copy them from its `files/lib/wine/{nvapi,dxvk}`.
+The tests used system Wine 11.23, a scratch prefix, and the overrides
+`nvapi64,dxgi,d3d11,d3d10core=n`.
+
+Results (RTX 5060 Ti, driver 620.85.02, `nvngx_latewarp.dll` 310.7.0):
+- `--selftest` (synthetic checker floor, near box, wall; 2 degree yaw):
+  - init Success, `Latewarp.Available=1`;
+  - the core logs `feature latewarp snippet ... version: 310.7.0`;
+  - create Success at 1280x720;
+  - 8/8 evaluates, 0.087 ms GPU each;
+  - visibly warped: parallax between the box and the wall, inpainted left edge.
+  - Sheet: `$REFRAKT_QA_DIR/framewarp/vk_helper_selftest_yaw2.png`.
+- `--replay` with a real GMod frame from a layer dump with the pre-UI grab
+  (`tools/framewarp/lw_replay_prep.py`, gm_construct, 1920x1080):
+  - 0.22 ms GPU with the HUD path;
+  - the scene turns, and the HUD (health, hints, net graph) stays in place;
+  - the left edge is inpainted; at 3 degrees a smear is visible there.
+  - The viewmodel (gun) is part of the scene in Source, so it turns with it.
+    It should go into `Latewarp.NoWarpMask` (to do).
+  - Sheet: `$REFRAKT_QA_DIR/framewarp/vk_helper_gmod_replay_yaw1_3.png`.
+
+### Sharing frames with the Linux side, zero-copy
+
+Linux to Wine does not work in Wine 11:
+- winevulkan imports only handles that name a wineserver D3DKMT object;
+- a handle made with `wine_server_fd_to_handle` is not one, so winevulkan
+  silently allocates new memory (`Unsupported memory fd type`);
+- PE code can't receive fds either: no `SCM_RIGHTS`, and Wine's syscall user
+  dispatch traps raw syscalls.
+
+Wine to Linux works:
+1. The helper allocates exportable images (`OPAQUE_WIN32`, dedicated).
+   winevulkan stores the host driver's opaque fd in a D3DKMT object and keeps a
+   handle to it in the process handle table. (The NT handle that
+   `vkGetMemoryWin32HandleKHR` returns is a "shared" wrapper:
+   `wine_server_handle_to_fd` answers `OBJECT_TYPE_MISMATCH`.)
+2. The helper lists the handles that resolve to fds before and after
+   `vkAllocateMemory`. The single new one is the D3DKMT object, and
+   `wine_server_handle_to_fd` gives its fd in the helper process.
+3. The Linux side started the helper, so it is the helper's ancestor. It takes
+   the fd with `pidfd_getfd` (Yama `ptrace_scope` 1 allows ancestors) and
+   imports it as `OPAQUE_FD` with the same image parameters.
+
+`refrakt-lw-share-probe`: 256x256 RGBA8 read back with 0 of 65,536 pixels
+wrong.
+
+Timeline semaphores can't be shared this way: Wine's D3DKMT sync objects hand
+out no fd. So the per-frame sync runs on the CPU (fence waits plus two FIFOs).
+
+### Protocol and cost per frame
+
+`effects/framewarp/include/lw_protocol.h` defines the shared state and the
+messages:
+- `LwControl` is a file in `$XDG_RUNTIME_DIR`, mapped by both sides. It holds
+  the slot fds, sizes and formats, the cameras, and the status.
+- The FIFOs `req` and `done` carry `LwMsg` (kReady, kWarp, kDone, kQuit).
+
+The helper is started with `--serve CTRL REQ DONE W H`. It exports the
+HUD-less, depth, output, UI and backbuffer slots, then answers each kWarp:
+1. turns the cameras into the 128-byte matrix buffer;
+2. runs the NGX evaluate;
+3. waits for its fence;
+4. sends kDone.
+
+`refrakt-lw-bench` runs the Linux half without a game. It uses a GMod replay
+frame at 1080p and 300 frames on a GPU shared with training (about 50 %
+busy). Times are milliseconds on the CPU clock:
+
+| HUD | sync | copy-in | hop (helper CPU / NGX GPU) | copy-out | added total | mouse sample -> output ready |
+|---|---|---|---|---|---|---|
+| off | FIFO | 0.145 | 0.363 (0.335 / 0.171) | 0.157 | **0.74** (p95 3.7) | **0.55** (p95 2.7) |
+| on | FIFO | 0.233 | 0.388 (0.359 / 0.193) | 0.169 | **0.88** (p95 3.2) | **0.58** (p95 2.7) |
+| on | spin | 0.222 | 0.399 (0.373 / 0.193) | 0.175 | 0.88 (p95 3.6) | 0.61 (p95 2.5) |
+
+How to read it:
+- The FIFO hand-over costs about 0.03 ms (hop minus helper CPU). Spinning on
+  the control block gains nothing, so FIFO is the default.
+- The p95/max tails come from the shared GPU (training), not from the
+  hand-over.
+- Compared with warp off, every frame reaches present about 0.8 ms later.
+- In return, camera rotation shows the input from about 0.6 ms before the
+  present instead of input from before the game's simulation (a whole frame
+  or more).
+- The real mouse-to-scanout number needs the latency bench in a game with
+  the layer integration (not done).
+
+### Layer integration (designed, not built)
+
+The hop can't happen inside an effect's `record()`. The chain is one command
+buffer, and the hop needs a CPU wait. The design is a present-path split in
+`layer/src/swapchain.cpp`, the same shape as the same-frame NVOF split already
+there:
+1. The main submit runs the chain as now. It then copies the pre-UI frame,
+   depth (engine depth -> R32F; any affine inverse depth with
+   `DepthInverted`), the HUD colour + alpha and the final frame into the
+   shared slots, and signals a fence instead of `done`.
+2. The layer samples the mouse. late_warp's evdev reader and calibration give
+   degrees per count and the input-to-frame latency. The rotation since the
+   frame's input becomes the target camera: rendered camera = identity view,
+   target = yaw/pitch, projection from the engine FOV (Source: 75 horizontal
+   at 4:3). Pure rotation needs no absolute engine camera.
+3. Write kWarp, read kDone (about 0.4 ms).
+4. A tail submit copies the warped output into the swapchain image and signals
+   `done`. Present follows.
+
+Other parts:
+- **Helper lifecycle.** The layer starts the helper itself, so it is the
+  helper's ancestor for `pidfd_getfd`. It uses its own prefix under
+  `~/.local/share/refrakt/framewarp/prefix` and the Wine set up as above. A
+  resize means a new helper. It fails open: any error, and frames pass
+  unwarped.
+- **Viewmodel.** For the Source viewmodel, mark the draws after the viewmodel
+  depth-range change into a no-warp mask. The engine profile already sees
+  those draws.
+- **Under Proton/pressure-vessel**, the layer runs inside the container. The
+  helper's Wine must be reachable from there (Proton's own `files/bin/wine`
+  is).
+
+### Rules
+
+Only the helper's source is in the repo (MIT-0). It is built against the
+public NGX SDK headers that meson fetches (never committed), with the xwin
+sysroot the user accepted. No NVIDIA or Microsoft binary is committed.
+`nvngx_latewarp.dll` stays bring-your-own (`refrakt nvidia-files get
+latewarp`).
+
 ## Next steps
 
 (a) **Launcher glue**: written (above). Still to do:
@@ -427,3 +615,11 @@ without FG.
 
 Anti-cheat blocklist authoritative (anti-cheat games are never run). Hidden display, muted, refrakt layer off, only our PIDs killed, saves
 backed up and verified restored, nothing vendored in any repo.
+
+## Unified helper (2026-12-14)
+
+`refrakt-ngx-helper.exe` (docs/ngx-helper.md) contains every lw_helper mode
+unchanged and also builds as `refrakt-lw-helper.exe`; `lw_protocol.h` v1 stays
+the Frame Warp protocol. Convergence plan (switch framewarp to the `ngx-pfx`
+prefix, one process for both features, one channel family) is in
+docs/ngx-helper.md.

@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: MIT-0
 # Shipped read-only presets (share/refrakt/presets). The panel lists them next
-# to the user's own presets in ~/.config/refrakt/presets.
-refrakt_presets = files('presets/Natural.ini', 'presets/Realism.ini', 'presets/Realism-DLSS5.ini',
-                        'presets/Photoreal.ini', 'presets/Bodycam.ini', 'presets/Cinematic.ini',
-                        'presets/Cinematic-GI.ini', 'presets/Film.ini', 'presets/Competitive.ini',
-                        'presets/Performance.ini', 'presets/Sharp.ini', 'presets/Debug.ini')
+# to the user's own presets in ~/.config/refrakt/presets. Debug is a developer
+# view (hidden from the picker and `refrakt preset list` without --all).
+# Merged looks (Photoreal, Realism, Realism-DLSS5, Cinematic-GI, Film,
+# Competitive, Sharp) map to their replacement: cli/refrakt.py RETIRED_PRESETS.
+refrakt_presets = files('presets/None.ini', 'presets/Natural.ini',
+                        'presets/Bodycam.ini', 'presets/Cinematic.ini', 'presets/Performance.ini',
+                        'presets/Debug.ini')
 install_data(refrakt_presets, install_dir : get_option('datadir') / 'refrakt' / 'presets')
 # per-game effect hints (cli/refrakt_games.py: games info, panel hints, run/inject log)
 install_data('game_hints.json', install_dir : get_option('datadir') / 'refrakt')

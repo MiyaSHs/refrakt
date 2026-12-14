@@ -34,6 +34,7 @@ import torch
 from .data import normalize
 from .evaluate_multi import EvalSet, beats_everywhere, evaluate_all, make_sets, table
 from .losses import halo_loss
+from .losses import flow_consistency_loss
 from .losses import distill_grad_loss, edge_band, interior_kd_loss, facet_interior, lowpass_interior, smooth_loss, edge_loss, flat_loss, log_depth_loss, prior_loss, sky_far_loss, gradient_loss, shift_consistency_loss, ssi_loss, temporal_pair_loss
 from .multidata import CachedSet, balanced_weights, discover, load_dataset
 from .student import Student, load_student
@@ -121,6 +122,19 @@ def main(argv=None):
     ap.add_argument("--eval-minutes", type=float, default=20)
     ap.add_argument("--eval-frames", type=int, default=120)
     ap.add_argument("--eval-steps", type=int, default=0, help="also evaluate every N steps (comparable arms)")
+    ap.add_argument("--ema", type=float, default=0.0,
+                    help="EMA of the weights with this decay (e.g. 0.999); with --eval-steps also saves emaN.pt, "
+                         "and student_ema.pt at the end (the in-training eval stays on the raw weights)")
+    ap.add_argument("--no-overlay-train", action="store_true",
+                    help="drop train frames listed in DATASET/overlay_masked.jsonl (HUD / popup leftovers; eval unchanged)")
+    ap.add_argument("--clip-sets", default="", help="comma list of clip datasets (frame pairs + engine motion, "
+                    "refrakt_ml.clips) for the temporal-consistency regulariser; images + motion only, never depth")
+    ap.add_argument("--clip-batch", type=int, default=2, help="clip pairs per step")
+    ap.add_argument("--w-flow", type=float, default=0.0,
+                    help="temporal-consistency weight; negative = calibrate to that fraction of the loss after --flow-calib steps")
+    ap.add_argument("--flow-calib", type=int, default=50)
+    ap.add_argument("--seed", type=int, default=None, help="seed python / numpy / torch (A/B runs)")
+    ap.add_argument("--ema-start", type=int, default=1000, help="step at which the EMA copy starts")
     ap.add_argument("--cycle-steps", type=int, default=0,
                     help="step-based cosine LR cycle instead of --cycle-minutes (arms whose speed differs stay comparable)")
     ap.add_argument("--rescan-minutes", type=float, default=5)
@@ -159,6 +173,12 @@ def main(argv=None):
                     "higher and bleed no higher (OUT/gate_ref.json, if present, supplies reference values missing "
                     "from the state)")
     a = ap.parse_args(argv)
+    if a.seed is not None:  # A/B arms: same init noise, sampler order and augmentation draws
+        import random
+        import numpy as np
+        random.seed(a.seed)
+        np.random.seed(a.seed)
+        torch.manual_seed(a.seed)
     dev = "cuda"
     os.makedirs(a.out, exist_ok=True)
     logf = open(os.path.join(a.out, "log.jsonl"), "a")
@@ -207,10 +227,12 @@ def main(argv=None):
         w0 = [(p, p.detach().clone()) for p in model.parameters() if p.requires_grad]
         note(f"L2-SP toward the start weights: {sum(p.numel() for p, _ in w0) / 1e6:.1f} M params, {a.l2sp} per step")
     st = {"step": 0, "elapsed": 0.0, "cycle_t0": 0.0, "cycle_peak": 1.0, "best": None, "sig": None, "datasets": []}
+    ema = {}  # name -> fp32 tensor; filled at --ema-start
     if a.resume:
         ck = torch.load(a.resume, map_location="cpu", weights_only=False)
         model.load_state_dict(ck["model"])
         opt.load_state_dict(ck["opt"])
+        ema.update({k: v.to(dev) for k, v in (ck.get("ema") or {}).items()})
         st.update(ck.get("state", {}))
         note(f"resumed {a.resume} at step {st['step']}")
     t0 = time.time() - st["elapsed"]
@@ -223,8 +245,21 @@ def main(argv=None):
         ck = {"model": model.state_dict(), "opt": opt.state_dict(), "step": st["step"], "elapsed": st["elapsed"],
               "start": a.start, "config": model.net.config.to_dict() if hasattr(model.net, "config") else None,
               "h": a.h, "w": a.w, "args": vars(a), "state": st}
+        if ema and name == "student.pt":
+            ck["ema"] = ema
         if extra:
             ck.update(extra)
+        p = os.path.join(a.out, name)
+        torch.save(ck, p + ".tmp")
+        os.replace(p + ".tmp", p)
+
+    def save_ema(name):  # the EMA weights as a plain student checkpoint (load_student reads "model")
+        if not ema:
+            return
+        sd = model.state_dict()
+        ck = {"model": {k: v.to(sd[k].dtype) for k, v in ema.items()}, "step": st["step"], "start": a.start,
+              "config": model.net.config.to_dict() if hasattr(model.net, "config") else None,
+              "h": a.h, "w": a.w, "args": vars(a), "ema_decay": a.ema}
         p = os.path.join(a.out, name)
         torch.save(ck, p + ".tmp")
         os.replace(p + ".tmp", p)
@@ -248,6 +283,12 @@ def main(argv=None):
             if not e:  # still being captured / split not final: never train on a set without a held-out split
                 note(f"dataset {n}: train {len(t)}, test 0 -> skipped until it has a held-out split")
                 continue
+            ov = os.path.join(r, "overlay_masked.jsonl")
+            if a.no_overlay_train and os.path.exists(ov):  # HUD-clean training: drop frames with a masked overlay
+                bad_ov = {json.loads(l)["id"] for l in open(ov) if l.strip()}
+                k0 = len(t)
+                t = [x for x in t if x["id"] not in bad_ov]
+                note(f"dataset {n}: {k0 - len(t)} train frames with a masked screen overlay dropped")
             tr += t
             note(f"dataset {n}: train {len(t)}, test {len(e)}")
         from .multidata import parse_shares
@@ -419,6 +460,17 @@ def main(argv=None):
         if e_ <= n_:
             e_ += _dt.timedelta(days=1)
         end = min(end, now() + (e_ - n_).total_seconds())
+    clip_it = None
+    if a.clip_sets and a.w_flow:
+        from .clips import ClipPairs, clip_records
+
+        crec, cnotes = clip_records(a.datasets, a.clip_sets.split(","))
+        for n_ in cnotes:
+            note(n_)
+        cl = torch.utils.data.DataLoader(ClipPairs(crec, a.h, a.w), batch_size=a.clip_batch, num_workers=1,
+                                         sampler=torch.utils.data.RandomSampler(crec, replacement=True, num_samples=10**8),
+                                         drop_last=True, prefetch_factor=2)
+        clip_it = iter(cl)
     done = False
     while not done:
         for bt in loader:
@@ -477,6 +529,23 @@ def main(argv=None):
                          f"halo {cal[1] / cal[2]:.4g} over {cal[2]} steps -> {f:.0%} of the loss)")
             w_halo = a.w_halo if a.w_halo > 0 else (st.get("w_halo") or 0.0)
             loss = loss + w_halo * l_halo
+            l_flow = pa.sum() * 0
+            if clip_it is not None:  # temporal consistency on real consecutive frames (images + engine motion only)
+                cb = next(clip_it)
+                nc = cb["cur"].shape[0]
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    yc = model(normalize(torch.cat([cb["cur"], cb["prev"]]).to(dev, non_blocking=True))).float()
+                l_flow = flow_consistency_loss(yc[:nc], yc[nc:], cb["flow"].to(dev), cb["mask"].to(dev))
+                if a.w_flow < 0 and st.get("w_flow") is None:  # calibration: measure, do not train on it yet
+                    fc = st.setdefault("flow_cal", [0.0, 0.0, 0])
+                    fc[0], fc[1], fc[2] = fc[0] + float(loss.detach()), fc[1] + float(l_flow.detach()), fc[2] + 1
+                    if fc[2] >= a.flow_calib:
+                        f = -a.w_flow
+                        st["w_flow"] = f / (1 - f) * fc[0] / max(fc[1], 1e-8)
+                        note(f"temporal (flow) weight calibrated: {st['w_flow']:.4g} (mean total {fc[0] / fc[2]:.4g}, "
+                             f"flow term {fc[1] / fc[2]:.4g} over {fc[2]} steps -> {f:.0%} of the loss)")
+                w_flow = a.w_flow if a.w_flow > 0 else (st.get("w_flow") or 0.0)
+                loss = loss + w_flow * l_flow
             if not torch.isfinite(loss):
                 terms = {"ssi": l_ssi, "grad": l_grad, "edge": l_edge, "temporal": l_t, "flat": l_flat, "sky": l_sky, "log": l_log, "prior": l_prior}
                 bad_t = [k for k, v in terms.items() if not torch.isfinite(torch.as_tensor(v)).all()]
@@ -507,10 +576,19 @@ def main(argv=None):
                     for p_, p0 in w0:
                         p_.sub_(a.l2sp * (p_ - p0))
             st["step"] += 1
+            if a.ema and st["step"] >= a.ema_start:
+                with torch.no_grad():
+                    for k_e, v_e in model.state_dict().items():
+                        if not v_e.is_floating_point():
+                            ema[k_e] = v_e.clone()
+                        elif k_e not in ema:
+                            ema[k_e] = v_e.detach().float().clone()
+                        else:
+                            ema[k_e].lerp_(v_e.float(), 1 - a.ema)
             if st["step"] % 20 == 0 or st["step"] == 1:
                 rec = {"step": st["step"], "t": round(now(), 1), "lr_sc": round(sc, 4), "loss": round(loss.item(), 5),
                        "ssi": round(l_ssi.item(), 5), "grad": round(float(l_grad), 5), "edge": round(float(l_edge), 5),
-                       "distill": round(float(l_dist), 5), "temporal": round(float(l_t), 5), "flat": round(float(l_flat), 5), "sky": round(float(l_sky), 5), "log": round(float(l_log), 5), "kd": round(float(l_kd), 5), "prior": round(float(l_prior), 5),
+                       "distill": round(float(l_dist), 5), "temporal": round(float(l_t), 5), "flowc": round(float(l_flow), 5), "flat": round(float(l_flat), 5), "sky": round(float(l_sky), 5), "log": round(float(l_log), 5), "kd": round(float(l_kd), 5), "prior": round(float(l_prior), 5),
                        "vram_gb": round(torch.cuda.max_memory_reserved() / 2**30, 2)}
                 print(json.dumps(rec), flush=True)
                 logf.write(json.dumps(rec) + "\n")
@@ -523,6 +601,7 @@ def main(argv=None):
                 save()
                 if a.eval_steps and st["step"] % a.eval_steps == 0:  # kept for offline selection / comparison
                     save(f"step{st['step']}.pt")
+                    save_ema(f"ema{st['step']}.pt")
                 evaluate()
                 last_eval = st["last_eval_t"] = now()
             if now() - last_scan > a.rescan_minutes * 60:
@@ -556,6 +635,7 @@ def main(argv=None):
     if stop["flag"]:
         note(f"SIGTERM: saved at step {st['step']}")
         return 0
+    save_ema("student_ema.pt")
     evaluate()
     open(os.path.join(a.out, "DONE"), "w").write(f"{st['step']}\n")
     note(f"done at step {st['step']}")

@@ -52,6 +52,38 @@ def temporal_pair_loss(pred_t, pred_p, target_t, w_t, rgb_t, rgb_p, static_thr=0
     return (static * d).sum() / static.sum().clamp(min=1.0)
 
 
+def warp_prev(pred_prev, flow):
+    """pred_prev (B,H,W) sampled at p + flow(p) (flow (B,2,H,W), current -> previous px) -> (warped, in-bounds)."""
+    B, H, W = pred_prev.shape
+    ys, xs = torch.meshgrid(torch.arange(H, device=flow.device, dtype=flow.dtype),
+                            torch.arange(W, device=flow.device, dtype=flow.dtype), indexing="ij")
+    px, py = xs + flow[:, 0], ys + flow[:, 1]
+    grid = torch.stack([2 * px / max(W - 1, 1) - 1, 2 * py / max(H - 1, 1) - 1], -1)
+    wp = torch.nn.functional.grid_sample(pred_prev[:, None].float(), grid.float(), mode="bilinear",
+                                         padding_mode="border", align_corners=True)[:, 0]
+    inb = (px >= 0) & (px <= W - 1) & (py >= 0) & (py <= H - 1)
+    return wp, inb
+
+
+def flow_consistency_loss(pred_cur, pred_prev, flow, mask, min_px=64):
+    """Temporal-consistency regulariser (no label): the previous frame's prediction carried along the engine motion
+    must match the current one on valid, non-occluded pixels, up to a per-pair scale / shift (refraktd's range
+    tracker absorbs global changes; what is left is local wobble). Normalised by the current prediction's MAD,
+    so it is scale-invariant. Mean over pairs with >= min_px usable pixels."""
+    wp, inb = warp_prev(pred_prev, flow)
+    m = mask.float() * inb.float()
+    n = m.sum((-2, -1))
+    ok = n >= min_px
+    if not ok.any():
+        return pred_cur.sum() * 0
+    pc = pred_cur.float()
+    s, b = fit_affine(wp.detach(), pc.detach(), m)
+    sc = _scale(pc.detach(), m)
+    d = (apply_affine(wp, s, b) - pc).abs() / sc[..., None, None]
+    per = (m * d).sum((-2, -1)) / n.clamp(min=1.0)
+    return per[ok].mean()
+
+
 def shift_consistency_loss(pred_a, pred_b, dx, dy):
     """Synthetic pair: view b is view a shifted by (dx, dy) px (b[y, x] = a[y+dy, x+dx]) with different
     photometric noise. Overlaps must agree up to an affine (fitted b->a)."""

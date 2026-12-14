@@ -47,6 +47,8 @@ refrakt_core_lib = static_library('refrakt_core',
   'chain.cpp',
   'stats.cpp',
   'governor.cpp',
+  'fps_target.cpp',
+  'camera.cpp',
   include_directories : refrakt_inc,
   dependencies : [core_vk_headers, dependency('threads')],
   cpp_args : core_lowres_args + ['-Wno-missing-field-initializers', '-DREFRAKT_DATADIR="@0@"'.format(

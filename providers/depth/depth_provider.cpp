@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "refrakt/config.h"
+#include "refrakt/fps_target.h"
 #include "refrakt/log.h"
 #include <refrakt/resources.h>  // ShaderCache::vkCache (shared on-disk pipeline cache)
 
@@ -811,8 +812,15 @@ void DepthProvider::record(FrameContext& ctx) {
   lastTime_ = now;
   bool pending = false;
   for (uint32_t s = 0; s < kSlots; ++s) pending |= slots_[s] == Slot::InFlight;
+  // [general] fps_target may lower the rate (never raise it) while the frame rate is short
+  RateSettings rate = rate_;
+  if (const float cap = fpsTargetDepthRateCap(); cap > 0.f && (!rate.enabled() || rate.hz > cap)) rate.hz = cap;
+  if (rate.hz != rateCapLast_) {
+    if (rateCapLast_ >= 0.f) rateCtl_.reset();
+    rateCapLast_ = rate.hz;
+  }
   const Refresh why = rateCtl_.decide(now, dt, ctx.providers && ctx.providers->scalar("scene_cut") > 0.5f, warpStats,
-                                      rate_, canWarp && tfValid_ && hasDepth_, pending);
+                                      rate, canWarp && tfValid_ && hasDepth_, pending);
   if (why != Refresh::None && (client_.state() == DepthClient::State::Connected || fileMode_)) {
     for (uint32_t s = 0; s < kSlots; ++s) {
       if (slots_[s] != Slot::Free) continue;
@@ -844,7 +852,7 @@ void DepthProvider::record(FrameContext& ctx) {
       if (fileMode_) slots_[s] = Slot::Ready;  // depth already in the slot; guide written above
       else slots_[s] = client_.submit(s, ctx.frameIndex) ? Slot::InFlight : Slot::Free;
       if (slots_[s] != Slot::Free) {
-        rateCtl_.submitted(now, why, rate_);
+        rateCtl_.submitted(now, why, rate);
         ++rateSubmits_;
         ++rateWhy_[size_t(why)];
       }

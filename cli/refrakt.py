@@ -373,7 +373,189 @@ def config_set(dotted: str, value: str) -> None:
 # presets (same files and rules as refrakt-panel, gui/src/presets.cpp)
 # --------------------------------------------------------------------------
 
-_PRESET_NAME_RE = re.compile(r"^[A-Za-z0-9 _.\-]{1,64}$")
+_PRESET_NAME_RE = re.compile(r"^[A-Za-z0-9 _.()\-]{1,64}$")
+# "None" (empty chain, the baseplate) is always a built-in look, shipped or not.
+BUILTIN_ALWAYS = ("None",)
+# Built-in looks merged into others (2026-12-14). An old name in a config, a
+# games.ini entry or on the command line picks the replacement with a note;
+# stale copies of the old files in a shared presets dir (older installs) are
+# ignored, and `refrakt install` removes them. A user's own preset with one
+# of these names still wins.
+RETIRED_PRESETS = {
+    "Photoreal": "Bodycam",
+    "Realism": "Natural",
+    "Realism-DLSS5": "Natural",
+    "Cinematic-GI": "Cinematic",
+    "Film": "Cinematic",
+    "Competitive": "Performance",
+    "Sharp": "Performance",
+}
+# Shipped but left out of `refrakt preset list` (and the panel's picker) unless
+# --all: developer views.
+HIDDEN_PRESETS = ("Debug",)
+
+
+def retired_preset(name: str) -> str | None:
+    """The look a retired built-in name now maps to (case-insensitive), else None."""
+    low = name.strip().lower()
+    for old, new in RETIRED_PRESETS.items():
+        if old.lower() == low:
+            return new
+    return None
+
+
+# Optional heavy parts of a look ([preset] section of a preset file; same
+# rules as the panel, gui/src/presets.cpp):
+#   [preset]
+#   optional = refrakt_ssgi, dlss5        ; chain entries the user may leave out
+#   label.refrakt_ssgi = Bounced light (SSGI)
+#   needs.refrakt_ssgi = depth            ; depth | nvidia | dlss5 (comma list)
+#   default.refrakt_ssgi = 1
+#   fallback.refrakt_ssgi = refrakt_gtao  ; takes its place when off (else dropped)
+#   cost.refrakt_ssgi = 1080p 1.1 ms, 1440p 1.7 ms, 4K 3.2 ms
+# Enabled set: --with/--without > [panel] options.<Preset> (the remembered
+# choice, a comma list of enabled ids) > default.X; an option whose needs this
+# machine lacks is off unless asked for explicitly (then a warning: the effect
+# skips itself, fail-open).
+OPTION_NEEDS = ("depth", "nvidia", "dlss5")
+# Retired "-GI" / "-DLSS5" looks: their base look with that part switched on.
+RETIRED_OPTIONS = {"Realism-DLSS5": ["dlss5"], "Cinematic-GI": ["refrakt_ssgi"]}
+
+
+def retired_options(name: str) -> list[str]:
+    low = name.strip().lower()
+    for old, opts in RETIRED_OPTIONS.items():
+        if old.lower() == low:
+            return list(opts)
+    return []
+
+
+_COST_RE = re.compile(r"(\d+)\s*([pPkK])\s+(\d+(?:\.\d+)?)\s*ms")
+
+
+def parse_option_cost(text: str) -> dict[int, float]:
+    """'1080p 1.1 ms, 1440p 1.7 ms, 4K 3.2 ms' -> {1080: 1.1, 1440: 1.7, 2160: 3.2}."""
+    out: dict[int, float] = {}
+    for num, unit, ms in _COST_RE.findall(text or ""):
+        h = int(num)
+        if unit in "kK":
+            h = {4: 2160, 8: 4320, 2: 1440, 5: 2880}.get(h, h * 540)
+        out[h] = float(ms)
+    return out
+
+
+def cost_for_height(costs: dict[int, float], height: int | None) -> float | None:
+    """The declared cost nearest to an output height (1080p when unknown)."""
+    if not costs:
+        return None
+    h = height or 1080
+    return costs[min(costs, key=lambda k: (abs(k - h), k))]
+
+
+def preset_options(preset_text: str) -> list[dict]:
+    """[preset] optional parts in chain order: {id, label, needs, default, fallback, cost, costs}."""
+    pre = ini_parse(preset_text).get("preset", {})
+    out = []
+    for oid in parse_list(pre.get("optional")):
+        needs = [n.strip().lower() for n in parse_list(pre.get(f"needs.{oid}"))]
+        out.append({"id": oid, "label": pre.get(f"label.{oid}") or oid, "needs": needs,
+                    "default": (pre.get(f"default.{oid}") or "0").strip().lower() in ("1", "true", "yes", "on"),
+                    "fallback": (pre.get(f"fallback.{oid}") or "").strip() or None,
+                    "cost": pre.get(f"cost.{oid}") or "",
+                    "costs": parse_option_cost(pre.get(f"cost.{oid}") or "")})
+    return out
+
+
+def resolve_option(name: str, options: list[dict]) -> str | None:
+    """Option id for a name or alias (case-insensitive; 'ssgi' = 'refrakt_ssgi')."""
+    low = name.strip().lower()
+    for o in options:
+        oid = o["id"].lower()
+        if low in (oid, oid.removeprefix("refrakt_")) or "refrakt_" + low == oid:
+            return o["id"]
+    return None
+
+
+def dlss5_runtime() -> tuple[bool, str]:
+    """dlssnr-helper installed and an nvngx_dlssnr.dll runtime present (refrakt's
+    NVIDIA file store, or the helper's own imported binaries)."""
+    helper = shutil.which("dlssnr-helper")
+    if not helper:
+        loc = Path.home() / ".local/bin/dlssnr-helper"
+        helper = str(loc) if loc.is_file() and os.access(loc, os.X_OK) else None
+    if helper is None:
+        return False, "needs the DLSS 5 helper"
+    store = Path(os.environ.get("REFRAKT_NVIDIA_STORE") or data_home() / "refrakt/nvidia")
+    dlls = list((store / "dlssnr").glob("*/nvngx_dlssnr.dll")) if (store / "dlssnr").is_dir() else []
+    dlls.append(data_home() / "dlssnr/binaries/nvngx_dlssnr.dll")
+    if not any(p.is_file() for p in dlls):
+        return False, "needs the DLSS 5 runtime"
+    return True, ""
+
+
+def option_caps(g: dict | None = None) -> dict:
+    """What optional parts can use here: {depth, depth_reason, nvidia, nvidia_reason,
+    dlss5, dlss5_reason}. $REFRAKT_GPU_VENDOR mocks the GPU, $REFRAKT_DLSS5_RUNTIME=0/1
+    the DLSS 5 runtime (tests)."""
+    g = g or gpu_capabilities()
+    caps = {"depth": bool(g["ai_depth"]), "depth_reason": "" if g["ai_depth"] else "needs depth (AI depth off)",
+            "nvidia": bool(g["nvidia"]), "nvidia_reason": "" if g["nvidia"] else "needs an NVIDIA GPU"}
+    mock = os.environ.get("REFRAKT_DLSS5_RUNTIME")
+    if not caps["nvidia"]:
+        caps["dlss5"], caps["dlss5_reason"] = False, "needs an NVIDIA GPU"
+    elif mock is not None:
+        ok = mock.strip() not in ("", "0")
+        caps["dlss5"], caps["dlss5_reason"] = ok, "" if ok else "needs the DLSS 5 runtime"
+    else:
+        caps["dlss5"], caps["dlss5_reason"] = dlss5_runtime()
+    return caps
+
+
+def option_available(needs: list[str], caps: dict) -> tuple[bool, str]:
+    for n in needs:
+        if n in OPTION_NEEDS and not caps.get(n, True):
+            return False, caps.get(f"{n}_reason") or f"needs {n}"
+    return True, ""
+
+
+def enabled_options(options: list[dict], *, remembered: str | None = None,
+                    with_: list[str] | None = None, without: list[str] | None = None,
+                    caps: dict | None = None) -> tuple[set[str], list[str]]:
+    """(enabled ids, warnings). `with_`/`without` are resolved ids."""
+    ids = {o["id"] for o in options}
+    if remembered is not None:
+        on = {x for x in (resolve_option(n, options) for n in parse_list(remembered)) if x}
+    else:
+        on = {o["id"] for o in options if o["default"]}
+    explicit_on = set(with_ or [])
+    warnings: list[str] = []
+    if caps is not None:
+        for o in options:
+            ok, why = option_available(o["needs"], caps)
+            if not ok:
+                if o["id"] in explicit_on:
+                    warnings.append(f"{o['label']}: {why}; left on, it is skipped while unavailable")
+                else:
+                    on.discard(o["id"])
+    on |= explicit_on
+    on -= set(without or [])
+    return on & ids, warnings
+
+
+def effective_chain(chain: list[str], options: list[dict], enabled: set[str]) -> list[str]:
+    """The full chain with every optional part that is off replaced by its
+    fallback (if declared) or removed."""
+    by_id = {o["id"]: o for o in options}
+    out: list[str] = []
+    for e in chain:
+        o = by_id.get(e)
+        if o is not None and e not in enabled:
+            if o["fallback"] and o["fallback"] not in out:
+                out.append(o["fallback"])
+            continue
+        if e not in out:
+            out.append(e)
+    return out
 
 
 def presets_dirs() -> list[Path]:
@@ -390,30 +572,68 @@ def presets_dirs() -> list[Path]:
     return dirs
 
 
-def list_presets() -> list[str]:
-    names: set[str] = set()
-    for d in presets_dirs():
+def builtin_presets() -> list[str]:
+    """Names of the shipped (read-only) looks: every preset in a shared dir
+    (presets_dirs()[1:]) plus "None". Built-ins are never written or shadowed."""
+    names: set[str] = set(BUILTIN_ALWAYS)
+    for d in presets_dirs()[1:]:
         try:
             for f in d.iterdir():
                 if f.suffix == ".ini" and f.is_file() and _PRESET_NAME_RE.match(f.stem) \
-                        and not f.stem.startswith("."):
+                        and f.stem not in RETIRED_PRESETS:
                     names.add(f.stem)
         except OSError:
             continue
     return sorted(names)
 
 
-def find_preset(name: str) -> Path | None:
+def builtin_match(name: str, builtins: list[str] | None = None) -> str | None:
+    """The built-in look `name` refers to (case-insensitive), else None."""
+    low = name.strip().lower()
+    for b in builtins if builtins is not None else builtin_presets():
+        if b.lower() == low:
+            return b
+    return None
+
+
+def list_presets() -> list[str]:
+    names: set[str] = set()
+    for i, d in enumerate(presets_dirs()):
+        try:
+            for f in d.iterdir():
+                if f.suffix == ".ini" and f.is_file() and _PRESET_NAME_RE.match(f.stem) \
+                        and not f.stem.startswith("."):
+                    if i > 0 and f.stem in RETIRED_PRESETS:
+                        continue  # stale shipped copy of a merged look
+                    names.add(f.stem)
+        except OSError:
+            continue
+    return sorted(names)
+
+
+def find_preset(name: str, quiet: bool = False) -> Path | None:
     """A preset name (searched in presets_dirs) or a path to an .ini file."""
     p = Path(name).expanduser()
     if ("/" in name or name.endswith(".ini")) and p.is_file():
         return p
     if not _PRESET_NAME_RE.match(name) or name.startswith("."):
         return None
-    for d in presets_dirs():
+    dirs = presets_dirs()
+    if name in RETIRED_PRESETS:
+        # merged look: only a user's own preset of that name counts
+        dirs = dirs[:1]
+    # A built-in look always means the shipped file: a user copy under the same
+    # name (older panels saved those) no longer shadows it.
+    shipped = [d for d in dirs[1:] if (d / f"{name}.ini").is_file()]
+    for d in shipped or dirs:
         f = d / f"{name}.ini"
         if f.is_file():
             return f
+    new = retired_preset(name)
+    if new is not None and (f := find_preset(new)) is not None:
+        if not quiet:
+            print(f"refrakt: note: the '{name}' look was merged into '{new}'; using {new}", file=sys.stderr)
+        return f
     return None
 
 
@@ -504,7 +724,7 @@ def preset_availability(names: list[str] | None = None,
     inv = inv or EffectInventory.load()
     out: dict[str, list[str]] = {}
     for n in names if names is not None else list_presets():
-        f = find_preset(n)
+        f = find_preset(n, quiet=True)
         try:
             out[n] = inv.missing(f.read_text()) if f else []
         except OSError:
@@ -512,16 +732,24 @@ def preset_availability(names: list[str] | None = None,
     return out
 
 
-def apply_preset(config_text: str, preset_text: str) -> str:
+def apply_preset(config_text: str, preset_text: str, enabled: set[str] | None = None) -> str:
     """Like the panel's applyPreset: order/chain/panel.list from the preset,
-    every [effect.*] section replaced by the preset's."""
+    every [effect.*] section replaced by the preset's. Optional parts
+    ([preset] optional) not in `enabled` (None = their defaults) are left out
+    of the chain or replaced by their fallback; [preset] is not copied."""
     pre = ini_parse(preset_text)
     cur = ini_parse(config_text)
     text = config_text
     g = pre.get("general", {})
     if "order" in g:
         text = ini_set(text, "general", "order", g["order"])
-    text = ini_set(text, "general", "chain", g.get("chain", ""))
+    chain = g.get("chain", "")
+    opts = preset_options(preset_text)
+    if opts:
+        if enabled is None:
+            enabled = {o["id"] for o in opts if o["default"]}
+        chain = ", ".join(effective_chain(parse_list(chain), opts, enabled))
+    text = ini_set(text, "general", "chain", chain)
     if "list" in pre.get("panel", {}):
         text = ini_set(text, "panel", "list", pre["panel"]["list"])
     elif "list" in cur.get("panel", {}):
@@ -602,14 +830,121 @@ def cmd_preset_import(a: argparse.Namespace) -> int:
     return 0
 
 
-def use_preset(name: str, *, dry_run: bool = False) -> None:
+def preset_from_config(config_text: str, name: str) -> str:
+    """The look part of refrakt.ini, same shape as the panel's presetFromConfig:
+    [general] order + chain, [panel] list and every [effect.*] section."""
+    cur = ini_parse(config_text)
+    g = cur.get("general", {})
+    out = [f'; refrakt preset "{name}" (written by refrakt preset save)', "[general]",
+           f"order = {g.get('order', 'auto')}", f"chain = {g.get('chain', '')}"]
+    if "list" in cur.get("panel", {}):
+        out += ["", "[panel]", f"list = {cur['panel']['list']}"]
+    for sec, kv in cur.items():
+        if sec.startswith("effect."):
+            out += ["", f"[{sec}]"] + [f"{k} = {v}" for k, v in kv.items()]
+    return "\n".join(out) + "\n"
+
+
+def save_preset(name: str, *, dry_run: bool = False) -> int:
+    """`refrakt preset save NAME`: store the current look as a user preset.
+    Built-in names (case-insensitive, incl. None) are refused; an existing user
+    preset of that name is replaced."""
+    name = name.strip()
+    if not _PRESET_NAME_RE.match(name) or name.startswith("."):
+        print(f"refrakt: invalid preset name {name!r} (letters, digits, space, _ . - ( ); max 64)",
+              file=sys.stderr)
+        return 1
+    b = builtin_match(name)
+    if b:
+        print(f"refrakt: {b} is a built-in look: choose another name", file=sys.stderr)
+        return 1
+    udir = user_presets_dir()
+    # same name in another case: replace that file instead of adding a twin
+    existing = None
+    try:
+        existing = next((f for f in udir.iterdir()
+                         if f.suffix == ".ini" and f.stem.lower() == name.lower()), None)
+    except OSError:
+        pass
+    dest = udir / f"{name}.ini"
+    cfg = read_config_text()
+    text = preset_from_config(cfg, name)
+    if dry_run:
+        print(f"# would write {dest}" + (f" (replacing {existing.stem})" if existing else ""))
+        sys.stdout.write(text)
+        return 0
+    udir.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".refrakt-tmp")
+    tmp.write_text(text)
+    os.replace(tmp, dest)
+    if existing is not None and existing.name != dest.name:
+        existing.unlink(missing_ok=True)
+    write_config_text(ini_set(cfg, "panel", "preset", name))
+    if existing is not None:
+        print(f"refrakt: replaced {existing.stem} ({dest})", file=sys.stderr)
+    else:
+        print(f"refrakt: saved {name} ({dest})", file=sys.stderr)
+    return 0
+
+
+def preset_choice(name: str, preset_text: str, config_text: str, *, with_: list[str] | None = None,
+                  without: list[str] | None = None, caps: dict | None = None,
+                  engine_depth: bool = False) -> tuple[set[str] | None, list[dict], list[str], bool]:
+    """(enabled optional ids or None without options, options, warnings, explicit).
+    `with_`/`without` are names or aliases; unknown ones are an error (die)."""
+    opts = preset_options(preset_text)
+    if not opts:
+        if with_ or without:
+            warn(f"preset '{name}' has no optional parts; --with/--without ignored")
+        return None, [], [], False
+    def ids(names):
+        out = []
+        for n in names or []:
+            for part in parse_list(n):
+                r = resolve_option(part, opts)
+                if r is None:
+                    die(f"preset '{name}' has no optional part '{part}' "
+                        f"(options: {', '.join(o['id'] for o in opts)})")
+                out.append(r)
+        return out
+    wo = ids(without)
+    w = [x for x in dict.fromkeys(ids(with_)) if x not in wo]
+    explicit = bool(w or wo)
+    remembered = ini_get(config_text, "panel", f"options.{name}")
+    if caps is None:
+        caps = option_caps()
+        if engine_depth:
+            caps.update(depth=True, depth_reason="")
+    on, warns = enabled_options(opts, remembered=remembered, with_=w, without=wo, caps=caps)
+    return on, opts, warns, explicit
+
+
+def use_preset(name: str, *, dry_run: bool = False, with_: list[str] | None = None,
+               without: list[str] | None = None, engine_depth: bool = False) -> None:
+    """engine_depth: Inject mode, the game's own depth counts as depth for optional parts."""
     f = find_preset(name)
     if f is None:
         avail = ", ".join(list_presets()) or "none"
         die(f"preset '{name}' not found (available: {avail})")
+    is_path = "/" in name or name.endswith(".ini")
     try:
         text = f.read_text()
-        new = apply_preset(read_config_text(), text)
+        cfg = read_config_text()
+        on, opts, warns, explicit = preset_choice(
+            f.stem, text, cfg, with_=list(with_ or []) + (
+                [] if is_path or f.stem.lower() == name.strip().lower() else retired_options(name)),
+            without=without, engine_depth=engine_depth)
+        for w in warns:
+            warn(w)
+        if on is not None and explicit and not is_path:
+            # remember the explicit choice for this look (same key as the panel)
+            cfg = ini_set(cfg, "panel", f"options.{f.stem}", ", ".join(o["id"] for o in opts if o["id"] in on))
+        new = apply_preset(cfg, text, on)
+        if not is_path:
+            new = ini_set(new, "panel", "preset", f.stem)
+        if opts:
+            print("refrakt: optional parts: " + ", ".join(
+                f"{o['id']} {'on' if o['id'] in on else 'off'}" for o in opts), file=sys.stderr)
     except OSError as e:
         die(f"cannot read preset {f}: {e}")
     miss = EffectInventory.load().missing(text)
@@ -645,7 +980,41 @@ def cmd_shaders(a: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+PRESET_ACTIONS = ("list", "show", "apply", "save", "import")
+
+
+def option_rows(preset_text: str, caps: dict, config_text: str | None = None,
+                name: str = "", height: int | None = None) -> list[dict]:
+    """JSON rows for a preset's optional parts: {id, label, needs, default, fallback,
+    cost, cost_ms (for `height`, 1080p when unknown), available, reason, enabled}."""
+    opts = preset_options(preset_text)
+    remembered = ini_get(config_text, "panel", f"options.{name}") if config_text is not None and name else None
+    on, _ = enabled_options(opts, remembered=remembered, caps=caps)
+    rows = []
+    for o in opts:
+        ok, why = option_available(o["needs"], caps)
+        rows.append({"id": o["id"], "label": o["label"], "needs": o["needs"], "default": o["default"],
+                     "fallback": o["fallback"], "cost": o["cost"],
+                     "cost_ms": cost_for_height(o["costs"], height), "available": ok, "reason": why,
+                     "enabled": o["id"] in on})
+    return rows
+
+
+def _add_option_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--with", dest="with_", action="append", metavar="PARTS",
+                   help="switch on optional parts of the preset (comma list, e.g. ssgi,dlss5)")
+    p.add_argument("--without", action="append", metavar="PARTS",
+                   help="leave optional parts of the preset out (comma list)")
+
+
 def cmd_preset(a: argparse.Namespace) -> int:
+    if a.action not in PRESET_ACTIONS:
+        # `refrakt preset Cinematic --with ssgi` = `refrakt preset apply Cinematic ...`
+        if a.name:
+            die(f"unknown preset action '{a.action}' (one of: {', '.join(PRESET_ACTIONS)})")
+        a.action, a.name = "apply", a.action
+    if a.action != "apply" and (a.with_ or a.without):
+        die("--with/--without go with `refrakt preset apply NAME`")
     if a.action == "import":
         if not a.name:
             die("usage: refrakt preset import FILE.ini [--reshade-ini ReShade.ini] [--name NAME] [--apply]")
@@ -653,26 +1022,56 @@ def cmd_preset(a: argparse.Namespace) -> int:
     if a.action == "list":
         avail = preset_availability()
         if a.json:
-            rows = [{"name": n, "available": not miss, "missing": miss, "path": str(find_preset(n) or "")}
-                    for n, miss in avail.items() if a.all or not miss]
+            caps = None
+            cfg = read_config_text()
+            rows = []
+            for n, miss in avail.items():
+                if not (a.all or (not miss and n not in HIDDEN_PRESETS)):
+                    continue
+                f = find_preset(n, quiet=True)
+                text = ""
+                try:
+                    text = f.read_text() if f else ""
+                except OSError:
+                    pass
+                opts = []
+                if "[preset]" in text:
+                    caps = caps or option_caps()
+                    opts = option_rows(text, caps, cfg, n)
+                rows.append({"name": n, "available": not miss, "missing": miss,
+                             "path": str(f or ""), "hidden": n in HIDDEN_PRESETS, "options": opts})
             print(json.dumps(rows, indent=1))
             return 0
         for n, miss in avail.items():
-            if not miss:
+            if n in HIDDEN_PRESETS:
+                if a.all:
+                    print(f"{n}  (developer view, hidden)")
+            elif not miss:
                 print(n)
             elif a.all:
                 print(f"{n}  (hidden: needs {', '.join(miss)})")
         return 0
     if not a.name:
         die(f"usage: refrakt preset {a.action} NAME")
+    if a.action == "save":
+        return save_preset(a.name, dry_run=a.dry_run)
     if a.action == "show":
         f = find_preset(a.name)
         if f is None:
             die(f"preset '{a.name}' not found")
         print(f"# {f}")
-        print(f.read_text(), end="")
+        text = f.read_text()
+        print(text, end="")
+        rows = option_rows(text, option_caps(), read_config_text(), f.stem) if "[preset]" in text else []
+        if rows:
+            print(f"\n# optional parts (refrakt preset apply {f.stem} --with/--without ID):")
+            for r in rows:
+                st = "on" if r["enabled"] else "off"
+                av = "" if r["available"] else f", unavailable: {r['reason']}"
+                print(f"#   {r['id']:<14} {st:<3} (default {'on' if r['default'] else 'off'}; "
+                      f"{r['label']}; needs {', '.join(r['needs']) or '-'}; {r['cost'] or 'cost unknown'}{av})")
         return 0
-    use_preset(a.name, dry_run=a.dry_run)
+    use_preset(a.name, dry_run=a.dry_run, with_=a.with_, without=a.without)
     return 0
 
 
@@ -1065,7 +1464,8 @@ def build_run(cmd: list[str], *, width: int, height: int, refresh: float,
             if is_flatpak_run(cmd) is not None else (
                 ["env"] + [f"{k}={v}" for k, v in child_env.items()] + list(cmd))
         if gl_backend == "zink" and layer_env:
-            layer_env.update(zink_env())
+            # a custom Mesa dir is a host path: not for Flatpak sandboxes
+            layer_env.update(zink_env(None if is_flatpak_run(cmd) is not None else zink_mesa_dir()))
             if is_flatpak_run(cmd) is not None:
                 argv = child_command(cmd, [], {**child_env, **layer_env})
         return argv, layer_env
@@ -1182,7 +1582,7 @@ def normalize_run_argv(argv: list[str]) -> list[str]:
 
 _RUN_VALUE_OPTS = {"--fps", "--low-latency", "--frame-lead-us", "--width", "--height", "--refresh",
                    "--upscaler", "--render-scale",
-                   "--layer-path", "--profile", "--preset", "--gl-backend"}
+                   "--layer-path", "--profile", "--preset", "--with", "--without", "--gl-backend"}
 
 
 # --------------------------------------------------------------------------
@@ -1202,7 +1602,8 @@ def build_inject(cmd: list[str], *, smooth_motion: bool = False, fps: float | No
     env = {**game_env(profile_id_for_command(cmd), display_refresh),
            LAYER_ENABLE_VAR: "1", LAYER_MODE_VAR: "injector"}
     if gl_backend == "zink":
-        env.update(zink_env())
+        # a custom Mesa dir is a host path: not for Flatpak sandboxes
+        env.update(zink_env(None if is_flatpak_run(cmd) is not None else zink_mesa_dir()))
     if smooth_motion and fps is None:
         cap = smooth_motion_cap(display_refresh)
         if cap:
@@ -1299,12 +1700,56 @@ def zink_driver(bits: int = 64) -> str | None:
     return None
 
 
-def zink_env() -> dict[str, str]:
+ZINK_MESA_VAR = "REFRAKT_ZINK_MESA"   # dir of a newer Mesa's libs for Zink games ([zink] mesa_dir)
+
+
+def _mesa_dir_valid(d: str) -> bool:
+    return all(os.path.exists(os.path.join(d, f))
+               for f in ("libGLX_mesa.so.0", "libEGL_mesa.so.0", "dri/zink_dri.so"))
+
+
+def zink_mesa_dir(check=None) -> str | None:
+    """A newer Mesa for Zink games only, never installed system-wide: the `usr/lib` of an
+    extracted Mesa development snapshot package (tools/zink/fetch-mesa-dev.sh), from
+    $REFRAKT_ZINK_MESA or refrakt.ini [zink] mesa_dir. Fail-open: None (system Mesa)
+    when unset, incomplete or when its Zink doesn't start (zink_check with it, cached)."""
+    d = os.environ.get(ZINK_MESA_VAR)
+    if d is None:
+        try:
+            d = ini_get(read_config_text(), "zink", "mesa_dir")
+        except Exception:  # noqa: BLE001
+            d = None
+    if not d or not d.strip():
+        return None
+    d = os.path.realpath(os.path.expanduser(d.strip()))
+    if not _mesa_dir_valid(d):
+        warn(f"[zink] mesa_dir {d}: no libGLX_mesa.so.0 / libEGL_mesa.so.0 / dri/zink_dri.so; "
+             "using the system Mesa")
+        return None
+    ok, why = (check or zink_check)(mesa_dir=d)
+    if not ok:
+        warn(f"[zink] mesa_dir {d}: {why}; using the system Mesa")
+        return None
+    return d
+
+
+def zink_env(mesa_dir: str | None = None) -> dict[str, str]:
     """Environment that makes Mesa's GLX/EGL run on Zink over the NVIDIA (or any)
     Vulkan driver. EGL lists Mesa first and the NVIDIA vendor second: on the NVIDIA
     driver Zink's vkCreateInstance fails (VK_ERROR_INCOMPATIBLE_DRIVER) for native
-    Wayland EGL unless libEGL_nvidia is loaded in the process too."""
+    Wayland EGL unless libEGL_nvidia is loaded in the process too. `mesa_dir`: Mesa
+    libs to use instead of the system's (zink_mesa_dir(); glvnd loads libGLX_mesa /
+    libEGL_mesa by soname, so LD_LIBRARY_PATH picks them, and the DRI loader takes
+    zink_dri.so from LIBGL_DRIVERS_PATH).
+
+    No Zink tuning variables are set: on Mesa 26.3.1 + NVIDIA 620.85 none helped
+    (glthread is already on by default for Zink; ZINK_DESCRIPTORS, ZINK_DEBUG=noreorder,
+    implicit layers off; docs/zink.md "Performance")."""
     env = {"__GLX_VENDOR_LIBRARY_NAME": "mesa", "MESA_LOADER_DRIVER_OVERRIDE": "zink"}
+    if mesa_dir:
+        inherited = os.environ.get("LD_LIBRARY_PATH")
+        env["LD_LIBRARY_PATH"] = mesa_dir + (":" + inherited if inherited else "")
+        env["LIBGL_DRIVERS_PATH"] = os.path.join(mesa_dir, "dri")
     for d in EGL_VENDOR_DIRS:
         try:
             names = sorted(os.listdir(d))
@@ -1322,10 +1767,11 @@ def _zink_cache_file() -> Path:
     return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "refrakt/zink-check.json"
 
 
-def _zink_cache_key() -> str:
-    """Changes when Mesa (zink_dri.so) or the Vulkan driver changes."""
+def _zink_cache_key(mesa_dir: str | None = None) -> str:
+    """Changes when Mesa (zink_dri.so, or `mesa_dir`'s libGLX_mesa) or the Vulkan driver changes."""
     parts = []
-    for p in [zink_driver(64) or ""] + sorted(str(x) for x in Path("/usr/share/vulkan/icd.d").glob("*.json")):
+    drv = os.path.join(mesa_dir, "libGLX_mesa.so.0") if mesa_dir else zink_driver(64) or ""
+    for p in [drv] + sorted(str(x) for x in Path("/usr/share/vulkan/icd.d").glob("*.json")):
         try:
             st = os.stat(os.path.realpath(p))
             parts.append(f"{p}:{st.st_size}:{st.st_mtime_ns}")
@@ -1338,15 +1784,19 @@ def _zink_cache_key() -> str:
     return hashlib.sha1("|".join(parts).encode()).hexdigest()
 
 
-def zink_check(runner=subprocess.run, use_cache: bool = True) -> tuple[bool, str]:
+def zink_check(runner=subprocess.run, use_cache: bool = True,
+               mesa_dir: str | None = None) -> tuple[bool, str]:
     """(works, detail): Mesa has Zink and it creates a GL context on the Vulkan driver
-    (not llvmpipe). 64-bit only (the refrakt layer is 64-bit only). Cached per
-    Mesa/driver version in ~/.cache/refrakt/zink-check.json."""
-    drv = zink_driver(64)
-    if drv is None:
+    (not llvmpipe). 64-bit only (the refrakt layer is 64-bit only). `mesa_dir`: check
+    that Mesa instead of the system's (zink_mesa_dir). Cached per Mesa/driver version
+    in ~/.cache/refrakt/zink-check.json (zink-check-custom.json for `mesa_dir`)."""
+    drv = os.path.join(mesa_dir, "dri", "zink_dri.so") if mesa_dir else zink_driver(64)
+    if drv is None or not os.path.exists(drv):
         return False, "Mesa without Zink (no zink_dri.so; install mesa)"
-    key = _zink_cache_key()
+    key = _zink_cache_key(mesa_dir)
     cf = _zink_cache_file()
+    if mesa_dir:
+        cf = cf.with_name("zink-check-custom.json")
     if use_cache:
         try:
             c = json.loads(cf.read_text())
@@ -1354,7 +1804,7 @@ def zink_check(runner=subprocess.run, use_cache: bool = True) -> tuple[bool, str
                 return bool(c["ok"]), str(c["detail"])
         except (OSError, ValueError, KeyError, TypeError):
             pass
-    env = {**os.environ, **zink_env()}
+    env = {**os.environ, **zink_env(mesa_dir)}
     for k in (LAYER_ENABLE_VAR, LAYER_MODE_VAR):
         env.pop(k, None)
     try:
@@ -1413,12 +1863,14 @@ def zink_verified(cmd: list[str], profile: str | None) -> bool:
 
 
 def choose_gl_backend(setting: str | None, *, api: str, bits: int | None, verified: bool,
-                      check: tuple[bool, str] | None) -> tuple[str, str]:
+                      check: tuple[bool, str] | None, idle: str | None = None) -> tuple[str, str]:
     """('zink' | 'native', why). `setting`: auto|native|zink (None = auto); `api` of the
     game binary; `bits`: its ELF word size (None: PE or unknown); `check`: zink_check()
-    result (None = not run). Zink is never used when it doesn't work (clean fallback),
-    for 32-bit binaries (the refrakt layer is 64-bit only) or for non-OpenGL games
-    under `auto`."""
+    result (None = not run); `idle`: why the layer has nothing to do this run (refrakt
+    disabled, empty chain; layer_idle_reason()), None = it has work. Zink is never used
+    when it doesn't work (clean fallback), for 32-bit binaries (the refrakt layer is
+    64-bit only), for non-OpenGL games under `auto`, or under `auto` when the layer is
+    idle (Zink costs ~3 ms/frame in Minecraft on NVIDIA, docs/zink.md "Performance")."""
     s = (setting or "auto").strip().lower()
     if s not in GL_BACKENDS:
         s = "auto"
@@ -1429,6 +1881,9 @@ def choose_gl_backend(setting: str | None, *, api: str, bits: int | None, verifi
             return "native", ("OpenGL game not verified on Zink (set gl_backend = zink to try: "
                               "refrakt games set <id> --gl-backend zink)")
         return "native", "not an OpenGL game"
+    if s == "auto" and idle:
+        return "native", (f"{idle}: the native OpenGL driver is faster than Zink; effects turned on "
+                          "during this run won't apply (gl_backend = zink keeps Zink)")
     if bits == 32:
         return "native", "32-bit game: the refrakt layer is 64-bit only, Zink would not help"
     if check is None or not check[0]:
@@ -1436,10 +1891,33 @@ def choose_gl_backend(setting: str | None, *, api: str, bits: int | None, verifi
     return "zink", ("gl_backend = zink" if s == "zink" else "verified on Zink") + f" ({check[1]})"
 
 
+def layer_idle_reason(profile: str | None) -> str | None:
+    """Why the layer would do nothing in a game started now (refrakt disabled, empty
+    chain: the game's profile chain over refrakt.ini, as the layer merges them), None
+    when it has effects to run. Read errors count as "has work" (keeps Zink)."""
+    try:
+        text = read_config_text()
+        g = ini_parse(text).get("general", {})
+        if not parse_bool(g.get("enabled"), True):
+            return "refrakt is disabled"
+        chain = parse_list(g.get("chain"))
+        if profile:
+            prof = config_path().parent / "profiles" / f"{profile}.ini"
+            if prof.is_file():
+                pchain = ini_get(prof.read_text(), "general", "chain")
+                if pchain is not None:
+                    chain = parse_list(pchain)
+        return None if chain else "no effects in the chain"
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def resolve_gl_backend(cmd: list[str], requested: str | None = None, profile: str | None = None,
-                       *, checker=None) -> tuple[str, str]:
+                       *, checker=None, layer_needed: bool = False) -> tuple[str, str]:
     """GL backend for an injector-mode launch of `cmd`: `requested` (--gl-backend) >
-    $REFRAKT_GL_BACKEND > games.ini [game.<id>] gl_backend > auto."""
+    $REFRAKT_GL_BACKEND > games.ini [game.<id>] gl_backend > auto. `auto` runs native
+    OpenGL when the layer would be idle (layer_idle_reason) unless `layer_needed`
+    (e.g. --record)."""
     setting = requested or os.environ.get(GL_BACKEND_VAR) or None
     pid = profile or profile_id_for_command(cmd)
     if setting is None and pid:
@@ -1457,8 +1935,9 @@ def resolve_gl_backend(cmd: list[str], requested: str | None = None, profile: st
             api = "unknown"
     verified = zink_verified(cmd, pid)
     s = (setting or "auto").strip().lower()
-    need_check = s == "zink" or (s not in ("native",) and verified)
-    return choose_gl_backend(setting, api=api, bits=bits, verified=verified,
+    idle = None if layer_needed or s != "auto" or not verified else layer_idle_reason(pid)
+    need_check = s == "zink" or (s not in ("native",) and verified and not idle)
+    return choose_gl_backend(setting, api=api, bits=bits, verified=verified, idle=idle,
                              check=(checker or zink_check)() if need_check and bits != 32 else None)
 
 
@@ -1610,9 +2089,10 @@ def cmd_inject(a: argparse.Namespace) -> int:
             print(f"profile: {pid} ({'profiles/' + f.name if f.is_file() else 'no profile file, refrakt.ini only'})")
         return 0
     if a.preset:
-        use_preset(a.preset, dry_run=a.dry_run)
+        use_preset(a.preset, dry_run=a.dry_run, with_=a.with_, without=a.without,
+                   engine_depth=True)
     cfg = ini_parse(read_config_text()).get("general", {})
-    gl, gl_why = resolve_gl_backend(cmd, getattr(a, "gl_backend", None))
+    gl, gl_why = resolve_gl_backend(cmd, getattr(a, "gl_backend", None), layer_needed=bool(a.record))
     note_gl_backend(gl, gl_why, cmd)
     caps = gpu_capabilities()
     smooth = smooth_motion_allowed(a.smooth_motion or parse_bool(cfg.get("smooth_motion")), caps)
@@ -1644,6 +2124,8 @@ def note_gl_backend(gl: str, why: str, cmd: list[str]) -> None:
     possible, or an OpenGL game that could try it)."""
     if gl == "zink":
         warn(f"OpenGL through Mesa Zink: {why}")
+    elif why.startswith(("no effects", "refrakt is disabled")):
+        warn(f"native OpenGL: {why}")
     elif not why.startswith(("not an OpenGL", "gl_backend = native")):
         warn(f"native OpenGL ({why}); the layer cannot see OpenGL frames")
 
@@ -1680,7 +2162,7 @@ def cmd_run(a: argparse.Namespace) -> int:
     if not cmd:
         die("usage: refrakt run [options] -- <command ...>")
     if a.preset:
-        use_preset(a.preset, dry_run=a.dry_run)
+        use_preset(a.preset, dry_run=a.dry_run, with_=a.with_, without=a.without)
     if not a.dry_run:
         try:  # daily upstream shader refresh in the background; never fails the run
             _fx_module().maybe_background_update(SCRIPT_PATH)
@@ -2123,6 +2605,8 @@ def gpu_lines(caps: dict) -> list[str]:
 
 def cmd_gpu(a: argparse.Namespace) -> int:
     caps = gpu_capabilities(measure=getattr(a, "measure", False))
+    oc = option_caps(caps)
+    caps["dlss5"], caps["dlss5_reason"] = oc["dlss5"], oc["dlss5_reason"]
     if a.json:
         print(json.dumps(caps))
     else:
@@ -2240,6 +2724,9 @@ def source_lines(stats: dict) -> list[str]:
         if inj and m not in ("engine", "none"):
             t += " - the game gives no engine motion"
         out.append(f"motion         {t}")
+    j = stats.get("jitter_source")
+    if isinstance(j, str) and j:
+        out.append(f"jitter         {j}")
     return out
 
 
@@ -2575,6 +3062,7 @@ def plan_install(build: Path | None) -> list[tuple[Path | None, Path, str | None
     plan.append((SCRIPT_PATH.parent / "refrakt_games.py", P["lib"] / "python/refrakt_games.py", None))
     plan.append((SCRIPT_PATH.parent / "refrakt_framewarp.py", P["lib"] / "python/refrakt_framewarp.py", None))
     plan.append((SCRIPT_PATH.parent / "refrakt_nvfiles.py", P["lib"] / "python/refrakt_nvfiles.py", None))
+    plan.append((SCRIPT_PATH.parent / "refrakt_ngx.py", P["lib"] / "python/refrakt_ngx.py", None))
     softfork = SOURCE_ROOT / "tools/gamescope-softfork/softfork.py"
     if softfork.exists():
         plan.append((softfork, P["lib"] / "python/refrakt_gamescope.py", None))
@@ -2698,6 +3186,12 @@ def cmd_install(a: argparse.Namespace) -> int:
             _fx_module().update_all(log=lambda m: print(f"  {m}"))
         except Exception as e:  # noqa: BLE001 - never fail the install over shaders
             warn(f"upstream shaders not fetched: {e}")
+    # looks merged into others: drop the stale shipped copies of older installs
+    for old_name, new_name in RETIRED_PRESETS.items():
+        stale = data_home() / "refrakt" / "presets" / f"{old_name}.ini"
+        if stale.is_file() and not (SOURCE_ROOT / "data/presets" / stale.name).exists():
+            print(f"remove {stale} (merged into {new_name})")
+            stale.unlink(missing_ok=True)
     mf = _manifest_file()
     old = mf.read_text().splitlines() if mf.exists() else []
     mf.parent.mkdir(parents=True, exist_ok=True)
@@ -2851,6 +3345,7 @@ def make_parser() -> argparse.ArgumentParser:
                    help="per-game profile id (profiles/<ID>.ini); default: detected from the command")
     r.add_argument("--preset", metavar="NAME",
                    help="apply a preset (name or .ini path) to refrakt.ini before starting")
+    _add_option_args(r)
     r.add_argument("-n", "--dry-run", action="store_true", help="print the command only")
     r.add_argument("cmd", nargs=argparse.REMAINDER)
 
@@ -2880,12 +3375,15 @@ def make_parser() -> argparse.ArgumentParser:
     j.add_argument("--layer-path", help="directory with a development layer manifest")
     j.add_argument("--preset", metavar="NAME",
                    help="apply a preset (name or .ini path) to refrakt.ini before starting")
+    _add_option_args(j)
     j.add_argument("-n", "--dry-run", action="store_true", help="print the command only")
     j.add_argument("cmd", nargs=argparse.REMAINDER)
 
     pr = sub.add_parser("preset", help="list/show/apply presets (same files as refrakt-panel); "
-                                       "import ReShade presets")
-    pr.add_argument("action", choices=("list", "show", "apply", "import"), nargs="?", default="list")
+                                       "save the current look (built-in names are refused, your "
+                                       "own presets are replaced); import ReShade presets")
+    pr.add_argument("action", nargs="?", default="list", metavar="ACTION",
+                    help="list | show | apply | save | import (a preset name alone = apply NAME)")
     pr.add_argument("name", nargs="?", help="preset name, or the ReShade preset .ini for import")
     pr.add_argument("--reshade-ini", metavar="FILE",
                     help="import: the game's ReShade.ini (EffectSearchPaths, TextureSearchPaths, "
@@ -2893,6 +3391,7 @@ def make_parser() -> argparse.ArgumentParser:
     pr.add_argument("--name", dest="as_name", metavar="NAME",
                     help="import: name of the refrakt preset (default: the file name)")
     pr.add_argument("--apply", action="store_true", help="import: apply the preset afterwards")
+    _add_option_args(pr)
     pr.add_argument("-n", "--dry-run", action="store_true")
     pr.add_argument("--json", action="store_true",
                     help="list: JSON rows {name, available, missing, path}")
@@ -2961,6 +3460,7 @@ def make_parser() -> argparse.ArgumentParser:
     _gamescope_module().add_parser(sub)
     _framewarp_module().add_parser(sub)
     _nvfiles_module().add_parser(sub)
+    _ngx_module().add_parser(sub)
     return p
 
 
@@ -2999,6 +3499,13 @@ def _nvfiles_module():
     return refrakt_nvfiles.bind(sys.modules[__name__])
 
 
+def _ngx_module():
+    """cli/refrakt_ngx.py (refrakt-ngx-helper launcher: setup/start/stop/status/exec)."""
+    _fx_module()  # puts the module dir on sys.path
+    import refrakt_ngx  # noqa: E402
+    return refrakt_ngx.bind(sys.modules[__name__])
+
+
 def _fx_module():
     """cli/refrakt_fx.py: next to this script (source tree) or in
     <prefix>/lib/refrakt/python (installed)."""
@@ -3029,6 +3536,8 @@ def main(argv: list[str] | None = None) -> int:
         return _framewarp_module().run(a)
     if c == "nvidia-files":
         return _nvfiles_module().run(a)
+    if c == "ngx-helper":
+        return _ngx_module().run(a)
     if c == "shaders":
         return cmd_shaders(a)
     if c == "depth-model":

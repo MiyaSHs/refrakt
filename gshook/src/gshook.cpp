@@ -543,6 +543,7 @@ void writeStats(State& s) {
   d.warnings = s.chain->statusWarnings();
   if (s.failed) d.warnings.push_back("gamescope hook: processing disabled (fail-open)");
   d.governorJson = s.chain->governorJson();
+  d.fpsTargetJson = s.chain->fpsTargetJson();
   d.depthSource.clear();
   d.motionSource.clear();
   if (s.providers) {

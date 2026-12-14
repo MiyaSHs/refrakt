@@ -38,9 +38,18 @@ struct ComposeSettings {
     static constexpr float kGuardOff = 4.f;
 };
 
+// Which NGX helper serves the model (docs/ngx-helper.md).
+enum class HelperChoice : uint32_t { Auto = 0, Refrakt = 1, External = 2 };
+// Backend `auto` resolves to. refrakt's own helper (refrakt-ngx-helper) is
+// preferred once it can run DLSSNR; until then (refraktHelperUsable = false)
+// auto keeps the external dlssnr-helper.
+HelperChoice resolveHelper(HelperChoice want, bool refraktHelperUsable);
+const char* helperName(HelperChoice h);
+
 struct Params {
     ModelSettings model;
     ComposeSettings compose;
+    HelperChoice helper = HelperChoice::Auto;
 };
 
 // Apply one `[effect.dlss5]` key. Returns true if the key was known.

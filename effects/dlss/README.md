@@ -93,3 +93,6 @@ Runs the NVIDIA driver's built-in DLSS on the composited frame as DLAA
 [--size WxH] [--frames N] [--depth16]` — offscreen (no window): loads NGX,
 creates a device, creates the feature, evaluates N frames on flat images and
 reads back the centre pixel.
+`--feature lw` asks the core about Reflex 2 Frame Warp (NGX feature 15,
+`Latewarp.*` capabilities) and tries to create it: on driver 620.85.02 the Linux
+core has no latewarp snippet (FeatureNotFound; docs/framewarp.md "Vulkan route").

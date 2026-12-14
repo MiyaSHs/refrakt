@@ -46,6 +46,13 @@ static void testParams()
     CHECK(applyParam(p, "ghost_guard", 10.f) && p.compose.ghostGuard == ComposeSettings::kGuardOff);
     CHECK(applyParam(p, "send_every", 0.f) && p.compose.sendEvery == 1);
     CHECK(!applyParam(p, "stabilize", 1.f));  // the helper's stabilizer is never exposed
+    CHECK(p.helper == HelperChoice::Auto);
+    CHECK(applyParam(p, "helper", 1.f) && p.helper == HelperChoice::Refrakt);
+    CHECK(applyParam(p, "helper", 9.f) && p.helper == HelperChoice::External);
+    CHECK(resolveHelper(HelperChoice::Auto, false) == HelperChoice::External);
+    CHECK(resolveHelper(HelperChoice::Auto, true) == HelperChoice::Refrakt);
+    CHECK(resolveHelper(HelperChoice::External, true) == HelperChoice::External);
+    CHECK(std::string(helperName(HelperChoice::Refrakt)) == "refrakt");
     CHECK(!applyParam(p, "denoise", 1.f));
     ModelSettings a, b;
     b.sharpness = 0.5f;  // read every frame by the helper: not latched

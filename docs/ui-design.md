@@ -120,7 +120,7 @@ native: Vulkan or OpenGL) and opens the same game page.
 
 ```
 +----------------------------------------------+
-| Preset  [ Realism        ≈5.2 ms ▾ ] [Save…] |
+| Preset  [ Natural        ≈1.3 ms ▾ ] [Save…] |
 | [Import ReShade preset…] [Update shaders]    |
 |                                              |
 | Active effects           Order: [Auto ▾]     |

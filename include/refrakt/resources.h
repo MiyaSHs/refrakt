@@ -23,6 +23,15 @@ struct BufferRef {
     void* mapped = nullptr;  // non-null for host-visible buffers (persistently mapped)
 };
 
+// Camera uniform block ring entry size (>= sizeof(CameraUbo), a multiple of the
+// largest minUniformBufferOffsetAlignment the spec allows, 256).
+constexpr VkDeviceSize kCameraUboStride = 768;
+// Packs ctx.camera into this frame's slot of the pool's host-visible camera ring
+// ("core"/"camera") and sets ctx.cameraBuffer / cameraOffset. Chain::recordFrame
+// calls it once per frame; GenericComputeEffect calls it when a tool records an
+// effect without a chain. False (ctx untouched) when no buffer could be made.
+bool publishCameraUbo(FrameContext& ctx);
+
 class ResourcePool {
 public:
     // Frames a replaced resource is kept alive before destruction.
@@ -87,9 +96,11 @@ private:
 class ShaderCache {
 public:
     // Standard generic-effect bindings (contracts.md): 0 storage image, 1..5 samplers,
-    // 6 sampler "uInput" (pre-dispatch copy of the colour for inputCopy effects).
-    static constexpr uint32_t kStandardBindings = 7;
-    static constexpr uint32_t kStandardPushSize = 64;
+    // 6 sampler "uInput" (pre-dispatch copy of the colour for inputCopy effects),
+    // 7 uniform buffer "RfxCamera" (refrakt/camera.h CameraUbo).
+    static constexpr uint32_t kStandardBindings = 8;
+    static constexpr uint32_t kCameraBinding = 7;
+    static constexpr uint32_t kStandardPushSize = 88;  // GenericPushConstants (p[16])
 
     // cacheDir empty -> $XDG_CACHE_HOME/refrakt or ~/.cache/refrakt.
     ShaderCache(VkDevice device, VkPhysicalDevice phys, const DeviceDispatch* vk,

@@ -27,11 +27,11 @@ endif
 fx_shaders = [
   'passthrough', 'debug_tint', 'sharpen', 'clarity', 'vignette', 'split_view',
   'color_grade', 'tonemap', 'film_grain', 'chromatic_aberration', 'lens_distortion',
-  'fog_depth', 'ssao', 'dof',
+  'fog_depth', 'ssao', 'dof', 'outline', 'toon',
   'debug_depth', 'debug_depth_align', 'debug_motion', 'debug_hud_mask', 'debug_confidence', 'rfx_upsample',
 ]
 fx_include = files('include/refrakt_common.glsl', 'include/refrakt_depth.glsl',
-  'include/refrakt_debug.glsl')
+  'include/refrakt_debug.glsl', 'include/refrakt_camera.glsl')
 
 fx_spirv = []
 if fx_kind == 'glslangValidator'
@@ -96,7 +96,7 @@ endif
 refrakt_effects_cpp_dep = disabler()
 if fx_kind == 'glslangValidator' and is_variable('refrakt_core_dep')
   fx_cpp_spv_h = []
-  foreach s : ['lut_apply', 'bloom_pass']
+  foreach s : ['lut_apply', 'bloom_pass', 'local_tonemap_pass', 'auto_exposure_meter', 'auto_exposure_apply']
     fx_cpp_spv_h += custom_target('fx_cpp_' + s,
       input : 'cpp/shaders/' + s + '.comp',
       output : s + '_spv.h',
@@ -104,7 +104,7 @@ if fx_kind == 'glslangValidator' and is_variable('refrakt_core_dep')
                  '--vn', 'rfx_' + s + '_spv', '@INPUT@', '-o', '@OUTPUT@'])
   endforeach
   refrakt_effects_cpp_lib = static_library('refrakt_effects_cpp',
-    'cpp/fx_util.cpp', 'cpp/lut_effect.cpp', 'cpp/bloom_effect.cpp', fx_cpp_spv_h,
+    'cpp/fx_util.cpp', 'cpp/lut_effect.cpp', 'cpp/bloom_effect.cpp', 'cpp/tonal_effects.cpp', fx_cpp_spv_h,
     cpp_args : ['-include', 'cstdint'],
     dependencies : [refrakt_core_dep, refrakt_fx_cube_dep])
   # Effects self-register at static init: consumers must link_whole.
