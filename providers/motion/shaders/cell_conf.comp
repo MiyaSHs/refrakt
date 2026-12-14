@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT-0
+// Per grid cell confidence of the forward (x) and backward (y) flow:
+//   forward/backward consistency at the cell centre
+//   x local texture (structure tensor of the luma over the matching window)   [flag 1]
+//   x NVOF matching cost (forward only)                                       [flag 2]
+// Also accumulates the confidence-weighted global (camera) motion of confident
+// cells into gm[] (fixed point, subsampled) for motion_smooth.comp.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "motion_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uFwd;    // grid RG16F, luma px
+layout(set = 0, binding = 1) uniform sampler2D uBwd;
+layout(set = 0, binding = 2) uniform sampler2D uCurL;   // luma R16F
+layout(set = 0, binding = 3) uniform sampler2D uPrevL;
+layout(set = 0, binding = 4) uniform usampler2D uCost;  // forward cost (grid) or dummy
+layout(set = 0, binding = 5, rg16f) uniform writeonly image2D uConf;
+layout(set = 0, binding = 6, std430) buffer GM { int gm[8]; };  // fwd sx,sy,sw,n ; bwd sx,sy,sw,n
+layout(push_constant) uniform PC {
+  ivec2 grid; ivec2 lumaSize;
+  float cellPx; float alpha; float beta; float texLo;
+  float texHi; float costScale; int flags; int gmStep;
+} pc;
+
+shared int sSum[8];
+
+vec2 gridUv(vec2 lumaPos) { return lumaPos / (pc.cellPx * vec2(pc.grid)); }
+
+float texConf(sampler2D L, vec2 centre) {
+  int w = max(int(pc.cellPx), 4);
+  ivec2 o = ivec2(floor(centre)) - w / 2;
+  ivec2 mx = pc.lumaSize - 1;
+  float sxx = 0.0, sxy = 0.0, syy = 0.0, m = 0.0;
+  for (int y = 0; y < w; ++y)
+    for (int x = 0; x < w; ++x) {
+      ivec2 p = o + ivec2(x, y);
+      float gx = texelFetch(L, clamp(p + ivec2(1, 0), ivec2(0), mx), 0).r -
+                 texelFetch(L, clamp(p - ivec2(1, 0), ivec2(0), mx), 0).r;
+      float gy = texelFetch(L, clamp(p + ivec2(0, 1), ivec2(0), mx), 0).r -
+                 texelFetch(L, clamp(p - ivec2(0, 1), ivec2(0), mx), 0).r;
+      m += texelFetch(L, clamp(p, ivec2(0), mx), 0).r;
+      sxx += gx * gx; sxy += gx * gy; syy += gy * gy;
+    }
+  float n = float(w * w);
+  float k = 0.5 / (m / n + 0.05);  // central difference /2, contrast normalised
+  k = k * k / n;
+  return textureConfidence(sxx * k, sxy * k, syy * k, pc.texLo, pc.texHi);
+}
+
+void main() {
+  if (gl_LocalInvocationIndex < 8u) sSum[gl_LocalInvocationIndex] = 0;
+  barrier();
+  ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+  bool inside = all(lessThan(g, pc.grid));
+  if (inside) {
+    vec2 c = (vec2(g) + 0.5) * pc.cellPx;  // cell centre, luma px
+    vec2 lumaMax = vec2(pc.lumaSize);
+    vec2 f = texelFetch(uFwd, g, 0).rg;
+    vec2 b = texelFetch(uBwd, g, 0).rg;
+    float cf = 0.0, cb = 0.0;
+    vec2 qf = c + f, qb = c + b;
+    if (all(greaterThanEqual(qf, vec2(0.0))) && all(lessThan(qf, lumaMax)))
+      cf = consistencyConfidence(f, textureLod(uBwd, gridUv(qf), 0.0).rg, pc.alpha, pc.beta);
+    if (all(greaterThanEqual(qb, vec2(0.0))) && all(lessThan(qb, lumaMax)))
+      cb = consistencyConfidence(b, textureLod(uFwd, gridUv(qb), 0.0).rg, pc.alpha, pc.beta);
+    if ((pc.flags & 1) != 0) {
+      cf *= texConf(uCurL, c);
+      cb *= texConf(uPrevL, c);
+    }
+    if ((pc.flags & 2) != 0)
+      cf *= clamp(1.0 - float(texelFetch(uCost, g, 0).r) / pc.costScale, 0.0, 1.0);
+    imageStore(uConf, g, vec4(cf, cb, 0.0, 0.0));
+    if ((pc.flags & 4) != 0 && g.x % pc.gmStep == 0 && g.y % pc.gmStep == 0) {
+      if (cf > 0.5) {
+        int w = int(cf * 64.0);
+        ivec2 v = ivec2(round(clamp(f, vec2(-256.0), vec2(256.0)) * 4.0));
+        atomicAdd(sSum[0], v.x * w); atomicAdd(sSum[1], v.y * w);
+        atomicAdd(sSum[2], w); atomicAdd(sSum[3], 1);
+      }
+      if (cb > 0.5) {
+        int w = int(cb * 64.0);
+        ivec2 v = ivec2(round(clamp(b, vec2(-256.0), vec2(256.0)) * 4.0));
+        atomicAdd(sSum[4], v.x * w); atomicAdd(sSum[5], v.y * w);
+        atomicAdd(sSum[6], w); atomicAdd(sSum[7], 1);
+      }
+    }
+  }
+  barrier();
+  if ((pc.flags & 4) != 0 && gl_LocalInvocationIndex < 8u && sSum[gl_LocalInvocationIndex] != 0)
+    atomicAdd(gm[gl_LocalInvocationIndex], sSum[gl_LocalInvocationIndex]);
+}

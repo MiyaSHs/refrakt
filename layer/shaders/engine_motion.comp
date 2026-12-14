@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: MIT-0
+// Injector mode, motion backend engine-reproject: exact camera motion from the
+// engine depth and the engine camera (cam_logic.h ReprojPC).
+//   ndc_cur   = (2u - 1, 1 - 2v, z, 1)          (D3D conventions, z as stored)
+//   clip_prev ~ M * ndc_cur                      (M = VP_prev * inverse(VP_cur))
+//   view depth of the current point in the previous camera = clip_prev.w / dot(rCur, ndc_cur)
+//   view depth of a previous depth sample = 1 / dot(qPrev, ndc_prev)
+// Output: RG16F px offset current -> previous (prev = p + motion) and R16F
+// confidence. Pixels whose predicted previous depth disagrees with the previous
+// frame's depth (moving / skinned objects, disocclusions) take the fallback
+// motion (optical flow provider) when there is one, else keep the camera motion
+// with confidence 0.
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uZ;       // raw z, this frame (depth extent)
+layout(set = 0, binding = 1) uniform sampler2D uZPrev;   // raw z, previous frame
+layout(set = 0, binding = 2) uniform sampler2D uFb;      // fallback motion (output extent)
+layout(set = 0, binding = 3) uniform sampler2D uFbConf;  // fallback confidence
+layout(set = 0, binding = 4, rg16f) uniform writeonly image2D oMotion;
+layout(set = 0, binding = 5, r16f) uniform writeonly image2D oConf;
+layout(push_constant) uniform PC {
+  vec4 M[4];
+  vec4 rCur;
+  vec4 qPrev;
+  uvec2 sizes;   // output w | h << 16, depth w | h << 16
+  float tol;    // relative view-depth tolerance
+  uint flags;   // 1: fallback images valid, 2: debug (dynamic pixels -> motion 0, confidence 0)
+  vec2 mvOffset;  // engine_jitter: (jitter_cur - jitter_prev) px; M / rCur / qPrev already unjitter
+} pc;
+
+ivec2 outSize() { return ivec2(pc.sizes.x & 0xffffu, pc.sizes.x >> 16); }
+ivec2 zSize() { return ivec2(pc.sizes.y & 0xffffu, pc.sizes.y >> 16); }
+
+float prevDepthAt(ivec2 t) {
+  float z = texelFetch(uZPrev, t, 0).r;
+  vec2 tuv = (vec2(t) + 0.5) / vec2(zSize());
+  vec4 m = vec4(2.0 * tuv.x - 1.0, 1.0 - 2.0 * tuv.y, z, 1.0);
+  return 1.0 / dot(pc.qPrev, m);
+}
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  const ivec2 os = outSize(), zs = zSize();
+  if (any(greaterThanEqual(p, os))) return;
+  vec2 uv = (vec2(p) + 0.5) / vec2(os);
+  ivec2 zp = min(ivec2(uv * vec2(zs)), zs - 1);
+  float z = texelFetch(uZ, zp, 0).r;
+  vec4 n = vec4(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y, z, 1.0);
+  vec4 c = vec4(dot(pc.M[0], n), dot(pc.M[1], n), dot(pc.M[2], n), dot(pc.M[3], n));
+  float s = dot(pc.rCur, n);  // 1 / view depth (current)
+  bool dyn = !(c.w * s > 0.0) || abs(c.w) < 1e-20;
+  vec2 mv = vec2(0.0);
+  float conf = 1.0;
+  if (!dyn) {
+    vec2 q = c.xy / c.w;
+    vec2 puv = vec2(q.x * 0.5 + 0.5, 0.5 - 0.5 * q.y);
+    mv = (puv - uv) * vec2(os);
+    float pred = c.w / s;  // view depth in the previous camera
+    if (all(greaterThanEqual(puv, vec2(0.0))) && all(lessThanEqual(puv, vec2(1.0)))) {
+      ivec2 b = ivec2(floor(puv * vec2(zs) - 0.5));
+      float best = 1e30;
+      for (int j = 0; j < 2; ++j)
+        for (int i = 0; i < 2; ++i) {
+          ivec2 t = clamp(b + ivec2(i, j), ivec2(0), zs - 1);
+          float d = prevDepthAt(t);
+          best = min(best, abs(d - pred) / max(abs(d), 1e-6));
+        }
+      dyn = best > pc.tol;
+    }
+  }
+  if (dyn) {
+    if ((pc.flags & 2u) != 0u) {
+      mv = vec2(0.0);
+      conf = 0.0;
+    } else if ((pc.flags & 1u) != 0u) {
+      mv = texelFetch(uFb, p, 0).xy;
+      conf = texelFetch(uFbConf, p, 0).x;
+    } else {
+      conf = 0.0;
+    }
+  }
+  if (conf > 0.0 || (pc.flags & 2u) == 0u) mv += pc.mvOffset;  // jittered -> unjittered motion
+  imageStore(oMotion, p, vec4(mv, 0.0, 0.0));
+  imageStore(oConf, p, vec4(conf));
+}

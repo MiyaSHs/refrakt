@@ -1,0 +1,262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: refrakt <refrakt@localhost>
+Date: Thu, 10 Dec 2026 20:48:42 -0300
+Subject: [PATCH] rendervulkan: refrakt hook: optical-flow device patch +
+ composite submit sync
+
+Lets refrakt's post-mode motion provider use VK_NV_optical_flow inside
+gamescope (same-frame by default).
+
+- vkCreateDevice goes through refrakt_gs::CreateDevice. When the hook
+  library exports refrakt_gs_patch_device, it may return a create info
+  with VK_NV_optical_flow, its features and one extra optical-flow queue;
+  refrakt_gs_device_created reports the result. If the patched call fails,
+  gamescope retries with its own create info. The library is dlopen()ed
+  before device creation now (same REFRAKT_GS_HOOK rule).
+- The hook frame struct grows (size-gated, ABI stays 1) by the game
+  layer's acquire point, its queue family ownership (FOREIGN/EXTERNAL or
+  IGNORED) and a Sync out-pointer. Timeline waits/signals the hook puts
+  there are added to the composite submit (wrapped without ownership:
+  gamescope never destroys them), and refrakt_gs_submitted() is called
+  after that submit.
+- External dependency waits on the compute-only queue use
+  COMPUTE_SHADER | TRANSFER instead of COLOR_ATTACHMENT_OUTPUT, which is
+  invalid there (VUID-vkQueueSubmit-pWaitDstStageMask-00066).
+
+An older refrakt hook exports none of the new symbols: behaviour as before.
+---
+ src/refrakt_gshook.h | 104 ++++++++++++++++++++++++++++++++++++++-----
+ src/rendervulkan.cpp |  15 +++++--
+ 2 files changed, 104 insertions(+), 15 deletions(-)
+
+diff --git a/src/refrakt_gshook.h b/src/refrakt_gshook.h
+index e887358..8716961 100644
+--- a/src/refrakt_gshook.h
++++ b/src/refrakt_gshook.h
+@@ -26,6 +26,15 @@ namespace refrakt_gs
+ 		PFN_vkGetInstanceProcAddr getInstanceProcAddr;
+ 		PFN_vkGetDeviceProcAddr getDeviceProcAddr;
+ 	};
++	static constexpr uint32_t k_uMaxSync = 8;
++	struct Sync
++	{
++		uint32_t waitCount, signalCount;
++		VkSemaphore waitSemaphores[ k_uMaxSync ];
++		uint64_t waitValues[ k_uMaxSync ];
++		VkSemaphore signalSemaphores[ k_uMaxSync ];
++		uint64_t signalValues[ k_uMaxSync ];
++	};
+ 	struct Frame
+ 	{
+ 		uint32_t abi, size;
+@@ -34,33 +43,84 @@ namespace refrakt_gs
+ 		VkImage outImage; VkImageView outView; VkFormat outFormat;
+ 		VkExtent2D extent;
+ 		uint32_t colorspace, reserved;
++		// refrakt patch 0008: acquire point, ownership and submit sync (optical flow).
++		VkSemaphore inWaitSemaphore;
++		uint64_t inWaitValue;
++		uint32_t inSrcQueueFamily, reserved2;
++		Sync *sync;
+ 	};
+ 
+ 	static constexpr uint32_t k_uInFlight = 4;
+ 	static struct
+ 	{
++		void *pLib = nullptr;
++		bool bOpened = false;
+ 		int ( *pfnProcess )( const Frame * ) = nullptr;
++		void ( *pfnSubmitted )( int ) = nullptr;
+ 		gamescope::OwningRc<CVulkanTexture> pOut[ k_uInFlight ];
+ 		uint64_t ulSeq[ k_uInFlight ] = {};  // composite that last used pOut[i]
+ 		uint32_t uNext = 0;
+ 		bool bPending = false;
++		bool bSyncPending = false;  // hook got a Sync for this composite: tell it about the submit
+ 	} s;
+ 
+-	// End of vulkan_init().
+-	static void Load()
++	static std::string LibPath()
+ 	{
+ 		const char *pszEnv = getenv( "REFRAKT_GS_HOOK" );
+ 		if ( !pszEnv || !*pszEnv || !strcmp( pszEnv, "0" ) )
+-			return;
++			return {};
+ 		std::string sPath = pszEnv;
+ 		if ( sPath == "1" )
+ 			sPath = std::string( getenv( "HOME" ) ? getenv( "HOME" ) : "" ) + "/.local/lib/refrakt/librefrakt_gamescope.so";
+-		void *pLib = dlopen( sPath.c_str(), RTLD_NOW | RTLD_LOCAL );
+-		if ( !pLib )
+-		{
++		return sPath;
++	}
++
++	// dlopen()s the hook once (first of CreateDevice / Load).
++	static void *Lib()
++	{
++		if ( s.bOpened )
++			return s.pLib;
++		s.bOpened = true;
++		const std::string sPath = LibPath();
++		if ( sPath.empty() )
++			return nullptr;
++		s.pLib = dlopen( sPath.c_str(), RTLD_NOW | RTLD_LOCAL );
++		if ( !s.pLib )
+ 			vk_log.errorf( "refrakt hook: %s", dlerror() );
+-			return;
++		return s.pLib;
++	}
++
++	// CVulkanDevice::createDevice(), instead of vk.CreateDevice: lets the hook add
++	// what its optical-flow motion needs (VK_NV_optical_flow, features, one extra
++	// queue). If that fails, retries with gamescope's own create info.
++	static VkResult CreateDevice( CVulkanDevice *pDevice, const VkDeviceCreateInfo *pInfo, VkDevice *pOut )
++	{
++		void *pLib = Lib();
++		auto pfnPatch = pLib ? (const VkDeviceCreateInfo *(*)( VkInstance, PFN_vkGetInstanceProcAddr, VkPhysicalDevice, const VkDeviceCreateInfo * )) dlsym( pLib, "refrakt_gs_patch_device" ) : nullptr;
++		auto pfnCreated = pLib ? (void (*)( VkResult, VkDevice )) dlsym( pLib, "refrakt_gs_device_created" ) : nullptr;
++		const VkDeviceCreateInfo *pPatched = pfnPatch && pfnCreated ? pfnPatch( pDevice->instance(), g_pfn_vkGetInstanceProcAddr, pDevice->physDev(), pInfo ) : pInfo;
++		if ( !pPatched )
++			pPatched = pInfo;
++		VkResult res = pDevice->vk.CreateDevice( pDevice->physDev(), pPatched, nullptr, pOut );
++		if ( pPatched != pInfo )
++		{
++			pfnCreated( res, res == VK_SUCCESS ? *pOut : VK_NULL_HANDLE );
++			if ( res != VK_SUCCESS )
++			{
++				vk_log.errorf( "refrakt hook: vkCreateDevice with the hook's additions failed (%d), retrying without", res );
++				res = pDevice->vk.CreateDevice( pDevice->physDev(), pInfo, nullptr, pOut );
++			}
+ 		}
++		return res;
++	}
++
++	// End of vulkan_init().
++	static void Load()
++	{
++		const std::string sPath = LibPath();
++		void *pLib = Lib();
++		if ( !pLib )
++			return;
+ 		auto pfnInit = (int (*)( const Init * )) dlsym( pLib, "refrakt_gs_init" );
+ 		auto pfnProcess = (int (*)( const Frame * )) dlsym( pLib, "refrakt_gs_process" );
+ 		Init init = { 1, sizeof( Init ), g_device.instance(), g_device.physDev(), g_device.device(),
+@@ -68,14 +128,21 @@ namespace refrakt_gs
+ 		if ( !pfnInit || !pfnProcess || pfnInit( &init ) != 0 )
+ 		{
+ 			vk_log.errorf( "refrakt hook: init failed (%s), running without effects", sPath.c_str() );
+-			dlclose( pLib );
+-			return;
++			return;  // stays loaded: it may hold state about our device (cheap, never called again)
+ 		}
+ 		s.pfnProcess = pfnProcess;
++		s.pfnSubmitted = (void (*)( int )) dlsym( pLib, "refrakt_gs_submitted" );
+ 		cv_composite_force = true;
+ 		vk_log.infof( "refrakt hook: active (%s), composition forced", sPath.c_str() );
+ 	}
+ 
++	// Wraps a timeline semaphore the hook owns (gamescope must not destroy it).
++	static std::shared_ptr<VulkanTimelineSemaphore_t> Borrow( VkSemaphore sem )
++	{
++		return std::shared_ptr<VulkanTimelineSemaphore_t>( new VulkanTimelineSemaphore_t{ &g_device, sem },
++			[]( VulkanTimelineSemaphore_t *p ) { p->pVkSemaphore = VK_NULL_HANDLE; delete p; } );
++	}
++
+ 	// vulkan_composite(), before anything is recorded: replaces layer 0 with the processed copy.
+ 	static void Process( FrameInfo_t *pFrameInfo, CVulkanCmdBuffer *pCmd, bool bOverride )
+ 	{
+@@ -117,13 +184,26 @@ namespace refrakt_gs
+ 		pCmd->prepareDestImage( pOut.get() );
+ 		pCmd->insertBarrier();
+ 
++		Sync sync = {};
++		std::shared_ptr<VulkanTimelineSemaphore_t> pAcquire = layer.acquirePoint ? layer.acquirePoint->GetTimeline()->ToVkSemaphore() : nullptr;
+ 		Frame frame = { 1, sizeof( Frame ), pCmd->rawBuffer(),
+ 			pIn->vkImage(), pIn->srgbView(), eIn,
+ 			pOut->vkImage(), pOut->srgbView(), DRMFormatToVulkan( uDrm, false ),
+ 			{ pIn->width(), pIn->height() },
+ 			layer.colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ ? 1u :
+-			layer.colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_SCRGB ? 2u : 0u, 0 };
+-		if ( s.pfnProcess( &frame ) != 1 )
++			layer.colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_SCRGB ? 2u : 0u, 0,
++			pAcquire ? pAcquire->pVkSemaphore : VK_NULL_HANDLE,
++			pAcquire ? layer.acquirePoint->GetPoint() : 0,
++			!pIn->externalImage() ? VK_QUEUE_FAMILY_IGNORED : g_device.supportsModifiers() ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL_KHR, 0,
++			s.pfnSubmitted ? &sync : nullptr };
++		const int nResult = s.pfnProcess( &frame );
++		// The hook's commands are in pCmd whatever it returned: always honour its sync.
++		for ( uint32_t k = 0; k < std::min( sync.waitCount, k_uMaxSync ); k++ )
++			pCmd->AddDependency( Borrow( sync.waitSemaphores[ k ] ), sync.waitValues[ k ] );
++		for ( uint32_t k = 0; k < std::min( sync.signalCount, k_uMaxSync ); k++ )
++			pCmd->AddSignal( Borrow( sync.signalSemaphores[ k ] ), sync.signalValues[ k ] );
++		s.bSyncPending = s.pfnSubmitted != nullptr;
++		if ( nResult != 1 )
+ 			return;
+ 		pCmd->markDirty( pOut.get() );
+ 		layer.tex = pOut;
+@@ -133,6 +213,8 @@ namespace refrakt_gs
+ 	// vulkan_composite(), after submit.
+ 	static void Submitted( uint64_t ulSeq )
+ 	{
++		if ( std::exchange( s.bSyncPending, false ) )
++			s.pfnSubmitted( 1 );
+ 		if ( !s.bPending )
+ 			return;
+ 		s.ulSeq[ s.uNext++ % k_uInFlight ] = ulSeq;
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+index fa976a2..0556db3 100644
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -444,6 +444,8 @@ bool CVulkanDevice::selectPhysDev(VkSurfaceKHR surface)
+ 	return true;
+ }
+ 
++namespace refrakt_gs { static VkResult CreateDevice( CVulkanDevice *pDevice, const VkDeviceCreateInfo *pInfo, VkDevice *pOut ); }
++
+ bool CVulkanDevice::createDevice()
+ {
+ 	uint32_t supportedExtensionCount;
+@@ -695,19 +697,19 @@ bool CVulkanDevice::createDevice()
+ 		.nullDescriptor = VK_TRUE,
+ 	};
+ 
+-	VkResult res = vk.CreateDevice(physDev(), &deviceCreateInfo, nullptr, &m_device);
++	VkResult res = refrakt_gs::CreateDevice( this, &deviceCreateInfo, &m_device );
+ 	if ( res == VK_ERROR_NOT_PERMITTED_KHR && gamescope::Process::HasCapSysNice() )
+ 	{
+ 		fprintf(stderr, "vkCreateDevice failed with a high-priority queue (general + compute). Falling back to regular priority (general).\n");
+ 		queueCreateInfos[1].pNext = nullptr;
+-		res = vk.CreateDevice(physDev(), &deviceCreateInfo, nullptr, &m_device);
++		res = refrakt_gs::CreateDevice( this, &deviceCreateInfo, &m_device );
+ 
+ 
+ 		if ( res == VK_ERROR_NOT_PERMITTED_KHR && gamescope::Process::HasCapSysNice() )
+ 		{
+ 			fprintf(stderr, "vkCreateDevice failed with a high-priority queue (compute). Falling back to regular priority (all).\n");
+ 			queueCreateInfos[0].pNext = nullptr;
+-			res = vk.CreateDevice(physDev(), &deviceCreateInfo, nullptr, &m_device);
++			res = refrakt_gs::CreateDevice( this, &deviceCreateInfo, &m_device );
+ 		}
+ 	}
+ 
+@@ -1360,11 +1362,16 @@ uint64_t CVulkanDevice::submitInternal( CVulkanCmdBuffer* cmdBuffer )
+ 		ulSignalPoints.push_back( dep.ulPoint );
+ 	}
+ 
++	// refrakt: COLOR_ATTACHMENT_OUTPUT is invalid on the compute-only queue
++	// (VUID-vkQueueSubmit-pWaitDstStageMask-00066); transfer there instead.
++	const VkPipelineStageFlags eWaitStages = cmdBuffer->queue() == m_generalQueue
++		? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
++		: VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+ 	for ( auto &dep : cmdBuffer->GetExternalDependencies() )
+ 	{
+ 		pWaitSemaphores.push_back( dep.pTimelineSemaphore->pVkSemaphore );
+ 		ulWaitPoints.push_back( dep.ulPoint );
+-		uWaitStageFlags.push_back( VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT );
++		uWaitStageFlags.push_back( eWaitStages );
+ 	}
+ 
+ 	VkTimelineSemaphoreSubmitInfo timelineInfo = {
+-- 
+2.56.1
+

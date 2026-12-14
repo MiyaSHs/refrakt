@@ -1,0 +1,19 @@
+AMD FidelityFX FSR2 GPU shaders (GLSL), vendored with one local change (below).
+
+Source:  GPUOpen-LibrariesAndSDKs/FidelityFX-SDK, tag v1.1.4
+         sdk/include/FidelityFX/gpu/{ffx_*.h, fsr2/*.h, spd/ffx_spd.h}
+         sdk/src/backends/vk/shaders/fsr2/ffx_fsr2_*_pass.glsl
+Licence: MIT (LICENSE = the SDK's LICENSE.txt; docs/license.md of the same tag
+         is the same MIT text and covers the whole SDK; every file here also
+         carries the MIT header).
+
+Only the passes refrakt's "accumulate" effect runs are kept: compute luminance
+pyramid, reconstruct previous depth, depth clip, lock, accumulate. HLSL
+callbacks, RCAS, auto-reactive/TCR and the CPU-side component are not vendored.
+Compiled at build time with glslangValidator; no SPIR-V is committed.
+
+Local change (refrakt visual QA, 2026-12): gpu/fsr2/ffx_fsr2_callbacks_glsl.h declares
+rw_prepared_input_color as `rgba16f` instead of `rgba16`. The pass stores YCoCg there;
+Co/Cg are signed, and the UNORM qualifier/image clamped them to 0, which turned blue/
+cyan into green in the accumulated output. The image is R16G16B16A16_SFLOAT (as in the
+SDK's own resource table).

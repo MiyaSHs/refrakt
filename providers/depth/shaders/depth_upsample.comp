@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: MIT-0
+// Low-res inverse depth -> working resolution, plus the shared "depth refine"
+// stage for estimated (AI) depth ([depth] refine, docs/contracts.md):
+//  1. joint-bilateral upsample: 4x4 low-res taps, spatial x colour weights
+//     (full-res colour vs the low-res colour the depth was computed from);
+//  2. refine: where the taps straddle a depth discontinuity (near/far split
+//     of the 4x4 footprint), the pixel is classified to the near or the far
+//     layer by colour similarity to each layer's colour, so silhouettes snap
+//     to colour edges with no ramp across them (the model blurs edges over a
+//     few low-res texels, ~7 px at 4K: halos in AO, fog smear in gaps);
+//     the layer DEPTHS come from a wider window (depth_nearfar.comp, [depth]
+//     edge_radius) than the footprint: the model's 10-90 % ramp is ~2 texels
+//     (p90 4), so the footprint's extremes sit mid-ramp and the snap would land
+//     on mid depth (the "green outline" between figure and background);
+//  3. uncertainty (output2 "depth.2", R16F 0..1, 0 = reliable; stored as
+//     1 - confidence so a missing map (black dummy) reads as reliable): confidence low where the near/far decision is
+//     ambiguous (similar layer colours, pixel colour between both), in areas of
+//     sub-texel detail (guide alpha: fence mesh, wires, foliage) and, mildly,
+//     in flat textureless areas where single-image depth tends to wobble, and in
+//     areas disoccluded since the last refraktd result (warp holes, [depth] rate_hz).
+// NumPy reference: tools/depth-flicker/refine_ref.py (keep in sync).
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D uColor;  // full-res guide
+layout(set = 0, binding = 1) uniform sampler2D uDepthLow;                // R (R16F or RG16F), model res
+layout(set = 0, binding = 2) uniform sampler2D uGuideLow;                // RGBA8, model res
+layout(set = 0, binding = 3, r16f) uniform writeonly image2D uDepth;     // working res
+layout(set = 0, binding = 4, rg16f) uniform writeonly image2D uUncert;    // working res, 1 - confidence
+layout(set = 0, binding = 5) uniform sampler2D uNearFar;                 // RG16F model res: window max, min
+
+layout(push_constant) uniform PC {
+  ivec2 outSize;
+  ivec2 lowSize;
+  float sigmaSpatial;  // in low-res texels
+  float sigmaRange;    // colour distance
+  float refine;        // 0 = joint-bilateral only, 1 = full edge snapping
+  float edgeTol;       // near/far spread (inverse depth) that counts as a discontinuity
+  float sceneInvRatio;  // G of depth.2: 1 / scene far/near (0 = far content / unknown)
+  uint lowHasCount;     // uDepthLow is the temporal history (G = sample count, 0 = warp hole)
+  float edgeExtend;     // wide near/far: extension of the near layer past the footprint max, x its spread
+  uint edgeRadius;      // 0 = footprint extremes only (uNearFar unused)
+  float edgeExtendFar;  // same for the far layer
+} pc;
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (p.x >= pc.outSize.x || p.y >= pc.outSize.y) return;
+  vec3 g = clamp(imageLoad(uColor, p).rgb, 0.0, 1.0);
+  vec2 lp = (vec2(p) + 0.5) * vec2(pc.lowSize) / vec2(pc.outSize) - 0.5;
+  ivec2 base = ivec2(floor(lp));
+  float is2 = 0.5 / (pc.sigmaSpatial * pc.sigmaSpatial);
+  float ir2 = 0.5 / (pc.sigmaRange * pc.sigmaRange);
+  float sw = 0.0, sd = 0.0;
+  float dq[16], ws[16], wb[16];
+  vec3 cq[16];
+  float dmin = 1e9, dmax = -1e9;
+  float detSum = 0.0, detW = 0.0, detMax = 0.0, holeSum = 0.0;
+  for (int j = -1; j <= 2; ++j) {
+    for (int i = -1; i <= 2; ++i) {
+      int k = (j + 1) * 4 + (i + 1);
+      ivec2 q = clamp(base + ivec2(i, j), ivec2(0), pc.lowSize - 1);
+      vec2 o = vec2(base + ivec2(i, j)) - lp;
+      vec4 gq = texelFetch(uGuideLow, q, 0);
+      cq[k] = gq.rgb;
+      vec2 dl = texelFetch(uDepthLow, q, 0).rg;
+      dq[k] = dl.r;
+      ws[k] = exp(-dot(o, o) * is2);
+      if (pc.lowHasCount != 0u) holeSum += ws[k] * clamp(1.0 - dl.g, 0.0, 1.0);
+      detSum += ws[k] * gq.a;
+      detW += ws[k];
+      detMax = max(detMax, gq.a);
+      vec3 dc = cq[k] - g;
+      float w = ws[k] * exp(-dot(dc, dc) * ir2);
+      wb[k] = w;
+      sw += w;
+      sd += w * dq[k];
+      // footprint for the near/far split: the inner taps (within ~1.2 low texels)
+      if (ws[k] > 0.2) {
+        dmin = min(dmin, dq[k]);
+        dmax = max(dmax, dq[k]);
+      }
+    }
+  }
+  float d = sw > 1e-5 ? sd / sw : textureLod(uDepthLow, (lp + 0.5) / vec2(pc.lowSize), 0.0).r;
+  float conf = 1.0;
+
+  float spread = dmax - dmin;
+  float edge = smoothstep(pc.edgeTol, 2.0 * pc.edgeTol, spread);
+  if (edge > 0.0) {
+    // near / far layer of the footprint, each weighted towards its extreme taps: at low
+    // res a thin wire is only a partial tap (diluted colour and depth), so means over a
+    // midpoint split would mix it away
+    float mid = 0.5 * (dmin + dmax);
+    float half_ = max(0.5 * spread, 1e-6);
+    vec3 cN = vec3(0.0), cF = vec3(0.0);
+    float wN = 0.0, wF = 0.0, dN = 0.0, dF = 0.0, bN = 0.0, bF = 0.0;
+    for (int k = 0; k < 16; ++k) {
+      if (ws[k] <= 0.2) continue;
+      float tn = clamp((dq[k] - mid) / half_, 0.0, 1.0), tf = clamp((mid - dq[k]) / half_, 0.0, 1.0);
+      tn *= tn; tn *= tn;
+      tf *= tf; tf *= tf;
+      float b = wb[k] + 1e-4 * ws[k];
+      cN += ws[k] * tn * cq[k]; wN += ws[k] * tn; dN += b * tn * dq[k]; bN += b * tn;
+      cF += ws[k] * tf * cq[k]; wF += ws[k] * tf; dF += b * tf * dq[k]; bF += b * tf;
+    }
+    cN /= max(wN, 1e-6);
+    cF /= max(wF, 1e-6);
+    dN /= max(bN, 1e-9);
+    dF /= max(bF, 1e-9);
+    float wSpread = spread;
+    if (pc.edgeRadius != 0u) {
+      // plateau depths of a ramp wider than the footprint: the window extremes around the
+      // pixel's 2x2 taps, capped at edgeExtend x the footprint spread past its own extremes
+      // (a third layer farther out in the window is not pulled in)
+      ivec2 hi = pc.lowSize - 1;
+      vec2 a = texelFetch(uNearFar, clamp(base, ivec2(0), hi), 0).rg;
+      vec2 b = texelFetch(uNearFar, clamp(base + ivec2(1, 0), ivec2(0), hi), 0).rg;
+      vec2 c = texelFetch(uNearFar, clamp(base + ivec2(0, 1), ivec2(0), hi), 0).rg;
+      vec2 e = texelFetch(uNearFar, clamp(base + ivec2(1, 1), ivec2(0), hi), 0).rg;
+      float wNear = max(max(a.r, b.r), max(c.r, e.r));
+      float wFar = min(min(a.g, b.g), min(c.g, e.g));
+      dN = max(dN, min(wNear, dmax + pc.edgeExtend * spread));
+      dF = min(dF, max(wFar, dmin - pc.edgeExtendFar * spread));
+      wSpread = wNear - wFar;
+    }
+    vec3 en = g - cN, ef = g - cF;
+    float eN = dot(en, en), eF = dot(ef, ef);
+    // probability of the near layer, sharpened: a pixel closer in colour to the near
+    // layer's colour takes the near depth outright, no ramp
+    float pn = eF / max(eN + eF, 1e-6);
+    float pSharp = smoothstep(0.3, 0.7, pn);
+    // how well colour separates the two layers at all (similar colours: keep the JBU result)
+    vec3 sep = cN - cF;
+    float separable = smoothstep(0.0005, 0.005, dot(sep, sep));
+    float snapped = mix(dF, dN, pSharp);
+    float k = clamp(pc.refine, 0.0, 1.0) * separable * edge;
+    if (pc.edgeRadius != 0u) {
+      // a depth edge is a hard step (colour antialiasing belongs in alpha, not in depth):
+      // a mixed edge colour takes one layer outright; where colour does not separate the
+      // layers, the step goes to the model's own 50 % crossing instead of keeping its ramp,
+      // unless the window looks like a smooth slope rather than a ramped step (window
+      // spread >> footprint spread: a ramp of 2-4 texels is mostly inside the footprint)
+      bool byColour = separable >= 0.5;
+      snapped = mix(dF, dN, byColour ? step(0.5, pn) : step(0.5 * (dN + dF), d));
+      float slope = smoothstep(2.0, 3.0, wSpread / max(spread, 1e-6));
+      k = clamp(pc.refine, 0.0, 1.0) * edge * (byColour ? 1.0 : 1.0 - slope);
+    }
+    d = mix(d, snapped, k);
+    float ambiguous = 1.0 - abs(2.0 * pn - 1.0);  // 1 when the pixel colour sits between the layers
+    conf = 1.0 - edge * max(1.0 - separable, ambiguous * ambiguous);
+  }
+  // flat textureless area (no colour or depth structure in the footprint): single-image
+  // depth is least reliable there; mild only, AO on flat walls is still wanted
+  vec3 cmin = min(min(cq[5], cq[6]), min(cq[9], cq[10]));
+  vec3 cmax = max(max(cq[5], cq[6]), max(cq[9], cq[10]));
+  vec3 cr = cmax - cmin;
+  float texture_ = max(cr.r, max(cr.g, cr.b));
+  conf *= mix(0.95, 1.0, smoothstep(0.004, 0.03, texture_));
+  // sub-texel detail (guide alpha, from depth_downscale.comp): fence mesh, wires and
+  // foliage the model cannot resolve at its resolution -> its depth there is a
+  // blotchy mix of the layers; smooth at the low-res scale, no per-pixel pattern
+  // (mean + max over the footprint: the measure is patchy inside a fence mesh).
+  // Only where the low-res depth is also non-planar: inverse depth is linear in
+  // screen space on a plane, so second differences ~0 on walls/floors even when
+  // their texture is busy (posters, grids, text keep their AO); a blotchy mesh
+  // depth is not.
+  float rough = 0.0;
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 2; ++c) {
+      int h = r * 4 + c, v = c * 4 + r;
+      rough = max(rough, abs(dq[h] - 2.0 * dq[h + 1] + dq[h + 2]));
+      rough = max(rough, abs(dq[v] - 2.0 * dq[v + 4] + dq[v + 8]));
+    }
+  }
+  float detail = 0.5 * (detSum / max(detW, 1e-6) + detMax);
+  conf *= 1.0 - 0.9 * smoothstep(0.06, 0.2, detail) * smoothstep(0.003, 0.012, rough);
+  // adaptive rate ([depth] rate_hz): disoccluded since the last result, depth is a fill
+  conf *= 1.0 - 0.9 * clamp(holeSum / max(detW, 1e-6), 0.0, 1.0);
+  imageStore(uDepth, p, vec4(d, 0.0, 0.0, 0.0));
+  imageStore(uUncert, p, vec4(1.0 - conf, pc.sceneInvRatio, 0.0, 0.0));
+}

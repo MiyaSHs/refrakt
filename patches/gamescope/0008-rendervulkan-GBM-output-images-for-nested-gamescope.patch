@@ -1,0 +1,325 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: refrakt <refrakt@localhost>
+Date: Thu, 10 Dec 2026 20:40:00 -0300
+Subject: [PATCH] rendervulkan: GBM-allocated output images for nested
+ gamescope (refrakt_output_gbm), 8-bit output option
+
+Even with LINEAR output images (0006), KWin's direct scanout of nested
+gamescope on an RTX 5060 Ti (Blackwell, driver 620.85.02, 4K) still
+shows static purple/black blocks in fixed screen positions. Everything
+that reads the buffer through the GPU (KWin's composite, screenshots) is
+right, so the layout is not the cause: the memory is. NVIDIA's Vulkan
+driver can back exportable images with physically scattered video
+memory, and nvidia-drm/NVKMS registers such a dmabuf for scanout without
+checking that; the display engine then reads unrelated memory in places.
+GBM/dumb SCANOUT allocations are made physically contiguous by NVKMS.
+(Same root cause as the gamescope-session corruption at large modes on
+NVIDIA 610+, NVIDIA forum thread 295314 and open-gpu-kernel-modules
+PR #1305.)
+
+- refrakt_output_gbm (int, default 0): 1 = allocate the output images
+  (and 0003's spares) with gbm_bo_create_with_modifiers2(SCANOUT |
+  RENDERING) on gamescope's render node, using the parent's modifiers
+  without LINEAR (NVIDIA's GBM has no LINEAR scanout), then import the
+  dmabuf into Vulkan with an explicit modifier layout. -1 = auto (nested
+  backends on NVIDIA). If GBM or the import fails, the image is allocated
+  by Vulkan as before. Each image logs
+  "refrakt_output_gbm: output image ... imported". Overrides
+  refrakt_output_linear for these images. Needs libgbm at build time
+  (optional dependency, HAVE_GBM).
+- refrakt_output_8bit (int, default 0): 1 = nested backends use their
+  8-bit format (XRGB8888) for the output instead of XB30 (A/B test of
+  the 10-bit scanout path).
+- CVulkanTexture::BInit can now wrap an imported flippable dmabuf: it
+  is not exported again, its attributes (own fds) are kept for the
+  backend, and output images keep their storage view whatever the alpha.
+
+Env: gamescope_refrakt_output_gbm=1, gamescope_refrakt_output_8bit=1.
+---
+diff --git a/src/meson.build b/src/meson.build
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -23,6 +23,7 @@
+ pixman_dep = dependency('pixman-1')
+ udev_dep = dependency('libudev')
+ systemd_dep = dependency('libsystemd', required: false)
++gbm_dep = dependency('gbm', required: false)
+ 
+ wlroots_dep = dependency(
+   'wlroots-0.20',
+@@ -158,6 +159,7 @@
+ gamescope_cpp_args += '-DHAVE_LIBCAP=@0@'.format(cap_dep.found().to_int())
+ gamescope_cpp_args += '-DHAVE_LIBEIS=@0@'.format(eis_dep.found().to_int())
+ gamescope_cpp_args += '-DHAVE_SCRIPTING=1'
++gamescope_cpp_args += '-DHAVE_GBM=@0@'.format(gbm_dep.found().to_int())
+ 
+ src += spirv_shaders
+ src += protocols_server_src
+@@ -207,7 +209,7 @@
+       dep_xxf86vm, dep_xres, glm_dep, drm_dep, wayland_server,
+       xkbcommon, thread_dep, sdl2_dep, wlroots_dep,
+       vulkan_dep, liftoff_dep, dep_xtst, dep_xmu, cap_dep, epoll_dep, pipewire_dep, librt_dep,
+-      stb_dep, displayinfo_dep, openvr_dep, dep_xcursor, avif_dep, dep_xi,
++      stb_dep, displayinfo_dep, openvr_dep, dep_xcursor, avif_dep, dep_xi, gbm_dep,
+       libdecor_dep, eis_dep, luajit_dep, libinput_dep, pixman_dep, udev_dep, systemd_dep,
+     ],
+     install: true,
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -26,6 +26,9 @@
+ 
+ #include <drm_fourcc.h>
+ #include "hdmi.h"
++#if HAVE_GBM
++#include <gbm.h>
++#endif
+ #if HAVE_DRM
+ #include "drm_include.h"
+ #endif
+@@ -130,6 +133,8 @@
+ gamescope::ConVar<uint32_t> cv_composite_debug{ "composite_debug", 0, "Debug composition flags" };
+ gamescope::ConVar<int> cv_refrakt_output_linear{ "refrakt_output_linear", -1, "Output images with the LINEAR modifier: 0 = no (backend's modifiers), 1 = yes, -1 = auto (yes for nested backends on NVIDIA)." };
+ gamescope::ConVar<int> cv_refrakt_output_clear{ "refrakt_output_clear", 1, "Clear output images: 0 = never, 1 = once when created, 2 = before every composite (debug)." };
++gamescope::ConVar<int> cv_refrakt_output_gbm{ "refrakt_output_gbm", 0, "Allocate output images with GBM (SCANOUT) and import them into Vulkan, so a parent compositor can scan them out (NVIDIA: physically contiguous memory). 0 = no, 1 = yes, -1 = auto (nested backends on NVIDIA)." };
++gamescope::ConVar<int> cv_refrakt_output_8bit{ "refrakt_output_8bit", 0, "Nested backends: 1 = 8-bit output images (XRGB8888) instead of 10-bit." };
+ 
+ static std::map< VkFormat, std::map< uint64_t, VkDrmFormatModifierPropertiesEXT > > DRMModifierProps = {};
+ static std::unordered_map<uint32_t, std::vector<uint64_t>> s_SampledModifierFormats = {};
+@@ -2146,7 +2151,9 @@
+ 		usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+ 	}
+ 
+-	if ( flags.bFlippable == true )
++	// refrakt: a flippable image with pDMA wraps memory we allocated elsewhere
++	// (GBM output images, refrakt_output_gbm); it is imported, not exported.
++	if ( flags.bFlippable == true && pDMA == nullptr )
+ 	{
+ 		flags.bExportable = true;
+ 	}
+@@ -2264,6 +2271,12 @@
+ 		}
+ 	}
+ 
++	if ( pDMA != nullptr && flags.bOutputImage && tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT )
++	{
++		vk_log.errorf( "GBM output image: modifier 0x%" PRIX64 " not importable for output image usage", pDMA->modifier );
++		return false;
++	}
++
+ 	std::vector<uint64_t> modifiers = {};
+ 	// TODO(JoshA): Move this code to backend for making flippable image.
+ 	if ( GetBackend()->UsesModifiers() && flags.bFlippable && g_device.supportsModifiers() && !pDMA )
+@@ -2641,13 +2654,29 @@
+ 
+ 		m_dmabuf = dmabuf;
+ 	}
++	else if ( pDMA != nullptr && flags.bFlippable == true )
++	{
++		// refrakt: our own GBM output image; keep its attributes (own fds) for the backend.
++		m_dmabuf = *pDMA;
++		for ( int i = 0; i < pDMA->n_planes; i++ )
++		{
++			m_dmabuf.fd[i] = dup( pDMA->fd[i] );
++			if ( m_dmabuf.fd[i] < 0 )
++			{
++				vk_log.errorf_errno( "dup failed" );
++				m_dmabuf.n_planes = i;
++				return false;
++			}
++		}
++	}
+ 
+ 	if ( flags.bFlippable == true )
+ 	{
+ 		m_pBackendFb = GetBackend()->ImportDmabufToBackend( &m_dmabuf );
+ 	}
+ 
+-	bool bHasAlpha = pDMA ? DRMFormatHasAlpha( pDMA->format ) : true;
++	// Our own output images are written as storage images whatever their alpha.
++	bool bHasAlpha = ( pDMA && !flags.bOutputImage ) ? DRMFormatHasAlpha( pDMA->format ) : true;
+ 
+ 	if (!bHasAlpha )
+ 	{
+@@ -3497,6 +3526,128 @@
+ 	return outputImageflags;
+ }
+ 
++// NVIDIA's Vulkan driver can back exportable images with physically scattered
++// video memory (seen on Blackwell with 610+ drivers), and nvidia-drm registers
++// such a dmabuf for scanout without checking. When the parent compositor scans
++// our output image out directly, the display engine then reads unrelated memory
++// in fixed places (static purple/black blocks), while everything that reads it
++// through the GPU (the parent's composite, screenshots) sees the right pixels.
++// GBM SCANOUT allocations are made physically contiguous by NVKMS, so
++// refrakt_output_gbm allocates the output images with GBM on our render node
++// and imports them into Vulkan (GBM picks a block-linear modifier; NVIDIA's
++// GBM has no LINEAR scanout, so refrakt_output_linear does not apply here).
++static bool vulkan_output_images_gbm()
++{
++	if ( cv_refrakt_output_gbm >= 0 )
++		return cv_refrakt_output_gbm != 0;
++	if ( GetBackend()->IsSessionBased() || GetBackend()->UsesVulkanSwapchain() || !GetBackend()->UsesModifiers() )
++		return false;
++	return g_device.vendorID() == 0x10de;
++}
++
++#if HAVE_GBM
++static gbm_device *vulkan_gbm_device()
++{
++	static gbm_device *s_pGbm = nullptr;
++	static bool s_bTried = false;
++	if ( !std::exchange( s_bTried, true ) )
++	{
++		if ( g_device.drmRenderFd() >= 0 )
++			s_pGbm = gbm_create_device( g_device.drmRenderFd() );
++		if ( s_pGbm )
++			vk_log.infof( "refrakt_output_gbm: GBM backend '%s'", gbm_device_get_backend_name( s_pGbm ) );
++		else
++			vk_log.errorf( "refrakt_output_gbm: gbm_create_device failed" );
++	}
++	return s_pGbm;
++}
++
++// Fills pDMA with a new GBM scanout buffer (owns its fds) or returns false.
++static bool vulkan_gbm_alloc_output_image( uint32_t uWidth, uint32_t uHeight, uint32_t uDrmFormat, wlr_dmabuf_attributes *pDMA )
++{
++	gbm_device *pGbm = vulkan_gbm_device();
++	if ( !pGbm )
++		return false;
++
++	const uint32_t uUsage = GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING;
++	std::vector<uint64_t> modifiers;
++	for ( uint64_t ulModifier : GetBackend()->GetSupportedModifiers( uDrmFormat ) )
++	{
++		if ( ulModifier != DRM_FORMAT_MOD_INVALID && ulModifier != DRM_FORMAT_MOD_LINEAR )
++			modifiers.push_back( ulModifier );
++	}
++
++	gbm_bo *pBo = nullptr;
++	if ( !modifiers.empty() )
++		pBo = gbm_bo_create_with_modifiers2( pGbm, uWidth, uHeight, uDrmFormat, modifiers.data(), modifiers.size(), uUsage );
++	if ( !pBo )
++		pBo = gbm_bo_create( pGbm, uWidth, uHeight, uDrmFormat, uUsage );
++	if ( !pBo )
++	{
++		vk_log.errorf_errno( "refrakt_output_gbm: gbm_bo_create %ux%u format 0x%" PRIX32 " failed", uWidth, uHeight, uDrmFormat );
++		return false;
++	}
++
++	*pDMA = {};
++	pDMA->width = int32_t( uWidth );
++	pDMA->height = int32_t( uHeight );
++	pDMA->format = uDrmFormat;
++	pDMA->modifier = gbm_bo_get_modifier( pBo );
++	const int nPlanes = gbm_bo_get_plane_count( pBo );
++	bool bOk = nPlanes >= 1 && nPlanes <= WLR_DMABUF_MAX_PLANES;
++	for ( int i = 0; bOk && i < nPlanes; i++ )
++	{
++		pDMA->offset[i] = gbm_bo_get_offset( pBo, i );
++		pDMA->stride[i] = gbm_bo_get_stride_for_plane( pBo, i );
++		pDMA->fd[i] = gbm_bo_get_fd_for_plane( pBo, i );
++		bOk = pDMA->fd[i] >= 0;
++		pDMA->n_planes = bOk ? i + 1 : i;
++	}
++	// The dmabuf fds keep the memory alive.
++	gbm_bo_destroy( pBo );
++
++	if ( !bOk )
++	{
++		vk_log.errorf( "refrakt_output_gbm: exporting the GBM buffer failed" );
++		wlr_dmabuf_attributes_finish( pDMA );
++	}
++	return bOk;
++}
++#endif
++
++// Makes pTex a new output image: from GBM if refrakt_output_gbm wants it and it
++// works, otherwise allocated by Vulkan as before.
++static bool vulkan_init_output_image( gamescope::OwningRc<CVulkanTexture> &pTex, uint32_t uWidth, uint32_t uHeight, uint32_t uDrmFormat, CVulkanTexture::createFlags flags )
++{
++#if HAVE_GBM
++	if ( vulkan_output_images_gbm() )
++	{
++		wlr_dmabuf_attributes dma = {};
++		if ( vulkan_gbm_alloc_output_image( uWidth, uHeight, uDrmFormat, &dma ) )
++		{
++			CVulkanTexture::createFlags importFlags = flags;
++			importFlags.bLinear = false;
++			pTex = new CVulkanTexture();
++			const bool bOk = pTex->BInit( uWidth, uHeight, 1u, uDrmFormat, importFlags, &dma );
++			vk_log.infof( "refrakt_output_gbm: output image %ux%u format 0x%" PRIX32 " modifier 0x%" PRIX64 " stride %u offset %u: %s",
++				uWidth, uHeight, uDrmFormat, dma.modifier, dma.stride[0], dma.offset[0], bOk ? "imported" : "import failed, using a Vulkan allocation" );
++			wlr_dmabuf_attributes_finish( &dma );
++			if ( bOk )
++				return true;
++		}
++	}
++#else
++	if ( cv_refrakt_output_gbm > 0 )
++	{
++		static bool s_bWarned = false;
++		if ( !std::exchange( s_bWarned, true ) )
++			vk_log.errorf( "refrakt_output_gbm: built without GBM" );
++	}
++#endif
++	pTex = new CVulkanTexture();
++	return pTex->BInit( uWidth, uHeight, 1u, uDrmFormat, flags );
++}
++
+ static bool vulkan_make_output_images( VulkanOutput_t *pOutput )
+ {
+ 	const CVulkanTexture::createFlags outputImageflags = vulkan_output_image_flags();
+@@ -3520,24 +3671,21 @@
+ 	if ( g_uOutputRotation & 1u )
+ 		std::swap( uOutputWidth, uOutputHeight );
+ 
+-	pOutput->outputImages[0] = new CVulkanTexture();
+-	bool bSuccess = pOutput->outputImages[0]->BInit( uOutputWidth, uOutputHeight, 1u, uDRMFormat, outputImageflags );
++	bool bSuccess = vulkan_init_output_image( pOutput->outputImages[0], uOutputWidth, uOutputHeight, uDRMFormat, outputImageflags );
+ 	if ( bSuccess != true )
+ 	{
+ 		vk_log.errorf( "failed to allocate buffer for KMS" );
+ 		return false;
+ 	}
+ 
+-	pOutput->outputImages[1] = new CVulkanTexture();
+-	bSuccess = pOutput->outputImages[1]->BInit( uOutputWidth, uOutputHeight, 1u, uDRMFormat, outputImageflags );
++	bSuccess = vulkan_init_output_image( pOutput->outputImages[1], uOutputWidth, uOutputHeight, uDRMFormat, outputImageflags );
+ 	if ( bSuccess != true )
+ 	{
+ 		vk_log.errorf( "failed to allocate buffer for KMS" );
+ 		return false;
+ 	}
+ 
+-	pOutput->outputImages[2] = new CVulkanTexture();
+-	bSuccess = pOutput->outputImages[2]->BInit( uOutputWidth, uOutputHeight, 1u, uDRMFormat, outputImageflags );
++	bSuccess = vulkan_init_output_image( pOutput->outputImages[2], uOutputWidth, uOutputHeight, uDRMFormat, outputImageflags );
+ 	if ( bSuccess != true )
+ 	{
+ 		vk_log.errorf( "failed to allocate buffer for KMS" );
+@@ -3636,8 +3784,8 @@
+ 		return;
+ 	}
+ 
+-	gamescope::OwningRc<CVulkanTexture> pNew = new CVulkanTexture();
+-	if ( !pNew->BInit( pSlot->width(), pSlot->height(), 1u, pSlot->drmFormat(), vulkan_output_image_flags() ) )
++	gamescope::OwningRc<CVulkanTexture> pNew;
++	if ( !vulkan_init_output_image( pNew, pSlot->width(), pSlot->height(), pSlot->drmFormat(), vulkan_output_image_flags() ) )
+ 		return;
+ 	vk_log.infof( "output image %u still in use, adding spare %zu", pOutput->nOutImage, pOutput->outputImagesSpare.size() + 1 );
+ 	pOutput->outputImagesSpare.push_back( std::move( pSlot ) );
+@@ -3732,6 +3880,10 @@
+ 	{
+ 		GetBackend()->GetPreferredOutputFormat( &pOutput->uOutputFormat, &pOutput->uOutputFormatOverlay );
+ 
++		// refrakt_output_8bit: nested backends use their 8-bit (overlay) format for the output too.
++		if ( cv_refrakt_output_8bit != 0 && !GetBackend()->IsSessionBased() && pOutput->uOutputFormatOverlay != DRM_FORMAT_INVALID )
++			pOutput->uOutputFormat = pOutput->uOutputFormatOverlay;
++
+ 		if ( pOutput->uOutputFormat == DRM_FORMAT_INVALID )
+ 		{
+ 			vk_log.errorf( "failed to find Vulkan format suitable for KMS" );
+-- 
+2.47.0
+

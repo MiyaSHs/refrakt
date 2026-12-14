@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: MIT-0
+// Temporal filter pass 2 (one workgroup): sum the tstats partials and solve
+// the weighted least squares hist ~ a * cur + b; clamp, damp towards (1, 0);
+// too few stable pixels (or reset) -> identity + cut. Mirrors
+// depth_temporal_logic.h solveAlignment().
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256) in;
+#include "depth_tcommon.glsl"
+
+shared float sSum[7][256];
+
+void main() {
+  uint li = gl_LocalInvocationIndex;
+  float v[7] = float[7](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+  for (uint g = li; g < pc.groups; g += 256u)
+    for (int k = 0; k < 7; ++k) v[k] += uParams.v[kPartialBase + 8u * g + uint(k)];
+  for (int k = 0; k < 7; ++k) sSum[k][li] = v[k];
+  barrier();
+  for (uint st = 128u; st > 0u; st >>= 1) {
+    if (li < st)
+      for (int k = 0; k < 7; ++k) sSum[k][li] += sSum[k][li + st];
+    barrier();
+  }
+  if (li != 0u) return;
+  float S = sSum[0][0], Sx = sSum[1][0], Sy = sSum[2][0], Sxx = sSum[3][0], Sxy = sSum[4][0];
+  float nStable = sSum[5][0], nTotal = sSum[6][0];
+  float a = 1.0, b = 0.0, cut = 0.0;
+  if (pc.reset != 0u || nTotal <= 0.0 || nStable < pc.minStable * nTotal || S < 1e-3) {
+    cut = 1.0;
+  } else {
+    float det = S * Sxx - Sx * Sx;
+    if (det < 1e-6 * S * S) {
+      b = (Sy - Sx) / S;
+    } else {
+      a = (S * Sxy - Sx * Sy) / det;
+      b = (Sy - a * Sx) / S;
+    }
+    a = clamp(a, 0.67, 1.5);
+    b = clamp(b, -0.3, 0.3);
+    a += (1.0 - a) * pc.damp;
+    b *= 1.0 - pc.damp;
+  }
+  uParams.v[0] = a;
+  uParams.v[1] = b;
+  uParams.v[2] = cut;
+  uParams.v[3] = nTotal > 0.0 ? nStable / nTotal : 0.0;
+}

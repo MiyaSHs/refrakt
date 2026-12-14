@@ -1,0 +1,179 @@
+#compdef refrakt
+# SPDX-License-Identifier: MIT-0
+# zsh completions for refrakt
+
+_refrakt_presets() {
+  local -a names
+  names=(${(f)"$(refrakt preset list 2>/dev/null)"})
+  _describe -t presets 'preset' names
+  _files -g '*.ini'
+}
+
+_refrakt_profiles() {
+  local dir=${REFRAKT_CONFIG:h}
+  [[ -z $REFRAKT_CONFIG ]] && dir=${XDG_CONFIG_HOME:-$HOME/.config}/refrakt
+  local -a ids
+  ids=($dir/profiles/*.ini(N:t:r))
+  _describe -t profiles 'profile id' ids
+}
+
+_refrakt_game_ids() {
+  local -a ids
+  ids=(${(f)"$(refrakt games list --json --no-check 2>/dev/null | sed -n 's/^ *"id": "\([^"]*\)",*$/\1/p')"})
+  _describe -t games 'game id' ids
+}
+
+_refrakt_after_dashdash() {
+  # $1 = first word index to look at; completes the game command after `--`
+  local i
+  for (( i = $1; i < CURRENT; i++ )); do
+    if [[ $words[i] == -- ]]; then
+      shift $i words; (( CURRENT -= i ))
+      _normal; return 0
+    fi
+  done
+  return 1
+}
+
+_refrakt() {
+  local -a cmds
+  cmds=(
+    'run:run a command in nested gamescope with refrakt'
+    'inject:run a command with the layer inside the game (injector mode)'
+    'play:run a game with its remembered mode/preset (launcher wrapper)'
+    'games:installed games: list, add, set, remove, show, launch'
+    'dlss5:optional DLSS5 helper status'
+    'nvidia-files:NVIDIA runtime DLLs from your games: scan, get, status'
+    'preset:list/show/apply presets'
+    'fx:ReShade .fx shaders: list, import presets, fetch repos'
+    'shaders:fetch/update upstream shaders (CRCGI), status'
+    'on:enable processing'
+    'off:disable processing'
+    'status:show live stats'
+    'config:get/set/edit config'
+    'effects:list effects'
+    'order:set/show chain order'
+    'install:user-local install'
+    'uninstall:remove the user-local install'
+    'bench-latency:direct vs nested gamescope latency'
+  )
+  local keys='(general.enabled general.order general.chain general.fps_limit general.low_latency general.smooth_motion input.mouse input.fx input.keyboard fx.defines fx.shader_dir)'
+
+  if (( CURRENT == 2 )); then
+    _describe -t commands 'refrakt command' cmds
+    return
+  fi
+  case $words[2] in
+    run)
+      _refrakt_after_dashdash 3 && return
+      _arguments -s \
+        '--no-gamescope[run directly (injector mode)]' \
+        '--no-gs-hook[use the layer (sdl backend), not the composite hook]' \
+        '--smooth-motion[NVIDIA Smooth Motion for the game]' \
+        '--fps[fps limit override]:fps:' \
+        '--low-latency[low latency mode]:mode:(auto off limiter nv_sleep)' \
+        '--upscaler[gamescope upscaling filter]:filter:(auto fsr sgsr nis linear nearest pixel)' '--render-scale[render at output / S]:scale:(1 1.5 2)' \
+        '--width[output width]:px:' '--height[output height]:px:' '--refresh[refresh Hz]:hz:' \
+        '*'{-g,--gamescope-arg}'[extra gamescope args]:args:' \
+        '--layer-path[dev layer manifest dir]:dir:_files -/' \
+        '--profile[per-game profile id]:id:_refrakt_profiles' \
+        '--preset[apply a preset to refrakt.ini first]:preset:_refrakt_presets' \
+        '(-n --dry-run)'{-n,--dry-run}'[print the command only]' \
+        '*::command:_normal' ;;
+    inject)
+      _refrakt_after_dashdash 3 && return
+      if (( CURRENT == 3 )); then
+        _alternative 'check:mode:((check\:"only check the injection blocklist (exit 3 = blocked)"))' \
+          'opts:option:(--smooth-motion --fps --low-latency --record --record-every --layer-path --preset --dry-run -n --)'
+        return
+      fi
+      if [[ $words[3] == check ]]; then
+        _arguments '1:--:(--)'
+        return
+      fi
+      _arguments -s \
+        '--smooth-motion[NVIDIA Smooth Motion for the game]' \
+        '--fps[fps limit override]:fps:' \
+        '--low-latency[low latency mode]:mode:(auto off limiter nv_sleep)' \
+        '--record[training-data recorder dir]:dir:_files -/' \
+        '--record-every[seconds between captures]:s:' \
+        '--layer-path[dev layer manifest dir]:dir:_files -/' \
+        '--preset[apply a preset to refrakt.ini first]:preset:_refrakt_presets' \
+        '(-n --dry-run)'{-n,--dry-run}'[print the command only]' \
+        '*::command:_normal' ;;
+    preset)
+      if (( CURRENT == 3 )); then _values action list show apply import
+      elif (( CURRENT == 4 )) && [[ $words[3] == (show|apply) ]]; then _refrakt_presets
+      elif [[ $words[3] == import ]]; then
+        _arguments '--reshade-ini[ReShade.ini for search paths/defines]:file:_files -g "*.ini"' \
+          '--name[preset name]:name:' '--apply[apply after import]' '(-n --dry-run)'{-n,--dry-run}'[do not write]' \
+          '*:ReShade preset:_files -g "*.ini"'
+      else _arguments '(-n --dry-run)'{-n,--dry-run}'[do not write]'
+      fi ;;
+    fx)
+      if (( CURRENT == 3 )); then
+        local -a sub
+        sub=('list:techniques under the shader root (chain entry names)'
+             'import:import a ReShade preset (.ini) into refrakt.ini'
+             'fetch:download permissively licensed shader repos'
+             'sources:known shader repos and licences')
+        _describe -t fx-commands 'fx command' sub
+        return
+      fi
+      case $words[3] in
+        import)
+          _arguments '--append[append to the chain]' '(-n --dry-run)'{-n,--dry-run}'[print the result]' \
+            '--reshade-ini[ReShade.ini for search paths/defines]:file:_files -g "*.ini"' \
+            '1:ReShade preset:_files -g "*.ini"' ;;
+        fetch)
+          _arguments '(-n --dry-run)'{-n,--dry-run}'[show what would be fetched]' \
+            '*:source:(all reshade-core vort prod80 sweetfx fxshaders acerola cshade daodan niceguy insane corgifx)' ;;
+      esac ;;
+    play)
+      _refrakt_after_dashdash 3 && return
+      _arguments -s \
+        '--mode[overlay or inject (default: games.ini, else overlay)]:mode:(overlay inject)' \
+        '--preset[apply a preset first]:preset:_refrakt_presets' \
+        '(-n --dry-run)'{-n,--dry-run}'[print the command only]' \
+        '*::command:_normal' ;;
+    games)
+      if (( CURRENT == 3 )); then
+        local -a sub
+        sub=('list:scan installed games' 'add:add a game from a folder or executable'
+             'set:remember mode/preset for a game' 'remove:remove a custom game / forget settings'
+             'show:one game' 'info:one game with its effect hints' 'launch:start a game with its remembered mode/preset')
+        _describe -t games-commands 'games command' sub
+        return
+      fi
+      case $words[3] in
+        list) _arguments '--json[JSON output]' '--no-check[skip the blocklist check]' ;;
+        add) _arguments '--name[display name]:name:' '--exe[executable inside the folder]:exe:_files' \
+               '--json[JSON output]' '1:folder or executable:_files' ;;
+        set) _arguments '--mode[mode]:mode:(overlay inject)' '--preset[preset]:preset:_refrakt_presets' \
+               '--json[JSON output]' '1:game id:_refrakt_game_ids' ;;
+        show|info) _arguments '--json[JSON output]' '--no-check[skip the blocklist check]' '1:game id:_refrakt_game_ids' ;;
+        remove) _arguments '1:game id:_refrakt_game_ids' ;;
+        launch) _arguments '(-n --dry-run)'{-n,--dry-run}'[print only]' '1:game id:_refrakt_game_ids' ;;
+      esac ;;
+    dlss5) _arguments '1:action:(status)' '--json[JSON output]' ;;
+    nvidia-files)
+      if (( CURRENT == 3 )); then _values action scan get status
+      elif [[ $words[3] == get ]]; then
+        _arguments '--from[import this DLL]:dll:_files' '2:component:(all dlss dlssd dlssg latewarp dlssnr streamline dlss5 framewarp)'
+      else _arguments '--json[JSON output]' '--all[every copy (scan)]' '--verify[re-check sha256 (status)]'
+      fi ;;
+    status) _arguments '--json[raw stats.json]' ;;
+    shaders) _arguments '1:action:(update status)' '--force[re-download]' '*:source:(crcgi lumenitefx)' ;;
+    config)
+      if (( CURRENT == 3 )); then _values action get set edit path
+      elif [[ $words[3] == (get|set) ]] && (( CURRENT == 4 )); then eval "_values key $keys"
+      fi ;;
+    effects) _arguments '1:action:(list)' '--names[names only]' ;;
+    order) _arguments '1:mode:(auto manual show)' '--write[rewrite chain in resolved order]' ;;
+    install) _arguments '--build-dir:dir:_files -/' '--no-shortcut' '(-n --dry-run)'{-n,--dry-run} ;;
+    uninstall) _arguments '--purge' '(-n --dry-run)'{-n,--dry-run} ;;
+    bench-latency) _arguments '--app:app:_files' '--frames:n:' '--out:dir:_files -/' '--with-refrakt' ;;
+  esac
+}
+
+_refrakt "$@"

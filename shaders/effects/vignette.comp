@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: MIT-0
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "include/refrakt_common.glsl"
+
+// p0 = strength, p1 = radius (where darkening starts, 0..1.5), p2 = softness,
+// p3 = roundness (0 = follows screen aspect, 1 = circle).
+void main()
+{
+    ivec2 px; vec2 uv;
+    if (!rfx_coords(px, uv)) return;
+    vec4 c = imageLoad(uColor, px);
+    vec2 sz = vec2(imageSize(uColor));
+    vec2 d = uv * 2.0 - 1.0;
+    float aspect = sz.x / sz.y;
+    d.x *= mix(1.0, aspect, clamp(pc.p[3], 0.0, 1.0));
+    float r = length(d) * 0.70710678; // corners of a square screen ~ 1.0
+    float v = smoothstep(pc.p[1], pc.p[1] + max(pc.p[2], 1e-3), r);
+    vec3 lin = rfx_to_linear(c.rgb) * (1.0 - clamp(pc.p[0], 0.0, 1.0) * v);
+    rfx_store(px, rfx_from_linear(lin), c.a);
+}

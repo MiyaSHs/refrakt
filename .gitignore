@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT-0
+/build*/
+/subprojects/packagecache/
+*.spv
+*.spv.h
+*.o
+*.so
+*.a
+*.dll
+compile_commands.json
+.cache/
+__pycache__/
+*.pyc
+.venv/
+# captured training data / recordings
+/captures/
+*.onnx
+*.engine
+# agent worktrees / local tool state
+.claude/

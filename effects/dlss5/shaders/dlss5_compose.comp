@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: MIT-0
+// dlss5: apply the model's edit to the current frame.
+//
+// The helper answers asynchronously, a few frames after the proxy was sent, so
+// its answer belongs to an older frame W (EditPairing in dlss5_logic.h decides
+// whether it may be used at all). We never show the answer itself: the edit
+// (answer - the proxy of frame W it was computed from) is added to the CURRENT
+// frame, and only where the current frame still shows what frame W showed
+// (frame match gate: 3x3 neighbourhood of |current - proxy W|). Where the
+// content moved, the edit belongs to something else (that is what drew a stuck
+// second copy of moving content before 2026-12-13): the pixel passes through.
+// The result is then bounded by the current pixel's 3x3 luminance range
+// widened by `guard` (TAA-style clamp; guard >= 4 disables only this bound).
+//
+// Counters (one shared-memory reduction per workgroup, then one atomic): edited
+// pixels and those blocked as stale, read back by the effect for its pairing
+// statistics and camera-jump reset.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "dlss5_space.glsl"
+
+layout(set = 0, binding = 0, rgba16f) uniform writeonly image2D uColor;  // the frame
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D uSrc;     // copy of it
+layout(set = 0, binding = 2, std430) readonly buffer Edit { uint px[]; } uEdit;  // answer | proxy
+layout(set = 0, binding = 3, std430) buffer Counters { uint v[]; } uCnt;
+layout(push_constant) uniform PC { ivec2 size; float mixAmount; float guard; uint count; uint cntBase; } pc;
+
+// |current - proxy| (max channel, display units) below MATCH_LO: same content,
+// full edit; above MATCH_HI: moved, no edit. The proxy is 8-bit (0.5/255
+// rounding), so MATCH_LO leaves room for that and for mild noise.
+const float MATCH_LO = 3.0 / 255.0;
+const float MATCH_HI = 12.0 / 255.0;
+const float EDITED = 2.0 / 255.0;  // counted as an edited pixel above this
+
+shared uint sEdited, sStale;
+
+void main()
+{
+    if (gl_LocalInvocationIndex == 0) {
+        sEdited = 0u;
+        sStale = 0u;
+    }
+    barrier();
+
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    bool inside = all(lessThan(p, pc.size));
+    uint edited = 0u, stale = 0u;
+    if (inside) {
+        vec4 src = imageLoad(uSrc, p);
+        vec3 cur = to_display(src.rgb);
+        uint i = uint(p.y * pc.size.x + p.x);
+        vec3 ans = unpackUnorm4x8(uEdit.px[i]).rgb;
+        vec3 sent = unpackUnorm4x8(uEdit.px[pc.count + i]).rgb;
+        vec3 e = ans - sent;
+
+        // Frame match gate over the 3x3 neighbourhood (a 1-pixel shift of an
+        // edge already counts as moved).
+        float d = 0.0, lo = 1e9, hi = -1e9;
+        for (int y = -1; y <= 1; ++y)
+            for (int x = -1; x <= 1; ++x) {
+                ivec2 q = clamp(p + ivec2(x, y), ivec2(0), pc.size - 1);
+                vec3 c = to_display(imageLoad(uSrc, q).rgb);
+                uint j = uint(q.y * pc.size.x + q.x);
+                vec3 s = unpackUnorm4x8(uEdit.px[pc.count + j]).rgb;
+                vec3 dd = abs(clamp(c, 0.0, 1.0) - s);
+                d = max(d, max(dd.r, max(dd.g, dd.b)));
+                float l = luma(c);
+                lo = min(lo, l);
+                hi = max(hi, l);
+            }
+        float w = 1.0 - smoothstep(MATCH_LO, MATCH_HI, d);
+        if (max(abs(e.r), max(abs(e.g), abs(e.b))) > EDITED) {
+            edited = 1u;
+            stale = w < 0.5 ? 1u : 0u;
+        }
+
+        vec3 o = cur + (pc.mixAmount * w) * e;
+        if (pc.guard < 4.0) {
+            float bLo = lo * (1.0 - min(pc.guard, 1.0)) - 0.02 * pc.guard;
+            float bHi = hi * (1.0 + pc.guard) + 0.02 * pc.guard;
+            float l = luma(o);
+            float t = clamp(l, bLo, bHi);
+            if (l > 1e-4 && t != l) o *= max(t, 0.0) / l;
+            else if (l <= 1e-4 && t > l) o += vec3(t - l);
+        }
+        o = mix(o, cur, isnan(o));
+        o = max(o, vec3(0.0));
+        if (RFX_WORKING_SPACE != 1) o = min(o, vec3(1.0));
+        // Untouched pixels keep the exact source value (no round trip through display space).
+        imageStore(uColor, p, w <= 0.0 || pc.mixAmount <= 0.0 ? src : vec4(from_display(o), src.a));
+    }
+
+    if (edited != 0u) atomicAdd(sEdited, 1u);
+    if (stale != 0u) atomicAdd(sStale, 1u);
+    barrier();
+    if (gl_LocalInvocationIndex == 0) {
+        if (sEdited != 0u) atomicAdd(uCnt.v[pc.cntBase], sEdited);
+        if (sStale != 0u) atomicAdd(uCnt.v[pc.cntBase + 1u], sStale);
+    }
+}

@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: MIT-0
+// Box-downscale the working colour image to the model resolution and write it
+// as packed RGBA8 into the buffer shared with refraktd. Alpha (ignored by
+// refraktd) = sub-texel colour detail (depth_box.glsl); the refine stage turns
+// it into low depth confidence.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D uColor;
+layout(std430, set = 0, binding = 1) writeonly buffer Exchange { uint words[]; } uOut;
+
+layout(push_constant) uniform PC {
+  ivec2 srcSize;
+  ivec2 dstSize;
+  uint dstOffsetWords;
+} pc;
+
+#include "depth_box.glsl"
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (p.x >= pc.dstSize.x || p.y >= pc.dstSize.y) return;
+  uOut.words[pc.dstOffsetWords + uint(p.y * pc.dstSize.x + p.x)] = packUnorm4x8(boxColor(p, pc.srcSize, pc.dstSize));
+}

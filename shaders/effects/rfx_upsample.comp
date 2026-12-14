@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: MIT-0
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "include/refrakt_common.glsl"
+
+// Guided upsample used by core when an effect runs below full resolution (not an
+// effect itself; GenericComputeEffect loads it from this directory).
+// uColor = full-res frame (before the effect), uColorPrev = low-res processed,
+// uSource = low-res reference (same downsample, unprocessed), uDepth = guide.
+// The low-res change is applied to the full-res frame with bilinear weights
+// modulated by luma and depth similarity (joint bilateral), so edges stay sharp.
+// p0 mode (0 delta, 1 luminance ratio, 2 replace), p1 luma sigma,
+// p2 inverse-depth sigma, p3 depth guide available (0/1).
+void main()
+{
+    ivec2 px; vec2 uv;
+    if (!rfx_coords(px, uv)) return;
+    vec4 full = imageLoad(uColor, px);
+    int mode = int(pc.p[0] + 0.5);
+    ivec2 lsz = textureSize(uSource, 0);
+    vec2 lp = uv * vec2(lsz) - 0.5;
+    ivec2 b = ivec2(floor(lp));
+    vec2 f = lp - vec2(b);
+    float lf = rfx_luma(rfx_to_display(full.rgb));   // edge weights in display units
+    bool useDepth = pc.p[3] > 0.5;
+    float df = useDepth ? texture(uDepth, uv).r : 0.0;
+    float sl = max(pc.p[1], 1e-3), sd = max(pc.p[2], 1e-4);
+    vec3 acc = vec3(0.0);
+    float wsum = 0.0;
+    for (int j = 0; j < 2; ++j) {
+        for (int i = 0; i < 2; ++i) {
+            ivec2 q = clamp(b + ivec2(i, j), ivec2(0), lsz - 1);
+            float wb = (i == 1 ? f.x : 1.0 - f.x) * (j == 1 ? f.y : 1.0 - f.y);
+            vec3 o = texelFetch(uSource, q, 0).rgb;
+            vec3 p = texelFetch(uColorPrev, q, 0).rgb;
+            float dl = (rfx_luma(rfx_to_display(o)) - lf) / sl;
+            float w = exp(-dl * dl);
+            if (useDepth) {
+                float dd = (texture(uDepth, (vec2(q) + 0.5) / vec2(lsz)).r - df) / sd;
+                w *= exp(-dd * dd);
+            }
+            w = wb * (w + 1e-4);
+            vec3 v;
+            if (mode == 1) {
+                float lo = rfx_luma(rfx_to_linear(o));
+                float lpv = rfx_luma(rfx_to_linear(p));
+                v = vec3(lpv / max(lo, 1e-4));
+            } else if (mode == 2) {
+                v = p;
+            } else {
+                v = p - o;
+            }
+            acc += v * w;
+            wsum += w;
+        }
+    }
+    vec3 v = acc / max(wsum, 1e-8);
+    vec3 outc;
+    if (mode == 1) outc = rfx_from_linear(rfx_to_linear(full.rgb) * clamp(v.x, 0.0, 4.0));
+    else if (mode == 2) outc = v;
+    else outc = full.rgb + v;
+    imageStore(uColor, px, vec4(outc, full.a));
+}

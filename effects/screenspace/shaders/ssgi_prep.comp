@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: MIT-0
+// refrakt_ssgi pass 2 (GI only; internal resolution, 8x8 groups): the GI
+// colour source atlas, levels 0..2 in the depth atlas layout. This frame's
+// input colour in linear light (refrakt runs after the game lit the frame),
+// mean of the full-res footprint, clamped to 4x paper white (firefly guard);
+// a = luma. Levels 1-2 are reduced in shared memory. HUD (p[4] = 1): texels
+// under the HUD mask are black, so the HUD never lights the scene.
+// out0 = catlas RGBA16F, out1 = ctx.color (read only), tIn0 = hud_mask (linear).
+// p: 3 full / internal scale (1 or 2), 4 HUD, 20/21 internal size.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "ss_common.glsl"
+#include "gtao_atlas.glsl"
+
+layout(set = 0, binding = 0, rgba16f) uniform writeonly image2D oCatlas;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D iColor;
+
+shared vec4 sC[8][8];
+
+vec3 load_colour(ivec2 p)
+{
+    ivec2 m = ivec2(pc.full) - 1;
+    if (pc.p[3] < 1.5) return min(ss_to_linear(imageLoad(iColor, clamp(p, ivec2(0), m)).rgb), vec3(4.0));
+    ivec2 q = p * 2;
+    vec3 c = ss_to_linear(imageLoad(iColor, clamp(q, ivec2(0), m)).rgb);
+    c += ss_to_linear(imageLoad(iColor, clamp(q + ivec2(1, 0), ivec2(0), m)).rgb);
+    c += ss_to_linear(imageLoad(iColor, clamp(q + ivec2(0, 1), ivec2(0), m)).rgb);
+    c += ss_to_linear(imageLoad(iColor, clamp(q + ivec2(1, 1), ivec2(0), m)).rgb);
+    return min(c * 0.25, vec3(4.0));
+}
+
+void store_c(int k, ivec2 p, vec4 c)
+{
+    if (all(lessThan(p, atlas_mip_size(k)))) imageStore(oCatlas, atlas_mip_origin(k) + p, c);
+}
+
+void main()
+{
+    ivec2 size = ivec2(pc.p[20], pc.p[21]);
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 pc0 = min(px, size - 1);
+    vec3 c = load_colour(pc0);
+    if (pc.p[4] > 0.5 && textureLod(tIn0, (vec2(pc0) + 0.5) / vec2(size), 0.0).r > 0.5) c = vec3(0.0);
+    if (any(isnan(c)) || any(isinf(c))) c = vec3(0.0);
+    vec4 c0 = vec4(c, ss_luma(c));
+    store_c(0, px, c0);
+    sC[lid.x][lid.y] = c0;
+    barrier();
+    if (all(equal(lid % 2, ivec2(0)))) {
+        vec4 c1 = 0.25 * (sC[lid.x][lid.y] + sC[lid.x + 1][lid.y] + sC[lid.x][lid.y + 1] + sC[lid.x + 1][lid.y + 1]);
+        store_c(1, px / 2, c1);
+        sC[lid.x][lid.y] = c1;
+    }
+    barrier();
+    if (all(equal(lid % 4, ivec2(0)))) {
+        vec4 c2 = 0.25 * (sC[lid.x][lid.y] + sC[lid.x + 2][lid.y] + sC[lid.x][lid.y + 2] + sC[lid.x + 2][lid.y + 2]);
+        store_c(2, px / 4, c2);
+    }
+}

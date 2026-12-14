@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: refrakt <refrakt@localhost>
+Date: Wed, 9 Dec 2026 13:37:21 -0300
+Subject: [PATCH 6/6] rendervulkan: fix Khronos validation errors seen with the
+ Wayland backend
+
+Found while checking 0005 under VK_LAYER_KHRONOS_validation (nested
+gamescope --backend wayland, NVIDIA):
+
+- VUID-VkDeviceCreateInfo-pNext-pNext: present id/wait feature structs
+  were chained even when VK_KHR_present_id/wait are not enabled (every
+  backend without a Vulkan swapchain). Chain them only with a swapchain.
+- VUID-VkMemoryAllocateInfo-pNext-pNext: the Mesa-private
+  wsi_memory_allocate_info was passed to NVIDIA's driver for every
+  flippable image. Skip it on NVIDIA.
+- VUID-VkWriteDescriptorSet-descriptorType-00332: the uniform scratch
+  descriptor used VK_WHOLE_SIZE on an 8 MiB upload buffer, above
+  maxUniformBufferRange. Bind at most 16 KiB (the spec minimum; the
+  push data is far smaller).
+
+Left as is: VUID-VkWriteDescriptorSet-descriptorType-09506 (unbound
+Y'CbCr sampler slots are null descriptors, relying on robustness2
+nullDescriptor).
+---
+ src/rendervulkan.cpp | 7 ++++---
+ src/rendervulkan.hpp | 1 +
+ 2 files changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+index 9692878..7a5e5c5 100644
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -652,7 +652,7 @@ bool CVulkanDevice::createDevice()
+ 
+ 	VkPhysicalDeviceFeatures2 features2 = {
+ 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+-		.pNext = &presentIdFeatures,
++		.pNext = GetBackend()->UsesVulkanSwapchain() ? (void *)&presentIdFeatures : (void *)&features13,
+ 		.features = {
+ 			.shaderStorageImageWriteWithoutFormat = VK_TRUE,
+ 			.shaderInt16 = m_bSupportsFp16,
+@@ -1804,7 +1804,8 @@ void CVulkanCmdBuffer::dispatch(uint32_t x, uint32_t y, uint32_t z)
+ 
+ 	scratchDescriptor.buffer = m_device->m_uploadBuffer;
+ 	scratchDescriptor.offset = m_renderBufferOffset;
+-	scratchDescriptor.range = VK_WHOLE_SIZE;
++	// Not VK_WHOLE_SIZE: the upload buffer is larger than maxUniformBufferRange (>= 16384 by spec).
++	scratchDescriptor.range = std::min<VkDeviceSize>( CVulkanDevice::upload_buffer_size - m_renderBufferOffset, 16384 );
+ 
+ 	for (uint32_t i = 0; i < VKR_SAMPLER_SLOTS; i++)
+ 	{
+@@ -2435,7 +2436,7 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
+ 		VkMemoryDedicatedAllocateInfo memory_dedicated_info = {};
+ 		struct wsi_memory_allocate_info memory_wsi_info = {};
+ 
+-		if ( flags.bFlippable == true )
++		if ( flags.bFlippable == true && g_device.vendorID() != 0x10de /* NVIDIA: unknown sType */ )
+ 		{
+ 			memory_wsi_info = {
+ 				.sType = VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA,
+diff --git a/src/rendervulkan.hpp b/src/rendervulkan.hpp
+index 20c2e85..279062b 100644
+--- a/src/rendervulkan.hpp
++++ b/src/rendervulkan.hpp
+@@ -874,6 +874,7 @@ public:
+ 	inline VkCommandPool commandPool() {return m_commandPool;}
+ 	inline VkCommandPool generalCommandPool() {return m_generalCommandPool;}
+ 	inline uint32_t queueFamily() {return m_queueFamily;}
++	inline uint32_t vendorID() const {return m_uVendorID;}
+ 	uint64_t completedSeqNo();
+ 	inline uint32_t generalQueueFamily() {return m_generalQueueFamily;}
+ 	inline VkBuffer uploadBuffer() {return m_uploadBuffer;}

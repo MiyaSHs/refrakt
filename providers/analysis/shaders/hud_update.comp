@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: MIT-0
+// HUD detection, per-pixel temporal state. Mirrors src/hud_logic.h (keep in sync).
+// Full frame resolution (no half-res mask, no dilation: pixel-exact HUD edges).
+// state: r = previous luma, g = static confidence, b = contrast EMA, a = hysteresis mask.
+// chg: r = EMA of |dL| on moving frames (hudChgStep), read by hud_refine.comp.
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uFrame;           // the unmodified frame (ctx.color)
+layout(set = 0, binding = 1, rgba16f) uniform image2D uState;
+layout(set = 0, binding = 2, std430) buffer Counter { uint changed[2]; } cnt;
+layout(set = 0, binding = 3, r16f) uniform image2D uChg;
+layout(push_constant) uniform PC {
+  ivec2 size; uint parity; uint first;
+  float rate; float decay; float diffThresh; float moveLo;
+  float moveHi; float edgeLo; float edgeHi; float onT;
+  float offT; float flatCap; float edgeRate; float invTotal;
+  float chgRate;
+} pc;
+
+float lumaAt(ivec2 q) {
+  vec3 c = clamp(texelFetch(uFrame, clamp(q, ivec2(0), pc.size - 1), 0).rgb, 0.0, 1.0);
+  return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+shared uint sChanged;
+shared float sL[10][10];  // luma of the 8x8 group + 1 px border
+
+float hudConfStep(float conf, float d, float edgeW, float moving) {
+  float staticEv = 1.0 - smoothstep(pc.diffThresh * 0.5, pc.diffThresh, d);
+  if (staticEv > 0.5) {
+    float cap = mix(pc.flatCap, 1.0, edgeW);
+    conf = min(conf + pc.rate * moving * mix(0.2, 1.0, edgeW), max(cap, conf - pc.decay));
+  } else {
+    conf -= pc.decay;
+  }
+  return clamp(conf, 0.0, 1.0);
+}
+
+void main() {
+  if (gl_LocalInvocationIndex == 0u) sChanged = 0u;
+  ivec2 base = ivec2(gl_WorkGroupID.xy) * 8 - 1;
+  for (uint i = gl_LocalInvocationIndex; i < 100u; i += 64u)
+    sL[i / 10u][i % 10u] = lumaAt(base + ivec2(i % 10u, i / 10u));
+  barrier();
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  ivec2 l = ivec2(gl_LocalInvocationID.xy) + 1;
+  bool inside = all(lessThan(p, pc.size));
+  if (inside) {
+    float L = sL[l.y][l.x];
+    float mn = L, mx = L;
+    for (int y = -1; y <= 1; ++y)
+      for (int x = -1; x <= 1; ++x) {
+        float v = sL[l.y + y][l.x + x];
+        mn = min(mn, v); mx = max(mx, v);
+      }
+    float contrast = mx - mn;
+    vec4 s = imageLoad(uState, p);
+    float d = abs(L - s.r);
+    if (pc.first != 0u) {
+      s = vec4(L, 0.0, contrast, 0.0);
+      imageStore(uChg, p, vec4(0.0));
+    } else {
+      if (d > pc.diffThresh) atomicAdd(sChanged, 1u);
+      float moving = smoothstep(pc.moveLo, pc.moveHi, float(cnt.changed[pc.parity ^ 1u]) * pc.invTotal);
+      float edgeEma = mix(s.b, contrast, pc.edgeRate);
+      float edgeW = smoothstep(pc.edgeLo, pc.edgeHi, edgeEma);
+      float conf = hudConfStep(s.g, d, edgeW, moving);
+      float on = s.a > 0.5 ? (conf > pc.offT ? 1.0 : 0.0) : (conf > pc.onT ? 1.0 : 0.0);
+      s = vec4(L, conf, edgeEma, on);
+      if (moving > 0.0) {
+        float chg = imageLoad(uChg, p).r;
+        imageStore(uChg, p, vec4(chg + (d - chg) * pc.chgRate * moving));
+      }
+    }
+    imageStore(uState, p, s);
+  }
+  barrier();
+  if (gl_LocalInvocationIndex == 0u && sChanged != 0u) atomicAdd(cnt.changed[pc.parity], sChanged);
+}

@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT-0
+// refrakt_ssgi denoise, AO-only variant, R16F (see ssgi_denoise.glsl).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define SSGI_AO_ONLY 1
+#include "ssgi_denoise.glsl"

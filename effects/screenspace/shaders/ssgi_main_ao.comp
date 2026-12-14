@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT-0
+// refrakt_ssgi pass 3, AO-only variant (see ssgi_main.glsl).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define SSGI_GI 0
+#include "ssgi_main.glsl"

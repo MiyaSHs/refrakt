@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: MIT-0
+// refrakt-motion-eval: copy mip 0 of any sampled float image into a float32
+// buffer (the motion provider's outputs have no TRANSFER_SRC usage).
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uSrc;
+layout(set = 0, binding = 1, std430) writeonly buffer Out { float data[]; };
+layout(push_constant) uniform PC { int w, h, ch, pad; } pc;
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (p.x >= pc.w || p.y >= pc.h) return;
+  vec4 v = texelFetch(uSrc, p, 0);
+  int base = (p.y * pc.w + p.x) * pc.ch;
+  for (int c = 0; c < pc.ch; ++c) data[base + c] = v[c];
+}

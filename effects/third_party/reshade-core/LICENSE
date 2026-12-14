@@ -1,0 +1,12 @@
+Files in this directory are unmodified copies from crosire/reshade-shaders
+(https://github.com/crosire/reshade-shaders, slim branch, commit fd00221).
+That repository has no overall licence; each file carries its own licence
+in its header, which is kept intact:
+
+  Shaders/ReShade.fxh  CC0-1.0 (SPDX header; public domain dedication)
+  Shaders/Deband.fx    MIT, Copyright (c) 2015 Niklas Haas (haasn),
+                       modified for ReShade by JPulowski
+  Shaders/UIMask.fx    MIT, Copyright (c) 2017 Lucas Melo (luluco250)
+
+The full licence texts are in each file's header and in LICENSES/ at the
+top of the refrakt repository (CC0-1.0.txt, MIT.txt).

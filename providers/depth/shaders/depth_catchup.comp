@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: MIT-0
+// Latency catch-up of AI depth ([depth] catchup, model resolution). refraktd answers
+// 1-2 frames after the frame it was given (S), so during camera motion its depth
+// would sit that many frames of motion behind the picture (edges and AO/fog/DOF
+// halos trail the objects). Two modes:
+//  mode 0, every frame while a request is in flight: accumulate the offset from
+//    this frame to frame S with the motion provider (prev = p + mv),
+//    off_t(p) = mv_t(p) + off_t-1(p + mv_t(p))  (first frame after S: off = mv);
+//  mode 1, when the result arrives: resample the result and the colour it was
+//    computed from (the upsample guide) at p + off, i.e. bring both to this frame.
+// Same offset composition and sampling as depth_warp.comp (adaptive rate warp).
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uMotion;   // RG px offset to the previous frame (working res)
+layout(set = 0, binding = 1) uniform sampler2D uOff;      // RG32F offset to frame S (model px)
+layout(set = 0, binding = 2) uniform sampler2D uLow;      // R result of frame S (model res)
+layout(set = 0, binding = 3) uniform sampler2D uGuide;    // RGBA8 colour of frame S (model res)
+layout(set = 0, binding = 4, rg32f) uniform writeonly image2D uOffOut;
+layout(set = 0, binding = 5, r16f) uniform writeonly image2D uLowOut;
+layout(set = 0, binding = 6, rgba8) uniform writeonly image2D uGuideOut;
+
+layout(push_constant) uniform PC {
+  ivec2 lowSize;
+  ivec2 fullSize;
+  uint mode;   // 0 accumulate, 1 resample
+  uint first;  // mode 0: no previous offset (first frame after S)
+} pc;
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(p, pc.lowSize))) return;
+  vec2 inv = 1.0 / vec2(pc.lowSize);
+  if (pc.mode == 0u) {
+    ivec2 f = clamp(ivec2((vec2(p) + 0.5) * vec2(pc.fullSize) * inv), ivec2(0), pc.fullSize - 1);
+    vec2 mv = texelFetch(uMotion, f, 0).rg * vec2(pc.lowSize) / vec2(pc.fullSize);
+    vec2 off = mv;
+    if (pc.first == 0u) off += textureLod(uOff, (vec2(p) + mv + 0.5) * inv, 0.0).rg;
+    imageStore(uOffOut, p, vec4(off, 0.0, 0.0));
+    return;
+  }
+  vec2 off = texelFetch(uOff, p, 0).rg;
+  vec2 uv = (vec2(p) + off + 0.5) * inv;
+  imageStore(uLowOut, p, vec4(textureLod(uLow, uv, 0.0).r, 0.0, 0.0, 0.0));
+  imageStore(uGuideOut, p, textureLod(uGuide, uv, 0.0));
+}

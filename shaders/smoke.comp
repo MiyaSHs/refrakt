@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: MIT-0
+// Build-time toolchain check: verifies GLSL -> SPIR-V compilation works.
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgb10_a2) uniform image2D img;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, imageSize(img))))
+        return;
+    imageStore(img, p, imageLoad(img, p));
+}

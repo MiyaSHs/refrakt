@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: MIT-0
+// Passes of the C++ dual-filter "bloom" effect (own implementation).
+// mode 0: prefilter + downsample from the frame (sRGB -> linear, soft threshold)
+// mode 1: downsample   mode 2: upsample + blend into dst   mode 3: composite
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba16f) uniform image2D uDst;
+layout(set = 0, binding = 1) uniform sampler2D uSrc;
+layout(push_constant) uniform PC {
+    vec2 srcTexel;     // 1 / source size
+    uint mode;
+    float threshold;
+    float knee;
+    float intensity;
+    float scatter;
+    float pad;
+} pc;
+
+vec3 srgb_to_linear(vec3 c)
+{
+    c = max(c, vec3(0.0));
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
+}
+vec3 linear_to_srgb(vec3 c)
+{
+    c = max(c, vec3(0.0));
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
+}
+// Working space (spec constant 100, FrameContext::workingSpace): 0 SDR sRGB
+// display 0..1, 1 HDR linear scRGB. Bloom runs in linear, 1 = paper white.
+layout(constant_id = 100) const int kWorkingSpace = 0;
+const float PAPER_WHITE = 2.5375;   // 203 nits in scRGB
+const float HDR_PEAK = 1000.0 / 203.0;
+vec3 to_linear(vec3 c) { return kWorkingSpace == 1 ? max(c, vec3(0.0)) / PAPER_WHITE : srgb_to_linear(c); }
+vec3 from_linear(vec3 c) { return kWorkingSpace == 1 ? c * PAPER_WHITE : linear_to_srgb(c); }
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+vec3 thresh(vec3 c)
+{
+    float br = max(c.r, max(c.g, c.b));
+    float k = max(pc.knee, 1e-4);
+    float rq = clamp(br - pc.threshold + k, 0.0, 2.0 * k);
+    rq = rq * rq / (4.0 * k);
+    return c * (max(rq, br - pc.threshold) / max(br, 1e-4));
+}
+
+vec3 tap(vec2 uv, bool pre)
+{
+    vec3 c = textureLod(uSrc, uv, 0.0).rgb;
+    if (pre) {
+        c = thresh(to_linear(c));
+        c /= 1.0 + luma(c);                      // firefly suppression (inverted below)
+    }
+    return c;
+}
+
+vec3 down(vec2 uv, bool pre)
+{
+    vec2 o = pc.srcTexel;
+    vec3 s = tap(uv, pre) * 4.0;
+    s += tap(uv + vec2(-o.x, -o.y), pre);
+    s += tap(uv + vec2( o.x, -o.y), pre);
+    s += tap(uv + vec2(-o.x,  o.y), pre);
+    s += tap(uv + vec2( o.x,  o.y), pre);
+    s *= 0.125;
+    if (pre) s /= max(1.0 - luma(s), 1e-3);       // undo the luma weighting
+    return s;
+}
+
+vec3 tent(vec2 uv)
+{
+    vec2 o = pc.srcTexel;
+    vec3 s = textureLod(uSrc, uv, 0.0).rgb * 4.0;
+    s += (textureLod(uSrc, uv + vec2(-o.x, 0), 0.0).rgb + textureLod(uSrc, uv + vec2(o.x, 0), 0.0).rgb +
+          textureLod(uSrc, uv + vec2(0, -o.y), 0.0).rgb + textureLod(uSrc, uv + vec2(0, o.y), 0.0).rgb) * 2.0;
+    s += textureLod(uSrc, uv + vec2(-o.x, -o.y), 0.0).rgb + textureLod(uSrc, uv + vec2(o.x, -o.y), 0.0).rgb +
+         textureLod(uSrc, uv + vec2(-o.x,  o.y), 0.0).rgb + textureLod(uSrc, uv + vec2(o.x,  o.y), 0.0).rgb;
+    return s / 16.0;
+}
+
+void main()
+{
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(uDst);
+    if (any(greaterThanEqual(px, sz))) return;
+    vec2 uv = (vec2(px) + 0.5) / vec2(sz);
+    if (pc.mode == 0u) {
+        imageStore(uDst, px, vec4(down(uv, true), 1.0));
+    } else if (pc.mode == 1u) {
+        imageStore(uDst, px, vec4(down(uv, false), 1.0));
+    } else if (pc.mode == 2u) {
+        vec3 cur = imageLoad(uDst, px).rgb;
+        imageStore(uDst, px, vec4(mix(cur, tent(uv), clamp(pc.scatter, 0.0, 1.0)), 1.0));
+    } else {
+        vec4 c = imageLoad(uDst, px);
+        vec3 lin = to_linear(c.rgb) + tent(uv) * pc.intensity;
+        float peak = kWorkingSpace == 1 ? HDR_PEAK : 1.0;
+        lin = lin / (1.0 + max(lin - peak, 0.0) / peak);
+        imageStore(uDst, px, vec4(clamp(from_linear(lin), 0.0, kWorkingSpace == 1 ? 125.0 : 1.0), c.a));
+    }
+}

@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: refrakt <refrakt@localhost>
+Date: Mon, 14 Dec 2026 10:00:00 -0300
+Subject: [PATCH] refrakt hook: composite only with effects; nested lead for
+ the Wayland backend
+
+- refrakt hook: if librefrakt_gamescope.so exports
+  refrakt_gs_wants_composite(), composition is no longer forced at load.
+  The Wayland and DRM backends ask it once per frame; while refrakt has
+  no effect active (disabled, empty or passthrough chain) gamescope
+  skips vulkan_composite() and hands the game's buffer to the parent
+  (or scans it out) as stock gamescope does. refrakt_hook_bypass=0
+  restores the forced composition. An older hook without the export
+  keeps the forced composition.
+- vblankmanager: nested_vblank_lead_us (patch 0001) applies to every
+  nested backend (!IsSessionBased()), not only Vulkan-swapchain ones:
+  the Wayland backend phase-locks to the parent's wp_presentation time,
+  the same late anchor as the SDL backend's present-wait.
+- WaylandBackend: refrakt_present_log=1 (bench only) prints commit and
+  parent presentation time of every frame to stderr.
+
+Measured in a hidden kwin_wayland --virtual, see refrakt's
+docs/latency-results.md.
+---
+diff --git a/src/refrakt_gshook.h b/src/refrakt_gshook.h
+--- a/src/refrakt_gshook.h
++++ b/src/refrakt_gshook.h
+@@ -11,6 +11,7 @@
+ #include <dlfcn.h>
+ 
+ extern gamescope::ConVar<bool> cv_composite_force;
++gamescope::ConVar<int> cv_refrakt_hook_bypass{ "refrakt_hook_bypass", 1, "refrakt hook (read at load): 1 = composite only while refrakt has an effect active, so gamescope can scan out / pass the game's buffer through otherwise; 0 = always composite (as before patch 0012)." };
+ gamescope::ConVar<int> cv_refrakt_hook_process{ "refrakt_hook_process", 1, "refrakt hook: 1 = run the effect chain on layer 0, 0 = skip it (composition stays forced; debug)." };
+ 
+ namespace refrakt_gs
+@@ -56,6 +57,7 @@
+ 		void *pLib = nullptr;
+ 		bool bOpened = false;
+ 		int ( *pfnProcess )( const Frame * ) = nullptr;
++		int ( *pfnWantsComposite )() = nullptr;  // optional (refrakt patch 0012)
+ 		void ( *pfnSubmitted )( int ) = nullptr;
+ 		gamescope::OwningRc<CVulkanTexture> pOut[ k_uInFlight ];
+ 		uint64_t ulSeq[ k_uInFlight ] = {};  // composite that last used pOut[i]
+@@ -132,8 +134,14 @@
+ 		}
+ 		s.pfnProcess = pfnProcess;
+ 		s.pfnSubmitted = (void (*)( int )) dlsym( pLib, "refrakt_gs_submitted" );
+-		cv_composite_force = true;
+-		vk_log.infof( "refrakt hook: active (%s), composition forced", sPath.c_str() );
++		// Patch 0012: a hook that says per frame whether it needs the composite lets
++		// gamescope skip it (direct scanout / buffer passthrough) while no effect
++		// is active. An older hook gets composition forced as before.
++		s.pfnWantsComposite = cv_refrakt_hook_bypass != 0 ? (int (*)()) dlsym( pLib, "refrakt_gs_wants_composite" ) : nullptr;
++		if ( !s.pfnWantsComposite )
++			cv_composite_force = true;
++		vk_log.infof( "refrakt hook: active (%s), %s", sPath.c_str(),
++			s.pfnWantsComposite ? "composition only while effects are active" : "composition forced" );
+ 	}
+ 
+ 	// Wraps a timeline semaphore the hook owns (gamescope must not destroy it).
+@@ -210,6 +218,14 @@
+ 		s.bPending = true;
+ 	}
+ 
++	// Backends, once per frame: does refrakt need this frame composited?
++	static bool WantsComposite()
++	{
++		if ( !s.pfnProcess )
++			return false;
++		return !s.pfnWantsComposite || s.pfnWantsComposite() != 0;
++	}
++
+ 	// The hook is loaded (main(): skip static destructors at exit, see vulkan_refrakt_hook_active()).
+ 	static bool Active()
+ 	{
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -4100,6 +4100,11 @@
+ 	return refrakt_gs::Active();
+ }
+ 
++bool vulkan_refrakt_hook_wants_composite()
++{
++	return refrakt_gs::WantsComposite();
++}
++
+ bool vulkan_init( VkInstance instance, VkSurfaceKHR surface )
+ {
+ 	static bool s_bInitted = false;
+diff --git a/src/rendervulkan.hpp b/src/rendervulkan.hpp
+--- a/src/rendervulkan.hpp
++++ b/src/rendervulkan.hpp
+@@ -471,6 +471,8 @@
+ VkInstance vulkan_get_instance(void);
+ bool vulkan_init(VkInstance instance, VkSurfaceKHR surface);
+ bool vulkan_refrakt_hook_active();
++// refrakt patch 0012: the hook has an effect active this frame (composite needed).
++bool vulkan_refrakt_hook_wants_composite();
+ bool vulkan_init_formats(void);
+ bool vulkan_make_output();
+ 
+diff --git a/src/Backends/DRMBackend.cpp b/src/Backends/DRMBackend.cpp
+--- a/src/Backends/DRMBackend.cpp
++++ b/src/Backends/DRMBackend.cpp
+@@ -3943,6 +3943,7 @@
+ 
+ 			bool bNeedsFullComposite = false;
+ 			bNeedsFullComposite |= cv_composite_force;
++			bNeedsFullComposite |= vulkan_refrakt_hook_wants_composite();
+ 			bNeedsFullComposite |= bWasFirstFrame;
+ 			bNeedsFullComposite |= pFrameInfo->useFSRLayer0;
+ 			bNeedsFullComposite |= pFrameInfo->useNISLayer0;
+diff --git a/src/Backends/WaylandBackend.cpp b/src/Backends/WaylandBackend.cpp
+--- a/src/Backends/WaylandBackend.cpp
++++ b/src/Backends/WaylandBackend.cpp
+@@ -1156,6 +1156,44 @@
+         }
+     }
+ 
++    // refrakt patch 0012, bench only: refrakt_present_log=1 prints one line per
++    // parent presentation feedback, "refrakt-present composite=C commit=T presented=T"
++    // (CLOCK_MONOTONIC ns; presented=0: discarded), to measure gamescope commit ->
++    // shown by the parent compositor.
++    static gamescope::ConVar<bool> cv_refrakt_present_log( "refrakt_present_log", false, "Log commit and presentation times of every frame (latency bench)." );
++    static std::mutex s_RefraktPresentLogLock;
++    static std::unordered_map<void *, std::pair<uint64_t, bool>> s_RefraktPresentLog;
++    static std::vector<void *> s_RefraktPresentLogPending;
++    static void RefraktPresentLogFeedback( void *pFeedback )
++    {
++        if ( !cv_refrakt_present_log )
++            return;
++        std::scoped_lock lock( s_RefraktPresentLogLock );
++        s_RefraktPresentLogPending.push_back( pFeedback );
++    }
++    static void RefraktPresentLogCommitted( bool bComposite )
++    {
++        if ( !cv_refrakt_present_log )
++            return;
++        const uint64_t ulNow = get_time_in_nanos();
++        std::scoped_lock lock( s_RefraktPresentLogLock );
++        for ( void *p : s_RefraktPresentLogPending )
++            s_RefraktPresentLog[ p ] = { ulNow, bComposite };
++        s_RefraktPresentLogPending.clear();
++    }
++    static void RefraktPresentLogPresented( void *pFeedback, uint64_t ulPresented )
++    {
++        if ( !cv_refrakt_present_log )
++            return;
++        std::scoped_lock lock( s_RefraktPresentLogLock );
++        auto it = s_RefraktPresentLog.find( pFeedback );
++        if ( it == s_RefraktPresentLog.end() )
++            return;
++        fprintf( stderr, "refrakt-present composite=%d commit=%" PRIu64 " presented=%" PRIu64 "\n",
++            int( it->second.second ), it->second.first, ulPresented );
++        s_RefraktPresentLog.erase( it );
++    }
++
+     int CWaylandConnector::Present( const FrameInfo_t *pFrameInfo, bool bAsync )
+     {
+         UpdateFullscreenState();
+@@ -1180,6 +1218,7 @@
+                                                eLayer0Filter == GamescopeUpscaleFilter::PIXEL ) && !bLayer0ScreenSize;
+ 
+             bNeedsFullComposite |= cv_composite_force;
++            bNeedsFullComposite |= vulkan_refrakt_hook_wants_composite();
+             bNeedsFullComposite |= pFrameInfo->useFSRLayer0;
+             bNeedsFullComposite |= pFrameInfo->useNISLayer0;
+             bNeedsFullComposite |= pFrameInfo->useSGSRLayer0;
+@@ -1269,6 +1308,7 @@
+             m_Planes[i].Commit();
+ 
+         wl_display_flush( m_pBackend->GetDisplay() );
++        RefraktPresentLogCommitted( bNeedsFullComposite );
+ 
+         GetVBlankTimer().UpdateWasCompositing( bNeedsFullComposite );
+         GetVBlankTimer().UpdateLastDrawTime( get_time_in_nanos() - g_SteamCompMgrVBlankTime.ulWakeupTime );
+@@ -1576,6 +1616,7 @@
+             {
+                 struct wp_presentation_feedback *pFeedback = wp_presentation_feedback( m_pBackend->GetPresentation(), m_pSurface );
+                 wp_presentation_feedback_add_listener( pFeedback, &s_PresentationFeedbackListener, this );
++                RefraktPresentLogFeedback( pFeedback );
+             }
+ 
+             if ( m_pWPColorManagedSurface )
+@@ -1940,6 +1981,7 @@
+             UpdateVRRRefreshRate();
+         }
+ 
++        RefraktPresentLogPresented( pFeedback, ulTime );
+         GetVBlankTimer().MarkVBlank( ulTime, true );
+         wp_presentation_feedback_destroy( pFeedback );
+ 
+@@ -1948,6 +1990,7 @@
+     }
+     void CWaylandPlane::Wayland_PresentationFeedback_Discarded( struct wp_presentation_feedback *pFeedback )
+     {
++        RefraktPresentLogPresented( pFeedback, 0 );
+         wp_presentation_feedback_destroy( pFeedback );
+ 
+         // Nudge so that steamcompmgr releases commits.
+diff --git a/src/vblankmanager.cpp b/src/vblankmanager.cpp
+--- a/src/vblankmanager.cpp
++++ b/src/vblankmanager.cpp
+@@ -200,8 +200,9 @@
+ 
+ 			ulOffset = ulNewRollingDrawTime + ulRedZone;
+ 			// In nested mode the "vblank" we are phase-locked to is the parent's
+-			// present-wait return (= its display time); the parent latches earlier.
+-			if ( GetBackend()->UsesVulkanSwapchain() )
++			// present-wait return / wp_presentation time (= its display time); the
++			// parent latches earlier. All nested backends (SDL, Wayland): refrakt 0012.
++			if ( !GetBackend()->IsSessionBased() )
+ 				ulOffset += cv_nested_vblank_lead_us * 1'000ul;
+ 			// The wake must land after the anchoring vblank is reported, or Next() slips it a whole refresh.
+ 			ulOffset = std::min( ulOffset, ulRefreshInterval - std::min( ulRedZone, ulRefreshInterval / 2 ) );
+-- 
+2.47.1
+

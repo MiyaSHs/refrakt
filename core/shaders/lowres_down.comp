@@ -1,0 +1,21 @@
+#version 460
+// SPDX-License-Identifier: MIT-0
+// Full-res colour -> low-res guide (uLowSrc) + low-res working copy (uLowColor).
+// Four bilinear taps per low texel = box filter over the footprint at scale 0.5.
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba16f) uniform writeonly image2D uLowSrc;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D uLowColor;
+layout(set = 0, binding = 2) uniform sampler2D uFull;
+#include "lowres_common.glsl"
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(p, ivec2(pc.lowSize)))) return;
+  vec2 uv = (vec2(p) + 0.5) / pc.lowSize;
+  vec2 d = 0.25 / pc.lowSize;
+  vec4 c = 0.25 * (textureLod(uFull, uv + vec2(-d.x, -d.y), 0.0) + textureLod(uFull, uv + vec2(d.x, -d.y), 0.0) +
+                   textureLod(uFull, uv + vec2(-d.x, d.y), 0.0) + textureLod(uFull, uv + vec2(d.x, d.y), 0.0));
+  imageStore(uLowSrc, p, c);
+  imageStore(uLowColor, p, c);
+}

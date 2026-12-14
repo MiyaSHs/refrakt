@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: MIT-0
+// refrakt_gtao pass 3 (temporal, `temporal = 1` with a live motion provider):
+// accumulates the RAW main-pass AO (its noise pattern rotates every frame)
+// before the spatial denoise, so 4-8 frames of differently rotated slices
+// average into smooth AO and the denoiser only cleans the remainder. History
+// RGBA16F = (visibility, view z, frames, 0) stores the accumulated raw signal
+// (never the filtered one, which would blur a little more every frame).
+// Reprojection by the motion of the nearest-z texel of the 3x3 (thin
+// foreground keeps its own vector), bilinear history with a per-tap depth test
+// (disocclusion: failing taps are dropped, the rest renormalised), history
+// length x motion confidence, history clamped into the current 3x3
+// neighbourhood (mean +- gamma x sigma of the raw AO) against ghosting.
+// tIn0 = raw AO (vis, packed edges; nearest), tIn1 = previous history (nearest),
+// tIn2 = atlas (nearest; MIP 0 = view z at AO res), tIn3 = motion (linear),
+// tIn4 = motion confidence (linear). out0 = new history, out1 = RG16F
+// (accumulated vis, edges) for the denoiser.
+// p: 0 max frames, 1 relative depth tolerance, 3 clamp gamma, 20/21 AO extent.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "ss_common.glsl"
+
+layout(set = 0, binding = 0, rgba16f) uniform writeonly image2D oHist;
+layout(set = 0, binding = 1, rg16f) uniform writeonly image2D oAO;
+
+void main()
+{
+    ivec2 px;
+    if (!ss_coords(px)) return;
+    ivec2 size = ivec2(pc.size);
+    vec2 cur = texelFetch(tIn0, px, 0).rg;
+    float ao = cur.r;
+    float z = texelFetch(tIn2, px, 0).r;
+    // raw neighbourhood statistics (the clamp window)
+    float m1 = 0.0, m2 = 0.0;
+    for (int j = -1; j <= 1; ++j)
+        for (int i = -1; i <= 1; ++i) {
+            float v = texelFetch(tIn0, clamp(px + ivec2(i, j), ivec2(0), size - 1), 0).r;
+            m1 += v;
+            m2 += v * v;
+        }
+    m1 /= 9.0;
+    float sigma = sqrt(max(m2 / 9.0 - m1 * m1, 0.0));
+
+    const bool motion = (pc.flags & SS_FLAG_MOTION) != 0u;
+    float cap = max(pc.p[0], 1.0);
+    float tol = pc.p[1];
+    float n = 0.0, hist = ao;
+    if ((pc.flags & SS_FLAG_RESET) == 0u && !isnan(z)) {
+        vec2 uv = (vec2(px) + 0.5) * pc.invSize;
+        vec2 mv = motion ? ss_dilated_motion(tIn2, tIn3, px, size) : vec2(0.0);
+        // the motion texture is at full res; dilation looked it up at the AO-res texel centre
+        vec2 puv = uv + mv * pc.invFull;
+        float conf = (pc.flags & SS_FLAG_CONF) != 0u ? clamp(textureLod(tIn4, uv, 0.0).r, 0.0, 1.0) : 1.0;
+        if (all(greaterThanEqual(puv, vec2(0.0))) && all(lessThanEqual(puv, vec2(1.0)))) {
+            vec2 f = puv * pc.size - 0.5;
+            ivec2 b = ivec2(floor(f));
+            vec2 t = f - vec2(b);
+            float hs = 0.0, ns = 0.0, ws = 0.0;
+            for (int j = 0; j < 2; ++j)
+                for (int i = 0; i < 2; ++i) {
+                    ivec2 q = b + ivec2(i, j);
+                    if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) continue;
+                    vec4 h = texelFetch(tIn1, q, 0);
+                    float wb = (i == 0 ? 1.0 - t.x : t.x) * (j == 0 ? 1.0 - t.y : t.y);
+                    float dz = abs(h.g - z) / max(z, 1e-3);
+                    float w = wb * (1.0 - smoothstep(tol, 2.0 * tol, dz));
+                    if (!(h.b > 0.0) || isnan(h.r)) w = 0.0;
+                    hs += h.r * w;
+                    ns += h.b * w;
+                    ws += w;
+                }
+            if (ws > 0.05) {
+                hist = hs / ws;
+                // partly rejected footprints keep proportionally less history
+                n = (ns / ws) * clamp(ws, 0.0, 1.0) * conf;
+            }
+        }
+    }
+    float g = pc.p[3];
+    hist = clamp(hist, m1 - g * sigma - 0.01, m1 + g * sigma + 0.01);
+    n = min(floor(n + 0.5) + 1.0, cap);
+    float v = clamp(mix(hist, ao, 1.0 / n), 0.0, 1.0);
+    imageStore(oHist, px, vec4(v, z, n, 0.0));
+    imageStore(oAO, px, vec4(v, cur.g, 0.0, 0.0));
+}

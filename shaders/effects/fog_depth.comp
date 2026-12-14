@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: MIT-0
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "include/refrakt_common.glsl"
+#include "include/refrakt_depth.glsl"
+
+// Depth fog for affine inverse depth (uDepth.r: 1 near .. 0 far, per-frame
+// normalised; see include/refrakt_depth.glsl). Distance is the pseudo
+// distance mapped to 0 (nearest in view) .. 1 (farthest), so the parameters
+// mean the same in every game:
+// p0 density (fog amount reached at t = 1 is 1 - exp(-density)),
+// p1 start (0..1, fraction of the scene depth that stays clear),
+// p2..p4 fog colour (sRGB), p5 max opacity, p6 sky fog (opacity where
+// inverse depth < p8), p7 respect HUD mask (0/1), p8 sky cutoff,
+// p9 scene depth ratio far/near (higher = fog concentrates in the distance).
+void main()
+{
+    ivec2 px; vec2 uv;
+    if (!rfx_coords(px, uv)) return;
+    vec4 src = imageLoad(uColor, px);
+    float invd = texture(uDepth, uv).r;
+    const bool skyDepth = invd < pc.p[8];  // the pixel's own depth decides sky, never the pulls below
+    // Scene scale (depth.2 G = 1 / estimated scene far/near; 0 = far content in
+    // view, unknown, or engine depth). `inter` = refraktd sees a closed scene
+    // (raw ratio under ~60..200): an interior, where the walls are at similar
+    // distances and any strong fog is depth-model error (dark lamps and posters
+    // pushed back, far depth bleeding past silhouettes).
+    float F = max(pc.p[9], 1.001);
+    float sInv = texture(uSource, uv).g;
+    float inter = sInv > 0.0 ? smoothstep(200.0, 60.0, 1.0 / sInv) : 0.0;
+    // Estimated depth: where the depth provider is unsure (uSource is rebound to
+    // "depth.2" = uncertainty, effects.json; black dummy = reliable), e.g. through
+    // a chain-link fence or around wires, the model's depth is a blotchy mix of the
+    // layers; fog there follows the farthest depth of the neighbourhood (~2 model
+    // texels), so gaps fog like the background instead of smearing.
+    // Interiors: fog follows the NEAREST depth within ~2 model texels, so far depth
+    // cannot bleed outward past a silhouette as a bright band (2fort map board).
+    float u = texture(uSource, uv).r;
+    if (inter > 0.5) {
+        vec2 r = 2.0 * vec2(1.0 / 518.0, 1.0 / 292.0);
+        float nr = invd;
+        nr = max(nr, texture(uDepth, uv + vec2(r.x, 0.0)).r);
+        nr = max(nr, texture(uDepth, uv - vec2(r.x, 0.0)).r);
+        nr = max(nr, texture(uDepth, uv + vec2(0.0, r.y)).r);
+        nr = max(nr, texture(uDepth, uv - vec2(0.0, r.y)).r);
+        nr = max(nr, texture(uDepth, uv + r).r);
+        nr = max(nr, texture(uDepth, uv - r).r);
+        nr = max(nr, texture(uDepth, uv + vec2(r.x, -r.y)).r);
+        nr = max(nr, texture(uDepth, uv + vec2(-r.x, r.y)).r);
+        invd = nr;
+    } else if (u > 0.01) {
+        vec2 r = 2.0 * vec2(1.0 / 518.0, 1.0 / 292.0);
+        float far_ = invd;
+        far_ = min(far_, texture(uDepth, uv + vec2(r.x, 0.0)).r);
+        far_ = min(far_, texture(uDepth, uv - vec2(r.x, 0.0)).r);
+        far_ = min(far_, texture(uDepth, uv + vec2(0.0, r.y)).r);
+        far_ = min(far_, texture(uDepth, uv - vec2(0.0, r.y)).r);
+        // never past the sky cutoff: a wall next to a sky/hole texel keeps wall fog
+        invd = mix(invd, max(far_, pc.p[8]), clamp(u, 0.0, 1.0));
+    }
+    // A room whose far wall is ~10x the nearest distance must not fog like a
+    // canyon: the pseudo distance uses the scene's own ratio when it is smaller
+    // than the configured one, and is still measured against the configured far plane.
+    // refraktd's estimate (raw 98th/2nd percentile ratio) runs ~2x the real
+    // far/near on dataset interiors (median of 13 frames with real depth): halve it
+    float R = sInv > 0.0 ? clamp(0.5 / sInv, 1.001, F) : F;
+    float t = (rfx_view_z(invd, R) - 1.0) / (F - 1.0);
+    float start = clamp(pc.p[1], 0.0, 0.99);
+    float x = max(t - start, 0.0) / (1.0 - start);
+    float f = 1.0 - exp(-max(pc.p[0], 0.0) * x);
+    // in interiors nothing is sky (the lamp hole on 2fort), and fog is mostly off
+    if (skyDepth && inter < 0.5) f = clamp(pc.p[6], 0.0, 1.0);
+    f *= mix(1.0, 0.25, inter);
+    f *= clamp(pc.p[5], 0.0, 1.0);
+    if (pc.p[7] > 0.5) f *= 1.0 - texture(uHudMask, uv).r;
+    vec3 fogLin = rfx_srgb_to_linear(vec3(pc.p[2], pc.p[3], pc.p[4]));
+    vec3 lin = mix(rfx_to_linear(src.rgb), fogLin, f);   // fog colour: sRGB, 1 = paper white
+    rfx_store(px, rfx_from_linear(lin), src.a);
+}

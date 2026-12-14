@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: MIT-0
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "include/refrakt_common.glsl"
+
+// Depth/colour alignment probe (debug only; tools/depth-align/align.py measures it).
+// Samples uDepth exactly the way effects do (texture() at the pixel-centre uv of
+// this effect's own resolution, texel steps of this resolution) and draws the
+// depth edges (Sobel on inverse depth, relative to its level so far edges show
+// too) as thin lines on the colour image.
+// p0 mode: 0 overlay (depth edges magenta; colour edges cyan when p2 > 0),
+//          1 export (R = inverse depth as sampled, G = luma of the source,
+//            B = depth edge strength; for the numeric probe from processed.png)
+// p1 edge threshold (relative inverse-depth gradient), p2 colour edges (0/1).
+// Needs "motion" as well (not sampled): like a typical chain with TAA, so the AI depth
+// provider's motion-based warp / latency catch-up runs while probing.
+float dep(vec2 uv) { return texture(uDepth, uv).r; }
+float lum(ivec2 q, ivec2 sz) { return rfx_luma(rfx_to_display(texelFetch(uSource, clamp(q, ivec2(0), sz - 1), 0).rgb)); }
+
+void main()
+{
+    ivec2 px; vec2 uv;
+    if (!rfx_coords(px, uv)) return;
+    vec4 src = imageLoad(uColor, px);
+    vec2 t = pc.invSize;
+    float a = dep(uv + vec2(-t.x, -t.y)), b = dep(uv + vec2(0.0, -t.y)), c = dep(uv + vec2(t.x, -t.y));
+    float d = dep(uv + vec2(-t.x, 0.0)),  e = dep(uv),                    f = dep(uv + vec2(t.x, 0.0));
+    float g = dep(uv + vec2(-t.x, t.y)),  h = dep(uv + vec2(0.0, t.y)),  i = dep(uv + vec2(t.x, t.y));
+    float gx = (c + 2.0 * f + i) - (a + 2.0 * d + g);
+    float gy = (g + 2.0 * h + i) - (a + 2.0 * b + c);
+    float edge = length(vec2(gx, gy)) / (8.0 * max(e, 0.02));
+    int mode = int(pc.p[0] + 0.5);
+    ivec2 ssz = textureSize(uSource, 0);
+    ivec2 sp = ivec2(uv * vec2(ssz));
+    if (mode == 1) {
+        imageStore(uColor, px, vec4(clamp(e, 0.0, 1.0), lum(sp, ssz), clamp(edge * 4.0, 0.0, 1.0), src.a));
+        return;
+    }
+    vec3 o = src.rgb;
+    if (pc.p[2] > 0.5) {
+        float la = lum(sp + ivec2(-1, -1), ssz), lb = lum(sp + ivec2(0, -1), ssz), lc = lum(sp + ivec2(1, -1), ssz);
+        float ld = lum(sp + ivec2(-1, 0), ssz),                                    lf = lum(sp + ivec2(1, 0), ssz);
+        float lg = lum(sp + ivec2(-1, 1), ssz),  lh = lum(sp + ivec2(0, 1), ssz),  li = lum(sp + ivec2(1, 1), ssz);
+        float cx = (lc + 2.0 * lf + li) - (la + 2.0 * ld + lg);
+        float cy = (lg + 2.0 * lh + li) - (la + 2.0 * lb + lc);
+        float ce = smoothstep(0.25, 0.5, length(vec2(cx, cy)));
+        o = mix(o, rfx_from_display(vec3(0.0, 0.9, 1.0)), 0.6 * ce);
+    }
+    float th = max(pc.p[1], 1e-3);
+    float de = smoothstep(th, 2.0 * th, edge);
+    o = mix(o, rfx_from_display(vec3(1.0, 0.0, 1.0)), de);
+    rfx_store(px, o, src.a);
+}

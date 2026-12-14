@@ -1,0 +1,11 @@
+Files in this directory are unmodified copies from crosire/reshade-shaders
+(https://github.com/crosire/reshade-shaders, legacy branch, commit bcb5ba5).
+That repository has no overall licence; each file carries its own licence
+in its header, which is kept intact:
+
+  Shaders/AdaptiveSharpen.fx  BSD-2-Clause, Copyright (c) 2015-2018, bacondither
+  Shaders/Colourfulness.fx    BSD-2-Clause, Copyright (c) 2016-2018, bacondither
+  Shaders/MagicBloom.fx       MIT, Copyright (c) 2017 luluco250
+
+The full licence texts are in each file's header and in LICENSES/ at the
+top of the refrakt repository (BSD-2-Clause.txt, MIT.txt).

@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: MIT-0
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "include/refrakt_common.glsl"
+
+// p0..p2 = tint rgb, p3 = amount. Proves the chain runs.
+void main()
+{
+    ivec2 px; vec2 uv;
+    if (!rfx_coords(px, uv)) return;
+    vec4 c = imageLoad(uColor, px);
+    vec3 tint = vec3(pc.p[0], pc.p[1], pc.p[2]);
+    c.rgb = mix(c.rgb, c.rgb * tint, clamp(pc.p[3], 0.0, 1.0));
+    imageStore(uColor, px, c);
+}

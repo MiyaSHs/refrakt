@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "mode": "injector",
+  "depth_source": "none",
+  "motion_source": "none",
+  "enabled": true,
+  "width": 1920, "height": 1080, "presents": 6000, "processed": 6000,
+  "fps": 143.8,
+  "present_interval_ms": {"p50": 6.95, "p99": 8.4},
+  "gpu_ms": {"total": 0.1, "passes": {"sharpen": 0.1}},
+  "chain": ["fog_depth", "taa", "sharpen"],
+  "warnings": ["fog_depth: skipped, no engine depth yet (AI fallback off)", "taa: skipped, needs motion vectors (off)"]
+}

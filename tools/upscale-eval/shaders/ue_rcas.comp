@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: MIT-0
+// FSR 1 RCAS as gamescope's cs_composite_rcas.comp runs it (sRGB-encoded input), without the
+// composite (single layer, SDR, no CTM).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "ue_common.h"
+layout(local_size_x = 64) in;
+layout(binding = 0) uniform U { uvec4 con; };
+#define A_GPU 1
+#define A_GLSL 1
+#include "ffx_a.h"
+#define FSR_RCAS_F 1
+vec4 FsrRcasLoadF(ivec2 p) { return texelFetch(s_in, p, 0); }
+void FsrRcasInputF(inout float r, inout float g, inout float b) {}
+#include "ffx_fsr1.h"
+void pass(uvec2 pos)
+{
+    if (any(greaterThanEqual(pos, uvec2(imageSize(dst))))) return;
+    vec3 c;
+    FsrRcasF(c.r, c.g, c.b, pos, con);
+    imageStore(dst, ivec2(pos), vec4(c, 1));
+}
+void main()
+{
+    uvec2 pos = ARmp8x8(gl_LocalInvocationID.x) + uvec2(gl_WorkGroupID.x << 4u, gl_WorkGroupID.y << 4u);
+    pass(pos); pos.x += 8u; pass(pos); pos.y += 8u; pass(pos); pos.x -= 8u; pass(pos);
+}

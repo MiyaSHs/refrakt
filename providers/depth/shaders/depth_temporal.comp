@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: MIT-0
+// Temporal smoothing of the upsampled inverse depth: EMA against the previous
+// smoothed result, reprojected with the motion provider (px offset to the
+// previous frame) when it exists. History is rejected where it disagrees with
+// the new depth (disocclusion / wrong motion) or motion confidence is low.
+// Mirrors depth_temporal_logic.h (unit tested).
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, r16f) uniform readonly image2D uCur;   // this frame's depth
+layout(set = 0, binding = 1) uniform sampler2D uHist;                // previous smoothed depth
+layout(set = 0, binding = 2) uniform sampler2D uMotion;              // RG = px offset to prev frame
+layout(set = 0, binding = 3) uniform sampler2D uConf;                // R = motion confidence 0..1
+layout(set = 0, binding = 4, r16f) uniform writeonly image2D uOut;
+
+layout(push_constant) uniform PC {
+  ivec2 size;
+  float histWeight;  // 0..1, weight of the history when it is fully trusted
+  float reject;      // |cur - hist| above which the history is dropped (0..1 depth units)
+  uint hasMotion;
+  uint hasConf;
+  uint reset;
+} pc;
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (p.x >= pc.size.x || p.y >= pc.size.y) return;
+  float cur = imageLoad(uCur, p).r;
+  if (pc.reset != 0u) {
+    imageStore(uOut, p, vec4(cur, 0, 0, 0));
+    return;
+  }
+  vec2 inv = 1.0 / vec2(pc.size);
+  vec2 uv = (vec2(p) + 0.5) * inv;
+  float conf = 1.0;
+  if (pc.hasMotion != 0u) {
+    uv += textureLod(uMotion, uv, 0.0).rg * inv;
+    if (pc.hasConf != 0u) conf = clamp(textureLod(uConf, (vec2(p) + 0.5) * inv, 0.0).r, 0.0, 1.0);
+  }
+  float w = pc.histWeight * conf;
+  if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) w = 0.0;
+  float hist = textureLod(uHist, uv, 0.0).r;
+  float diff = abs(cur - hist);
+  // soft rejection: full weight below reject/2, none above reject
+  w *= clamp(2.0 - 2.0 * diff / max(pc.reject, 1e-4), 0.0, 1.0);
+  imageStore(uOut, p, vec4(mix(cur, hist, w), 0, 0, 0));
+}

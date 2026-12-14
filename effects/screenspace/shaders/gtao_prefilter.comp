@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MIT-0
+// refrakt_gtao pass 1: inverse depth -> viewspace z MIP atlas (5 levels), the
+// structure of XeGTAO_PrefilterDepths16x16: each invocation writes a 2x2 block
+// of MIP 0, MIPs 1..4 are reduced in shared memory with XeGTAO's weighted
+// depth MIP filter. Dispatch ceil(W/16) x ceil(H/16) groups.
+// tIn0 = depth provider (full res, texelFetch), or with SS_FLAG_SMOOTH the
+// smoothed inverse depth of gtao_smooth.comp (AO res). p: 0 far, 1 radius,
+// 2 falloff range, 3 radius multiplier, 4 smoothing sigma (AO-res px),
+// 5 smoothing range tolerance, 20/21 MIP 0 size.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "ss_common.glsl"
+#include "gtao_atlas.glsl"
+#include "gtao_depth.glsl"
+#include "xegtao.glsl"
+
+layout(set = 0, binding = 0, r32f) uniform writeonly image2D oAtlas;
+
+float xe_sample_z(vec2 uv, float mip) { return 0.0; }
+vec2 xe_load_ao_edges(ivec2 px) { return vec2(0.0); }
+
+shared float sDepth[8][8];
+
+// MIP 0 texel: view z from the depth provider (gtao_depth.glsl: one texel at
+// full res, silhouette-aware 2x2 at half res), or with SS_FLAG_SMOOTH from the
+// horizontally smoothed inverse depth of gtao_smooth.comp (tIn0, AO res) with
+// the vertical half of the same filter.
+float load_z(ivec2 p)
+{
+    vec2 mip0 = vec2(pc.p[20], pc.p[21]);
+    float inv;
+    if ((pc.flags & SS_FLAG_SMOOTH) != 0u) {
+        ivec2 m = ivec2(mip0) - 1;
+        p = clamp(p, ivec2(0), m);
+        float c = texelFetch(tIn0, p, 0).r;
+        inv = c;
+        float sigma = pc.p[4];
+        if (c > 1e-5 && sigma >= 0.3) {
+            float step = max(1.0, 0.5 * sigma);
+            float sum = c, wsum = 1.0;
+            for (int k = 1; k <= 4; ++k) {
+                int o = int(float(k) * step + 0.5);
+                float a = texelFetch(tIn0, ivec2(p.x, clamp(p.y - o, 0, m.y)), 0).r;
+                float b = texelFetch(tIn0, ivec2(p.x, clamp(p.y + o, 0, m.y)), 0).r;
+                float w = min(gtao_smooth_weight(c, a, float(o), sigma, pc.p[5]),
+                              gtao_smooth_weight(c, b, float(o), sigma, pc.p[5]));
+                sum += w * (a + b);
+                wsum += 2.0 * w;
+            }
+            inv = sum / wsum;
+        }
+    } else {
+        inv = gtao_load_inv(tIn0, p, mip0);
+    }
+    return clamp(ss_view_z(inv, pc.p[0]), 0.0, 65504.0);
+}
+
+void store_mip(int k, ivec2 p, float z)
+{
+    if (all(lessThan(p, atlas_mip_size(k)))) imageStore(oAtlas, atlas_mip_origin(k) + p, vec4(z));
+}
+
+void main()
+{
+    XeGtaoConsts c;
+    c.effectRadius = pc.p[1];
+    c.effectFalloffRange = pc.p[2];
+    c.radiusMultiplier = pc.p[3];
+    ivec2 base = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 gt = ivec2(gl_LocalInvocationID.xy);
+    ivec2 pix = base * 2;
+    float d0 = load_z(pix + ivec2(0, 0));
+    float d1 = load_z(pix + ivec2(1, 0));
+    float d2 = load_z(pix + ivec2(0, 1));
+    float d3 = load_z(pix + ivec2(1, 1));
+    store_mip(0, pix + ivec2(0, 0), d0);
+    store_mip(0, pix + ivec2(1, 0), d1);
+    store_mip(0, pix + ivec2(0, 1), d2);
+    store_mip(0, pix + ivec2(1, 1), d3);
+
+    float dm1 = XeGTAO_DepthMIPFilter(d0, d1, d2, d3, c);
+    store_mip(1, base, dm1);
+    sDepth[gt.x][gt.y] = dm1;
+    barrier();
+    if (all(equal(gt % 2, ivec2(0)))) {
+        float dm2 = XeGTAO_DepthMIPFilter(sDepth[gt.x][gt.y], sDepth[gt.x + 1][gt.y], sDepth[gt.x][gt.y + 1],
+                                          sDepth[gt.x + 1][gt.y + 1], c);
+        store_mip(2, base / 2, dm2);
+        sDepth[gt.x][gt.y] = dm2;
+    }
+    barrier();
+    if (all(equal(gt % 4, ivec2(0)))) {
+        float dm3 = XeGTAO_DepthMIPFilter(sDepth[gt.x][gt.y], sDepth[gt.x + 2][gt.y], sDepth[gt.x][gt.y + 2],
+                                          sDepth[gt.x + 2][gt.y + 2], c);
+        store_mip(3, base / 4, dm3);
+        sDepth[gt.x][gt.y] = dm3;
+    }
+    barrier();
+    if (all(equal(gt % 8, ivec2(0)))) {
+        float dm4 = XeGTAO_DepthMIPFilter(sDepth[gt.x][gt.y], sDepth[gt.x + 4][gt.y], sDepth[gt.x][gt.y + 4],
+                                          sDepth[gt.x + 4][gt.y + 4], c);
+        store_mip(4, base / 8, dm4);
+    }
+}

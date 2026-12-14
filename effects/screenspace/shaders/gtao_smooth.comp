@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: MIT-0
+// refrakt_gtao pass 0 (optional, `depth_smooth`): horizontal half of the
+// edge-preserving depth smoothing at the AO resolution; the prefilter does the
+// vertical half while it builds MIP 0.
+// tIn0 = depth provider (full res, texelFetch). out0 = R32F inverse depth (AO res).
+// p: 0 sigma (AO-res px), 1 range tolerance (relative), 20/21 AO extent.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "ss_common.glsl"
+#include "gtao_depth.glsl"
+
+layout(set = 0, binding = 0, r32f) uniform writeonly image2D oInv;
+
+void main()
+{
+    ivec2 px;
+    if (!ss_coords(px)) return;
+    vec2 mip0 = vec2(pc.p[20], pc.p[21]);
+    float c = gtao_load_inv(tIn0, px, mip0);
+    float sigma = pc.p[0];
+    if (sigma < 0.3 || c <= 1e-5) {
+        imageStore(oInv, px, vec4(c));
+        return;
+    }
+    float step = max(1.0, 0.5 * sigma);
+    float sum = c, wsum = 1.0;
+    int last = int(mip0.x) - 1;
+    for (int k = 1; k <= 4; ++k) {
+        int o = int(float(k) * step + 0.5);
+        float a = gtao_load_inv(tIn0, ivec2(clamp(px.x - o, 0, last), px.y), mip0);
+        float b = gtao_load_inv(tIn0, ivec2(clamp(px.x + o, 0, last), px.y), mip0);
+        // symmetric pairs: a one-sided tap would tilt a plane next to a silhouette
+        float w = min(gtao_smooth_weight(c, a, float(o), sigma, pc.p[1]),
+                      gtao_smooth_weight(c, b, float(o), sigma, pc.p[1]));
+        sum += w * (a + b);
+        wsum += 2.0 * w;
+    }
+    imageStore(oInv, px, vec4(sum / wsum));
+}

@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: MIT-0
+// RGBA16F working image -> swapchain image.
+// Built with -DFMT=<qualifier> or -DNOFMT (no format qualifier, write-without-format).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D uColor;
+#ifdef NOFMT
+layout(set = 0, binding = 1) uniform writeonly image2D uSwap;
+#else
+layout(set = 0, binding = 1, FMT) uniform writeonly image2D uSwap;
+#endif
+layout(constant_id = 0) const bool kClamp = true;
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "hdr_transfer.glsl"
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(p, imageSize(uColor)))) return;
+  vec4 c = working_to_swap(imageLoad(uColor, p));
+  if (kClamp) c = clamp(c, 0.0, 1.0);
+  imageStore(uSwap, p, c);
+}

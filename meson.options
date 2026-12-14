@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: MIT-0
+# Every module is an 'auto' feature: when its prerequisites are missing it is
+# skipped with a message instead of failing the whole build.
+option('layer', type : 'feature', value : 'auto',
+  description : 'Build the refrakt Vulkan layer (needs Vulkan headers)')
+option('gshook', type : 'feature', value : 'auto',
+  description : 'librefrakt_gamescope.so: effect hook for the patched gamescope (patches/gamescope/0002)')
+option('cli', type : 'feature', value : 'auto',
+  description : 'Build the refrakt command line tool')
+option('shaders', type : 'feature', value : 'auto',
+  description : 'Compile GLSL shaders to SPIR-V at build time (glslangValidator or glslc)')
+option('tests', type : 'boolean', value : true,
+  description : 'Build unit tests')
+option('shader_compiler', type : 'combo', choices : ['auto', 'glslangValidator', 'glslc'],
+  value : 'auto', description : 'GLSL to SPIR-V compiler')
+option('core', type : 'feature', value : 'auto',
+  description : 'refrakt_core static library')
+option('latency', type : 'feature', value : 'auto',
+  description : 'fps limiter + VK_NV_low_latency2 (refrakt_latency)')
+option('effects', type : 'feature', value : 'auto',
+  description : 'Built-in shader effects + C++ effects (bloom, lut)')
+option('temporal', type : 'feature', value : 'auto',
+  description : 'TAA / stabilize effects')
+option('motion', type : 'feature', value : 'auto',
+  description : 'motion provider (NVOF + compute fallback)')
+option('analysis', type : 'feature', value : 'auto',
+  description : 'Analysis providers (scene_cut, hud_mask, luma_pyramid)')
+option('depth', type : 'feature', value : 'auto',
+  description : 'Layer-side depth provider (client of refraktd)')
+option('fx', type : 'feature', value : 'auto',
+  description : 'ReShade .fx support')
+option('depthd', type : 'feature', value : 'auto',
+  description : 'refraktd depth daemon')
+option('ort_dir', type : 'string', value : '',
+  description : 'ONNX Runtime dir (headers/lib search)')
+option('gui', type : 'feature', value : 'auto',
+  description : 'Build refrakt-panel (Qt6 quick settings)')
+option('ml', type : 'feature', value : 'auto',
+  description : 'Register ml/ Python unit tests')
+option('ml_python', type : 'string', value : '',
+  description : 'Python with numpy/torch for ml tests (e.g. ~/.cache/refrakt/ml-venv/bin/python)')
+option('accum', type : 'feature', value : 'auto',
+  description : 'accumulate: FSR2-style temporal accumulator (AMD FidelityFX FSR2 shaders, MIT)')
+option('latewarp', type : 'feature', value : 'auto',
+  description : 'late_warp mouse late-warp effect (evdev input)')
+option('dlss5', type : 'feature', value : 'auto',
+  description : 'dlss5 effect: client of the external dlssnr-helper (DLSS Neural Rendering, bring-your-own DLLs; no NVIDIA code)')
+option('dlss', type : 'feature', value : 'disabled',
+  description : 'Experimental dlss_dlaa effect (driver NGX via dlopen); fetches NVIDIA DLSS SDK headers into the build dir at configure time')
+option('dlss_sdk_ref', type : 'string', value : '9981c6350dc58c0ce21f024fd65e31e851c31689',
+  description : 'NVIDIA/DLSS git ref for the fetched SDK headers')
+option('motion_eval', type : 'feature', value : 'auto',
+  description : 'refrakt-motion-eval: offline motion-vector evaluation harness (tools/motion-eval)')
+option('screenspace', type : 'feature', value : 'auto',
+  description : 'refrakt_gtao screen-space AO (Intel XeGTAO port, MIT)')

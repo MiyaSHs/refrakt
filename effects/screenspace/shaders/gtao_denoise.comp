@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: MIT-0
+// refrakt_gtao pass 3 (1..3 times): XeGTAO edge-aware spatial denoise.
+// tIn0 = RG16F (visibility, packed edges). out0 = RG16F (same layout).
+// p: 0 blur beta.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "ss_common.glsl"
+#include "xegtao.glsl"
+
+layout(set = 0, binding = 0, rg16f) uniform writeonly image2D oAO;
+
+float xe_sample_z(vec2 uv, float mip) { return 0.0; }
+vec2 xe_load_ao_edges(ivec2 p)
+{
+    return texelFetch(tIn0, clamp(p, ivec2(0), ivec2(pc.size) - 1), 0).rg;
+}
+
+void main()
+{
+    ivec2 px;
+    if (!ss_coords(px)) return;
+    float v = XeGTAO_Denoise(px, pc.p[0]);
+    imageStore(oAO, px, vec4(v, xe_load_ao_edges(px).g, 0.0, 0.0));
+}

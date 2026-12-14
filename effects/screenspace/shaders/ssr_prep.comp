@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MIT-0
+// refrakt_ssr pass 1 (trace resolution; refrakt's own, runs before AMD
+// FidelityFX SSSR): turns refrakt's providers into SSSR's inputs.
+//   oDepth    R32F    SSSR input depth = inverse depth (inverted device depth),
+//                     nearest (max) of the block; sky -> 0 (SSSR's far plane)
+//   oNormal   RGBA16F view-space normal (depth-derived, or the planned "normals" provider)
+//   oMaterial RGBA8   r = perceptual roughness, g = reflectivity (0 = not
+//                     reflective, SSSR shoots no ray), b = hit confidence of the
+//                     texel (HUD, estimated-depth silhouettes; read at SSSR hits)
+//   oColor    RGBA16F linear colour (block mean): what SSSR reflects, and the
+//                     per-pixel fallback where a ray misses
+//   oMotion   RG16F   motion in uv units (current -> previous), for the denoiser
+// Reflectivity without material data (docs/ssr-cubemaps.md "Heuristic"):
+// up-facing (floors) x planar (inverse depth is linear across a plane: small
+// second difference) x smooth-looking (low local colour detail), user strength;
+// other planar surfaces get the smaller "walls" weight only where they look
+// smooth (gloss^2), ceilings none. Unsure / edge
+// depth (AI) and the HUD get none.
+// tIn: 0 depth (full res), 1 depth.2, 2 hud_mask, 3 motion, 4 normals provider,
+// 5 material provider. p: 0 strength, 1 floor weight, 2 wall weight,
+// 3 roughness bias, 4 normal baseline (full px), 5 sky cutoff, 6 confidence,
+// 7 block size (1 full / 2 half), 8 planarity tolerance scale, 9 max depth,
+// 10 roughness (smoothest), 11 roughness (roughest), 12 far ratio.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "ssr_common.glsl"
+
+layout(set = 0, binding = 0) uniform sampler2D tDepth;
+layout(set = 0, binding = 1) uniform sampler2D tDepthConf;
+layout(set = 0, binding = 2) uniform sampler2D tHud;
+layout(set = 0, binding = 3) uniform sampler2D tMotion;
+layout(set = 0, binding = 4) uniform sampler2D tNormals;
+layout(set = 0, binding = 5) uniform sampler2D tMaterial;
+layout(set = 0, binding = 10, rgba16f) uniform readonly image2D iColor;
+layout(set = 0, binding = 11, r32f) uniform writeonly image2D oDepth;
+layout(set = 0, binding = 12, rgba16f) uniform writeonly image2D oNormal;
+layout(set = 0, binding = 13, rgba8) uniform writeonly image2D oMaterial;
+layout(set = 0, binding = 14, rgba16f) uniform writeonly image2D oColor;
+layout(set = 0, binding = 15, rg16f) uniform writeonly image2D oMotion;
+
+ivec2 gFullMax;
+float dAt(ivec2 q)
+{
+    float d = texelFetch(tDepth, clamp(q, ivec2(0), gFullMax), 0).r;
+    if (!(d >= 0.0 && d <= 1.5)) d = 0.0;  // NaN / Inf / invalid -> sky
+    return d < pc.p[5] ? 0.0 : clamp(d, 0.0, 1.0);
+}
+vec3 posAt(ivec2 q) { return ssr_view_pos((vec2(q) + 0.5) * pc.invFull, max(dAt(q), 1e-4)); }
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(pc.size)))) return;
+    gFullMax = ivec2(pc.full) - 1;
+    const int s = int(pc.p[7] + 0.5);
+    ivec2 cp = min(p * s, gFullMax);
+    vec2 uv = (vec2(p) + 0.5) * pc.invSize;
+    const bool engine = ssr_flag(SSR_FLAG_ENGINE);
+
+    // ---- depth: nearest of the block; colour: block mean + 4x4 detail ----
+    float d = 0.0;
+    vec3 sum = vec3(0.0);
+    for (int j = 0; j < s; ++j)
+        for (int i = 0; i < s; ++i) {
+            ivec2 q = min(cp + ivec2(i, j), gFullMax);
+            d = max(d, dAt(q));
+            sum += ssr_to_linear(imageLoad(iColor, q).rgb);
+        }
+    vec3 lin = sum / float(s * s);
+    float m1 = 0.0, m2 = 0.0;
+    for (int j = -1; j <= 2; ++j)
+        for (int i = -1; i <= 2; ++i) {
+            vec3 c = imageLoad(iColor, clamp(cp + ivec2(i, j), ivec2(0), gFullMax)).rgb;
+            float l = ssr_luma(ssr_flag(SSR_FLAG_HDR) ? ssr_linear_to_srgb(ssr_to_linear(c)) : c);
+            m1 += l;
+            m2 += l * l;
+        }
+    m1 /= 16.0;
+    float detail = sqrt(max(m2 / 16.0 - m1 * m1, 0.0)) / (m1 + 0.05);
+    float gloss = 1.0 - smoothstep(0.04, 0.2, detail);
+
+    // ---- normal (best-of-two-sides differences), planarity, edge ----
+    int k = max(int(pc.p[4] + 0.5), 1);
+    vec3 C = posAt(cp), L = posAt(cp - ivec2(k, 0)), R = posAt(cp + ivec2(k, 0));
+    vec3 T = posAt(cp - ivec2(0, k)), B = posAt(cp + ivec2(0, k));
+    vec3 dx = abs(R.z - C.z) < abs(C.z - L.z) ? R - C : C - L;
+    vec3 dy = abs(B.z - C.z) < abs(C.z - T.z) ? B - C : C - T;
+    vec3 N = normalize(cross(dx, dy));
+    if (dot(N, C) > 0.0) N = -N;
+    // inverse depth is linear on a plane: relative second difference
+    float wc = 1.0 / C.z;
+    float curv = max(abs(1.0 / L.z + 1.0 / R.z - 2.0 * wc), abs(1.0 / T.z + 1.0 / B.z - 2.0 * wc)) / wc;
+    float tol = max(pc.p[8], 0.01) * (engine ? 0.5 : 1.0);
+    float planar = 1.0 - smoothstep(0.004 * tol, 0.03 * tol, curv);
+    float edge = smoothstep(0.03, 0.08, curv);
+    if (ssr_flag(SSR_FLAG_NORMALS)) {
+        vec3 n = textureLod(tNormals, uv, 0.0).xyz * 2.0 - 1.0;
+        if (dot(n, n) > 0.25) {
+            N = normalize(n);
+            planar = 1.0;
+        }
+    }
+
+    // ---- reflectivity / roughness ----
+    // floors: up-facing; walls: only clearly smooth-looking; ceilings (down-facing): none
+    float up = smoothstep(0.55, 0.85, N.y);
+    float down = smoothstep(-0.2, -0.5, N.y);
+    float wall = pc.p[2] * gloss * gloss * (1.0 - down);
+    float refl = pc.p[0] * mix(wall, pc.p[1], up) * planar * mix(0.3, 1.0, gloss);
+    float rough = mix(pc.p[11], pc.p[10], gloss * planar) + pc.p[3];
+    if (ssr_flag(SSR_FLAG_MATERIAL)) {
+        vec4 m = textureLod(tMaterial, uv, 0.0);
+        if (m.a > 0.5) {
+            rough = m.r;
+            refl = pc.p[0] * m.g;
+        }
+    }
+    float far = max(pc.p[12], 1.01);
+    float d01 = (C.z - 1.0) / (far - 1.0);
+    refl *= 1.0 - smoothstep(0.7 * pc.p[9], pc.p[9], d01);
+    float u = ssr_flag(SSR_FLAG_DEPTHCONF) ? clamp(textureLod(tDepthConf, uv, 0.0).r, 0.0, 1.0) : 0.0;
+    float ueff = engine ? u : max(u, 0.5 * edge);
+    refl *= (1.0 - pc.p[6] * smoothstep(0.1, 0.5, ueff)) * (1.0 - edge);
+    float hit = ssr_flag(SSR_FLAG_GUARD) ? 1.0 - smoothstep(0.1, 0.5, ueff) : 1.0;
+    if (ssr_flag(SSR_FLAG_HUD)) {
+        float h = clamp(textureLod(tHud, uv, 0.0).r, 0.0, 1.0);
+        refl *= 1.0 - h;
+        hit *= 1.0 - smoothstep(0.2, 0.5, h);
+    }
+    if (d <= 0.0) refl = 0.0;  // sky
+    refl = clamp(refl, 0.0, 1.0);
+    if (refl < 0.004) refl = 0.0;
+    if (isnan(N.x) || isnan(N.y) || isnan(N.z)) {
+        N = vec3(0.0, 0.0, -1.0);
+        refl = 0.0;
+    }
+
+    vec2 mv = ssr_flag(SSR_FLAG_MOTION) ? textureLod(tMotion, uv, 0.0).rg * pc.invFull : vec2(0.0);
+    if (any(isnan(mv)) || any(isinf(mv))) mv = vec2(0.0);
+
+    imageStore(oDepth, p, vec4(d));
+    imageStore(oNormal, p, vec4(N, 0.0));
+    imageStore(oMaterial, p, vec4(clamp(rough, 0.0, 1.0), refl, clamp(hit, 0.0, 1.0), 0.0));
+    imageStore(oColor, p, vec4(lin, 1.0));
+    imageStore(oMotion, p, vec4(mv, 0.0, 0.0));
+}

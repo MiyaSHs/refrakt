@@ -1,0 +1,3903 @@
+{
+  "version": 1,
+  "effects": [
+    {
+      "name": "passthrough",
+      "stage": "FinalLook",
+      "shader": "passthrough.comp",
+      "needs": [],
+      "before": [],
+      "after": [],
+      "resolutionScale": 1.0,
+      "workgroup": [
+        8,
+        8
+      ],
+      "inputCopy": false,
+      "params": [],
+      "importance": 80
+    },
+    {
+      "name": "debug_tint",
+      "help": "Test effect: multiplies the picture by a colour. Useful to check that refrakt is running; not meant for play.",
+      "stage": "FinalLook",
+      "shader": "debug_tint.comp",
+      "needs": [],
+      "before": [],
+      "after": [],
+      "resolutionScale": 1.0,
+      "workgroup": [
+        8,
+        8
+      ],
+      "inputCopy": false,
+      "params": [
+        {
+          "name": "tint_r",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0,
+          "max": 2,
+          "label": "Tint red",
+          "desc": "How much red is kept: 1 = unchanged, 0 = removed, 2 = doubled.",
+          "unit": "x",
+          "group": "Look"
+        },
+        {
+          "name": "tint_g",
+          "type": "Float",
+          "def": 0.4,
+          "min": 0,
+          "max": 2,
+          "label": "Tint green",
+          "desc": "How much green is kept: 1 = unchanged, 0 = removed, 2 = doubled.",
+          "unit": "x",
+          "group": "Look"
+        },
+        {
+          "name": "tint_b",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0,
+          "max": 2,
+          "label": "Tint blue",
+          "desc": "How much blue is kept: 1 = unchanged, 0 = removed, 2 = doubled.",
+          "unit": "x",
+          "group": "Look"
+        },
+        {
+          "name": "amount",
+          "type": "Float",
+          "def": 0.5,
+          "min": 0,
+          "max": 1,
+          "label": "Amount",
+          "desc": "How strongly the tint is applied; 0% = off, 100% = full tint.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Strength"
+        }
+      ],
+      "importance": 100
+    },
+    {
+      "name": "ssao",
+      "help": "Simple, cheap ambient occlusion: darkens creases, corners and the ground under objects using only the depth map. Runs at half resolution. GTAO or SSGI look better; do not stack them with this.",
+      "stage": "Scene",
+      "shader": "ssao.comp",
+      "needs": [
+        "depth"
+      ],
+      "optionalNeeds": {
+        "hud_mask": "respect_hud"
+      },
+      "before": [
+        "fog_depth",
+        "dof"
+      ],
+      "after": [],
+      "resolutionScale": 0.5,
+      "workgroup": [
+        8,
+        8
+      ],
+      "inputCopy": false,
+      "params": [
+        {
+          "name": "radius",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0.1,
+          "max": 4,
+          "label": "Radius",
+          "desc": "Size of the shaded area around corners. Higher = wider, softer shading.",
+          "help": "The sampling sphere is radius x 10% of each pixel's distance, so it stays about the same size on screen near and far: 1.0 is roughly 7% of the screen height at the default FOV. Large values give broad dark halos, small ones only contact shadows.",
+          "group": "Look"
+        },
+        {
+          "name": "intensity",
+          "type": "Float",
+          "def": 0.6,
+          "min": 0,
+          "max": 2,
+          "label": "Intensity",
+          "desc": "How dark the shading gets. 0 = off, 1 = full AO, above 1 deepens it further.",
+          "help": "Up to 1 the AO blends in; above 1 already-shaded areas are pushed darker still. AO is also reduced automatically (up to 85%) where the AI depth estimate is unsure.",
+          "group": "Strength"
+        },
+        {
+          "name": "fov",
+          "type": "Float",
+          "def": 70,
+          "min": 30,
+          "max": 120,
+          "label": "Assumed vertical FOV",
+          "desc": "Vertical field of view the depth is assumed to come from. Set it near the game's FOV.",
+          "help": "There is no camera data, so 3D shape is rebuilt from this guess. A wrong value bends surface angles a little; it rarely needs changing.",
+          "unit": "°",
+          "group": "Advanced"
+        },
+        {
+          "name": "bias",
+          "type": "Float",
+          "def": 0.05,
+          "min": 0,
+          "max": 0.5,
+          "label": "Bias",
+          "desc": "Ignore tiny depth differences so flat surfaces do not get speckled with self-shadowing.",
+          "help": "A sample must lie this fraction of the radius behind the surface to count as blocking. Raise it if flat walls look dirty or noisy; too high removes fine contact shadows. 0 = no protection.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Advanced"
+        },
+        {
+          "name": "samples",
+          "type": "Int",
+          "def": 12,
+          "min": 4,
+          "max": 16,
+          "label": "Samples",
+          "desc": "Depth samples per pixel. More = less noise; GPU cost rises in proportion.",
+          "help": "Cost is linear in the count, but the effect runs at half resolution so it stays cheap. 8-12 is a good range.",
+          "unit": "samples",
+          "group": "Quality"
+        },
+        {
+          "name": "max_depth",
+          "type": "Float",
+          "def": 0.6,
+          "min": 0.05,
+          "max": 1,
+          "label": "AO distance limit",
+          "desc": "How far into the scene AO reaches. Lower = only nearby objects get AO.",
+          "help": "Fraction of the assumed scene depth. AO fades out between 70% and 100% of this value, which hides noisy AO on distant scenery.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Look"
+        },
+        {
+          "name": "respect_hud",
+          "type": "Bool",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Skip HUD",
+          "desc": "Keep AO off the HUD, menus and crosshair (needs the HUD mask).",
+          "group": "Inputs"
+        },
+        {
+          "name": "depth_ratio",
+          "type": "Float",
+          "def": 40,
+          "min": 2,
+          "max": 1000,
+          "label": "Scene depth ratio",
+          "desc": "How deep the scene is assumed to be (farthest / nearest distance). Higher = deeper world.",
+          "help": "Turns the relative depth into a pseudo 3D distance. Higher values push the background further away, which changes how its AO looks and where the distance limit falls. 40 suits most games.",
+          "unit": "x",
+          "group": "Advanced"
+        },
+        {
+          "name": "sky_cutoff",
+          "type": "Float",
+          "def": 0.02,
+          "min": 0,
+          "max": 0.2,
+          "label": "Sky cutoff (inverse depth)",
+          "desc": "Pixels farther than this are treated as sky and get no AO.",
+          "help": "Threshold on inverse depth (0 = infinitely far, 1 = nearest). Raise it if the sky or far horizon gets dark smudges.",
+          "group": "Advanced"
+        }
+      ],
+      "minScale": 0.5,
+      "importance": 30,
+      "bindings": {
+        "uSource": "depth.2"
+      },
+      "upsample": "ratio"
+    },
+    {
+      "name": "fog_depth",
+      "help": "Adds haze that gets thicker with distance, using the depth map. Distances are relative to the current view (nearest to farthest thing on screen), so settings behave similarly in every game. Indoors the fog is automatically cut to a quarter and the sky rule is skipped.",
+      "stage": "Scene",
+      "shader": "fog_depth.comp",
+      "needs": [
+        "depth"
+      ],
+      "optionalNeeds": {
+        "hud_mask": "respect_hud"
+      },
+      "before": [
+        "dof"
+      ],
+      "after": [
+        "ssao"
+      ],
+      "resolutionScale": 1.0,
+      "workgroup": [
+        8,
+        8
+      ],
+      "inputCopy": false,
+      "params": [
+        {
+          "name": "density",
+          "type": "Float",
+          "def": 1.2,
+          "min": 0,
+          "max": 8,
+          "label": "Density",
+          "desc": "How thick the fog gets at the farthest point; higher = denser haze.",
+          "help": "At the far end of the scene the fog reaches 1 - e^-density of Max opacity: 1 = 63%, 2 = 86%, 4 = 98%. 0 turns distance fog off (sky fog still applies). Good range 0.5 to 4.",
+          "group": "Strength"
+        },
+        {
+          "name": "start",
+          "type": "Float",
+          "def": 0.15,
+          "min": 0,
+          "max": 0.95,
+          "label": "Fog start",
+          "desc": "Share of the scene depth, from the nearest point, that stays fog-free.",
+          "help": "0% = fog begins right in front of you; 50% = the nearer half of the scene stays clear and fog builds over the far half.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Look"
+        },
+        {
+          "name": "color_r",
+          "type": "Float",
+          "def": 0.7,
+          "min": 0,
+          "max": 1,
+          "label": "Fog red",
+          "desc": "Red part of the fog colour (0 to 1, 1 = full white level).",
+          "group": "Look"
+        },
+        {
+          "name": "color_g",
+          "type": "Float",
+          "def": 0.75,
+          "min": 0,
+          "max": 1,
+          "label": "Fog green",
+          "desc": "Green part of the fog colour (0 to 1, 1 = full white level).",
+          "group": "Look"
+        },
+        {
+          "name": "color_b",
+          "type": "Float",
+          "def": 0.8,
+          "min": 0,
+          "max": 1,
+          "label": "Fog blue",
+          "desc": "Blue part of the fog colour (0 to 1, 1 = full white level).",
+          "group": "Look"
+        },
+        {
+          "name": "max_opacity",
+          "type": "Float",
+          "def": 0.6,
+          "min": 0,
+          "max": 1,
+          "label": "Max opacity",
+          "desc": "Upper limit on how much the fog can cover; 100% lets far objects vanish completely.",
+          "help": "Scales all fog, including sky fog. Lower values keep distant detail visible through the haze.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Strength"
+        },
+        {
+          "name": "sky",
+          "type": "Float",
+          "def": 0.35,
+          "min": 0,
+          "max": 1,
+          "label": "Sky fog",
+          "desc": "Fog opacity used for the sky instead of distance fog.",
+          "help": "Applies to pixels farther than the sky cutoff. It is multiplied by Max opacity, so 35% sky with 60% max gives about 21%. Ignored indoors.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Look"
+        },
+        {
+          "name": "respect_hud",
+          "type": "Bool",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Skip HUD",
+          "desc": "Keep fog off HUD elements such as health bars and minimaps.",
+          "help": "Uses the HUD detector, which only learns the HUD while the scene moves, so on a still screen it may not catch it yet.",
+          "group": "Inputs"
+        },
+        {
+          "name": "sky_cutoff",
+          "type": "Float",
+          "def": 0.01,
+          "min": 0,
+          "max": 0.2,
+          "label": "Sky cutoff",
+          "desc": "Anything farther than this counts as sky and gets the Sky fog amount instead.",
+          "help": "Measured in the depth map's 0..100% scale where 100% = nearest and 0% = farthest; pixels below this value are treated as sky. 0 = no sky detection. Use Debug depth's 'Mark sky below' to see what it catches.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Advanced"
+        },
+        {
+          "name": "depth_ratio",
+          "type": "Float",
+          "def": 20,
+          "min": 2,
+          "max": 1000,
+          "label": "Scene depth ratio",
+          "desc": "How deep the scene is assumed to be (far / near); higher = fog concentrates in the distance.",
+          "help": "The AI depth has no real units, so this guesses how much farther the far end is than the near end. Low values (2 to 10) spread fog evenly; high values (100+) leave the middle clear and fog only the far distance. In small rooms the effect uses the smaller ratio it detects itself.",
+          "unit": "x",
+          "group": "Advanced"
+        }
+      ],
+      "importance": 20,
+      "minScale": 0.5,
+      "upsample": "delta",
+      "bindings": {
+        "uSource": "depth.2"
+      }
+    },
+    {
+      "name": "dof",
+      "help": "Depth of field: blurs things in front of and behind the focus distance, like a camera lens. Autofocus picks the distance at the screen centre (where your crosshair usually is).",
+      "stage": "Scene",
+      "shader": "dof.comp",
+      "needs": [
+        "depth"
+      ],
+      "optionalNeeds": {
+        "hud_mask": "respect_hud"
+      },
+      "before": [],
+      "after": [
+        "ssao",
+        "fog_depth"
+      ],
+      "resolutionScale": 1.0,
+      "workgroup": [
+        8,
+        8
+      ],
+      "inputCopy": true,
+      "params": [
+        {
+          "name": "focus",
+          "type": "Float",
+          "def": 0.5,
+          "min": 0,
+          "max": 1,
+          "label": "Manual focus",
+          "desc": "Manual focus distance: 100% = nearest thing on screen, 0% = farthest.",
+          "help": "Only used when Autofocus centre is off. Measured on the depth map's per-frame scale, not in metres.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Look"
+        },
+        {
+          "name": "autofocus",
+          "type": "Bool",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Autofocus centre",
+          "desc": "Focus automatically on whatever is at the centre of the screen.",
+          "help": "When on, Manual focus is ignored. A thin object near the centre that is clearly closer than the background wins focus.",
+          "group": "Look"
+        },
+        {
+          "name": "range",
+          "type": "Float",
+          "def": 0.1,
+          "min": 0.001,
+          "max": 0.5,
+          "label": "In-focus depth",
+          "desc": "How deep the sharp zone is; higher = more of the scene stays sharp.",
+          "help": "Share of the scene's depth span. Things within half of this from the focus stay sharp, blur grows from there and reaches Max blur at 1.5x this distance. Good range 3% to 20%.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Look"
+        },
+        {
+          "name": "max_blur",
+          "type": "Float",
+          "def": 8,
+          "min": 0,
+          "max": 48,
+          "label": "Max blur",
+          "desc": "Largest blur radius for things far from focus.",
+          "help": "0 turns blur off. 8 to 16 px is a natural look; large values cost more and need more samples.",
+          "unit": "px",
+          "group": "Strength"
+        },
+        {
+          "name": "taps",
+          "type": "Int",
+          "def": 24,
+          "min": 8,
+          "max": 64,
+          "label": "Blur samples",
+          "desc": "Samples per pixel for the blur; more = smoother blur, slower.",
+          "help": "Values 8 to 64. Raise this if a large Max blur looks grainy or ringed.",
+          "group": "Quality"
+        },
+        {
+          "name": "near_scale",
+          "type": "Float",
+          "def": 0.6,
+          "min": 0,
+          "max": 2,
+          "label": "Near blur scale",
+          "desc": "Blur strength for things closer than the focus; 0 = foreground stays sharp.",
+          "help": "Multiplies how fast near objects blur. Values above 1 make them reach Max blur sooner but never exceed it.",
+          "unit": "x",
+          "group": "Strength"
+        },
+        {
+          "name": "respect_hud",
+          "type": "Bool",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Skip HUD",
+          "desc": "Keep HUD elements sharp and stop them smearing into the blur.",
+          "help": "Turns on the HUD detector if no other effect uses it. It learns the HUD while the scene moves, so on a still screen it may not catch it yet.",
+          "group": "Inputs"
+        },
+        {
+          "name": "far_scale",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0,
+          "max": 2,
+          "label": "Far blur scale",
+          "desc": "Blur strength for things behind the focus; 0 = background stays sharp.",
+          "help": "Multiplies how fast far objects blur. Values above 1 make them reach Max blur sooner but never exceed it.",
+          "unit": "x",
+          "group": "Strength"
+        },
+        {
+          "name": "autofocus_spread",
+          "type": "Float",
+          "def": 0.03,
+          "min": 0,
+          "max": 0.25,
+          "label": "Autofocus area",
+          "desc": "How far from the exact centre autofocus looks when picking the focus distance.",
+          "help": "Radius of the probe ring as a share of screen height. 0 = only the single centre pixel. Only used with Autofocus centre on.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Advanced"
+        }
+      ],
+      "importance": 25,
+      "bindings": {
+        "uSource": "depth.2"
+      }
+    },
+    {
+      "name": "bloom_lite",
+      "help": "A soft glow around bright lights, the same technique as Glow but with a single size setting that scales with the screen. Runs before tonemapping and colour grading.",
+      "stage": "FinalLook",
+      "shader": "",
+      "needs": [],
+      "before": [
+        "tonemap",
+        "color_grade",
+        "lut"
+      ],
+      "after": [
+        "taa"
+      ],
+      "resolutionScale": 1.0,
+      "params": [
+        {
+          "name": "threshold",
+          "type": "Float",
+          "def": 0.8,
+          "min": 0,
+          "max": 1,
+          "label": "Threshold",
+          "desc": "Brightness a pixel needs before it glows; lower makes more of the image glow.",
+          "help": "Compared with the brightest colour channel in linear light, where 1 is white (paper white in HDR). The default 0.8 is about 90% on-screen brightness. At 0 the whole image contributes, giving an overall haze.",
+          "group": "Look"
+        },
+        {
+          "name": "knee",
+          "type": "Float",
+          "def": 0.2,
+          "min": 0,
+          "max": 1,
+          "label": "Soft knee",
+          "desc": "Softens the start of the glow so pixels near the threshold fade in instead of popping.",
+          "help": "Width of the soft transition around the threshold, in the same brightness units. 0 is a hard cut, which can make the glow flicker on surfaces near the threshold.",
+          "group": "Advanced"
+        },
+        {
+          "name": "intensity",
+          "type": "Float",
+          "def": 0.15,
+          "min": 0,
+          "max": 2,
+          "label": "Intensity",
+          "desc": "How much glow is added to the picture.",
+          "help": "The blurred glow is added to the image at this strength; very bright results roll off softly instead of clipping.",
+          "unit": "x",
+          "group": "Strength"
+        },
+        {
+          "name": "radius",
+          "type": "Float",
+          "def": 0.04,
+          "min": 0.005,
+          "max": 0.15,
+          "label": "Size",
+          "desc": "Glow size as a share of screen height. Changes in steps: each step roughly doubles the size.",
+          "help": "The radius is turned into a whole number of blur levels (one per doubling), so small slider moves may change nothing. 4% gives 4 levels at 1080p. The spread is fixed at 70% (Glow exposes it as Scatter).",
+          "unit": "%",
+          "scale": 100,
+          "group": "Look"
+        }
+      ],
+      "importance": 35,
+      "native": true
+    },
+    {
+      "name": "tonemap",
+      "help": "Re-maps the game's brightness through a film-like curve: bright highlights roll off softly instead of clipping. On SDR games the shadows are left alone; in HDR the result fits the display's peak brightness.",
+      "stage": "FinalLook",
+      "shader": "tonemap.comp",
+      "needs": [],
+      "before": [
+        "color_grade",
+        "lut"
+      ],
+      "after": [
+        "taa",
+        "bloom",
+        "bloom_lite"
+      ],
+      "resolutionScale": 1.0,
+      "workgroup": [
+        8,
+        8
+      ],
+      "inputCopy": false,
+      "params": [
+        {
+          "name": "exposure",
+          "type": "Float",
+          "def": 0,
+          "min": -3,
+          "max": 3,
+          "label": "Exposure (EV)",
+          "desc": "Brightens or darkens the image before the curve; +1 = twice as bright.",
+          "unit": "EV",
+          "group": "Strength"
+        },
+        {
+          "name": "mode",
+          "type": "Int",
+          "def": 0,
+          "min": 0,
+          "max": 1,
+          "label": "Curve",
+          "desc": "Which film curve to use.",
+          "help": "0 = ACES (punchy, the classic cinema look), 1 = AgX-like (softer, keeps colours more natural in bright areas). AgX contrast only applies to 1.",
+          "group": "Look",
+          "choices": [
+            "ACES",
+            "AgX-like"
+          ]
+        },
+        {
+          "name": "white",
+          "type": "Float",
+          "def": 1.5,
+          "min": 0.5,
+          "max": 8,
+          "label": "White scale",
+          "desc": "How hard highlights are compressed; higher = brighter mid-tones and a softer top end.",
+          "help": "Stretches the input into the curve while keeping full white at white. Near 1 is subtle; 3 and above flattens highlights noticeably.",
+          "unit": "x",
+          "group": "Look"
+        },
+        {
+          "name": "strength",
+          "type": "Float",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Strength",
+          "desc": "Blend between the original image (0%) and the tonemapped one (100%).",
+          "unit": "%",
+          "scale": 100,
+          "group": "Strength"
+        },
+        {
+          "name": "agx_contrast",
+          "type": "Float",
+          "def": 10,
+          "min": 4,
+          "max": 20,
+          "label": "AgX contrast",
+          "desc": "Contrast of the AgX-like curve; higher = deeper shadows and brighter highlights.",
+          "help": "Only used when Curve is 1 (AgX-like). Default 10.",
+          "group": "Look"
+        }
+      ],
+      "importance": 80
+    },
+    {
+      "name": "color_grade",
+      "help": "Basic colour correction: exposure, white balance, contrast, saturation and the classic lift / gamma / gain controls.",
+      "stage": "FinalLook",
+      "shader": "color_grade.comp",
+      "needs": [],
+      "before": [
+        "lut",
+        "sharpen"
+      ],
+      "after": [
+        "tonemap",
+        "bloom",
+        "bloom_lite"
+      ],
+      "resolutionScale": 1.0,
+      "workgroup": [
+        8,
+        8
+      ],
+      "inputCopy": false,
+      "params": [
+        {
+          "name": "contrast",
+          "type": "Float",
+          "def": 1,
+          "min": 0.5,
+          "max": 1.5,
+          "label": "Contrast",
+          "desc": "Pushes darks darker and brights brighter around mid grey; 1 = unchanged.",
+          "unit": "x",
+          "group": "Look"
+        },
+        {
+          "name": "saturation",
+          "type": "Float",
+          "def": 1,
+          "min": 0,
+          "max": 2,
+          "label": "Saturation",
+          "desc": "Colour intensity for all colours; 0 = black and white, 1 = unchanged, 2 = double.",
+          "unit": "x",
+          "group": "Look"
+        },
+        {
+          "name": "vibrance",
+          "type": "Float",
+          "def": 0.15,
+          "min": -1,
+          "max": 1,
+          "label": "Vibrance",
+          "desc": "Boosts dull colours more than already strong ones; negative mutes dull colours.",
+          "help": "Gentler than Saturation: skin and already vivid colours change less. 0 = off.",
+          "group": "Look"
+        },
+        {
+          "name": "temperature",
+          "type": "Float",
+          "def": 0,
+          "min": -1,
+          "max": 1,
+          "label": "Temperature",
+          "desc": "Colour temperature: negative = cooler / bluer, positive = warmer / more orange.",
+          "help": "At +-1 red and blue are shifted by about 25% while overall brightness stays the same. 0 = unchanged.",
+          "group": "Look"
+        },
+        {
+          "name": "tint",
+          "type": "Float",
+          "def": 0,
+          "min": -1,
+          "max": 1,
+          "label": "Tint",
+          "desc": "Shifts colours towards green (negative) or magenta (positive); 0 = unchanged.",
+          "group": "Look"
+        },
+        {
+          "name": "lift",
+          "type": "Float",
+          "def": 0,
+          "min": -0.25,
+          "max": 0.25,
+          "label": "Lift",
+          "desc": "Raises (positive) or deepens (negative) the shadows without touching white.",
+          "help": "Adds to dark areas and fades out towards white. Positive gives a faded, matte look; negative gives deeper blacks.",
+          "group": "Look"
+        },
+        {
+          "name": "gamma",
+          "type": "Float",
+          "def": 1,
+          "min": 0.5,
+          "max": 2,
+          "label": "Gamma",
+          "desc": "Brightens (above 1) or darkens (below 1) the mid-tones; black and white stay put.",
+          "group": "Look"
+        },
+        {
+          "name": "gain",
+          "type": "Float",
+          "def": 1,
+          "min": 0.5,
+          "max": 1.5,
+          "label": "Gain",
+          "desc": "Scales the whole image, most visible in the highlights; 1 = unchanged.",
+          "unit": "x",
+          "group": "Look"
+        },
+        {
+          "name": "exposure",
+          "type": "Float",
+          "def": 0,
+          "min": -2,
+          "max": 2,
+          "label": "Exposure (EV)",
+          "desc": "Overall brightness before the other controls; +1 = twice as bright.",
+          "unit": "EV",
+          "group": "Strength"
+        }
+      ],
+      "importance": 80
+    },
+    {
+      "name": "sharpen",
+      "help": "Adaptive sharpening: brings out fine texture while holding back on edges that are already strong, so it adds little haloing. Optionally uses the depth map to leave object outlines alone.",
+      "stage": "FinalLook",
+      "shader": "sharpen.comp",
+      "needs": [],
+      "optionalNeeds": {
+        "depth": "start_depth",
+        "hud_mask": "respect_hud"
+      },
+      "before": [
+        "chromatic_aberration",
+        "vignette",
+        "film_grain"
+      ],
+      "after": [
+        "taa",
+        "color_grade",
+        "lut"
+      ],
+      "resolutionScale": 1.0,
+      "workgroup": [
+        8,
+        8
+      ],
+      "inputCopy": true,
+      "params": [
+        {
+          "name": "strength",
+          "type": "Float",
+          "def": 0.45,
+          "min": 0,
+          "max": 2,
+          "label": "Strength",
+          "desc": "How much detail is enhanced; 0 = off.",
+          "help": "0.3 to 0.6 is a clean look; above 1 gets crunchy.",
+          "group": "Strength"
+        },
+        {
+          "name": "contrast_limit",
+          "type": "Float",
+          "def": 0.25,
+          "min": 0.01,
+          "max": 1,
+          "label": "Contrast limit",
+          "desc": "Edges with more contrast than this get less sharpening (down to about a third).",
+          "help": "Measured as the brightness difference around the pixel (1 = black to white). Lower = sharpen mostly flat texture; higher = sharpen strong edges too.",
+          "group": "Advanced"
+        },
+        {
+          "name": "halo",
+          "type": "Float",
+          "def": 0.05,
+          "min": 0,
+          "max": 0.5,
+          "label": "Halo allowance",
+          "desc": "How far sharpening may overshoot its neighbours; higher = crisper but more halo.",
+          "help": "Share of the local contrast that bright/dark rims may exceed it by. 0 = no overshoot at all.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Advanced"
+        },
+        {
+          "name": "luma_only",
+          "type": "Bool",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Luma only",
+          "desc": "Sharpen only brightness, not colour; avoids coloured fringes.",
+          "group": "Look"
+        },
+        {
+          "name": "silhouette_guard",
+          "type": "Float",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Spare object outlines",
+          "desc": "Do not sharpen object outlines, so characters get no bright rim against the background.",
+          "help": "Uses the depth map to find where a near object meets a far one and reduces sharpening there (100% = none on outlines). Does nothing unless depth is running: another depth effect is on or 'Start AI depth' is enabled.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Inputs"
+        },
+        {
+          "name": "start_depth",
+          "type": "Bool",
+          "def": 0,
+          "min": 0,
+          "max": 1,
+          "label": "Start AI depth for guard",
+          "desc": "Start the AI depth model just for the outline guard, even if no other effect needs it.",
+          "help": "Costs GPU time for the depth model. Only matters when Spare object outlines is above 0.",
+          "group": "Inputs"
+        },
+        {
+          "name": "respect_hud",
+          "type": "Bool",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Skip HUD",
+          "desc": "Leave HUD elements unsharpened and avoid rings around them.",
+          "help": "Turns on the HUD detector if needed. It learns the HUD while the scene moves.",
+          "group": "Inputs"
+        }
+      ],
+      "importance": 60,
+      "bindings": {
+        "uSource": "depth.2"
+      }
+    },
+    {
+      "name": "clarity",
+      "help": "Local contrast boost for medium-sized detail (like the Clarity slider in photo editors): makes surfaces and shapes pop without changing colours.",
+      "stage": "FinalLook",
+      "shader": "clarity.comp",
+      "needs": [],
+      "optionalNeeds": {
+        "hud_mask": "respect_hud"
+      },
+      "before": [
+        "sharpen",
+        "chromatic_aberration",
+        "vignette",
+        "film_grain"
+      ],
+      "after": [
+        "taa",
+        "tonemap",
+        "color_grade",
+        "lut"
+      ],
+      "resolutionScale": 1.0,
+      "workgroup": [
+        8,
+        8
+      ],
+      "inputCopy": true,
+      "params": [
+        {
+          "name": "strength",
+          "type": "Float",
+          "def": 0.35,
+          "min": 0.0,
+          "max": 2.0,
+          "label": "Strength",
+          "desc": "How strongly local contrast is boosted; 0 = off.",
+          "group": "Strength"
+        },
+        {
+          "name": "radius",
+          "type": "Float",
+          "def": 16.0,
+          "min": 2.0,
+          "max": 64.0,
+          "label": "Radius",
+          "desc": "Size of the detail that gets boosted; larger = broader, more 'punchy' shapes.",
+          "help": "Given in pixels at 1080p and scaled with your resolution, so it looks the same at 1440p or 4K.",
+          "unit": "px",
+          "group": "Look"
+        },
+        {
+          "name": "midtones",
+          "type": "Float",
+          "def": 0.7,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Midtone focus",
+          "desc": "Limit the effect to mid-tones; 0% = everywhere, 100% = barely in deep shadows or highlights.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Look"
+        },
+        {
+          "name": "limit",
+          "type": "Float",
+          "def": 0.08,
+          "min": 0.01,
+          "max": 0.3,
+          "label": "Max brightness change",
+          "desc": "Largest brightness change the effect may make to a pixel; caps harsh halos.",
+          "help": "Share of full white. Strong local differences are softly limited to this.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Advanced"
+        },
+        {
+          "name": "respect_hud",
+          "type": "Bool",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Skip HUD",
+          "desc": "Leave HUD elements alone and keep them from darkening or brightening the scene around them.",
+          "group": "Inputs"
+        }
+      ],
+      "importance": 55
+    },
+    {
+      "name": "lens_distortion",
+      "help": "Bends the image like a real camera lens: barrel (fisheye-like, bodycam) or pincushion. The image is zoomed so the corners stay filled with no black borders.",
+      "stage": "FinalLook",
+      "shader": "lens_distortion.comp",
+      "needs": [],
+      "before": [
+        "chromatic_aberration",
+        "vignette",
+        "film_grain"
+      ],
+      "after": [
+        "sharpen",
+        "color_grade",
+        "tonemap",
+        "bloom",
+        "bloom_lite",
+        "lut"
+      ],
+      "resolutionScale": 1.0,
+      "workgroup": [
+        8,
+        8
+      ],
+      "inputCopy": true,
+      "params": [
+        {
+          "name": "strength",
+          "type": "Float",
+          "def": 0.1,
+          "min": -0.5,
+          "max": 1.0,
+          "label": "Distortion",
+          "desc": "Positive bulges the image outward (barrel), negative pinches it inward (pincushion).",
+          "help": "0 = off. 0.1 to 0.3 gives a subtle wide-angle feel; 1 is a strong fisheye-like look.",
+          "group": "Strength"
+        },
+        {
+          "name": "zoom",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0.8,
+          "max": 1.5,
+          "label": "Zoom (1 = corners fit)",
+          "desc": "Extra zoom; 1 = corners fit exactly, above 1 crops more, below 1 shows stretched edges.",
+          "unit": "x",
+          "group": "Look"
+        },
+        {
+          "name": "fringe",
+          "type": "Float",
+          "def": 0.0,
+          "min": 0,
+          "max": 10,
+          "label": "Corner colour fringing",
+          "desc": "Red/blue colour fringing at the corners, like a cheap lens; 0 = off.",
+          "help": "Size of the split in pixels at the corners; it is zero in the centre and grows towards the edges. Cheaper than a separate Chromatic aberration effect.",
+          "unit": "px",
+          "group": "Look"
+        }
+      ],
+      "importance": 15
+    },
+    {
+      "name": "chromatic_aberration",
+      "help": "Lens colour fringing: red and blue are pushed apart towards the edges of the screen, leaving the centre clean.",
+      "stage": "FinalLook",
+      "shader": "chromatic_aberration.comp",
+      "needs": [],
+      "before": [
+        "vignette",
+        "film_grain"
+      ],
+      "after": [
+        "sharpen"
+      ],
+      "resolutionScale": 1.0,
+      "workgroup": [
+        8,
+        8
+      ],
+      "inputCopy": true,
+      "params": [
+        {
+          "name": "strength",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0,
+          "max": 20,
+          "label": "Shift at corners",
+          "desc": "How far red and blue are pulled apart at the screen corners.",
+          "help": "Red smears outward and blue inward from 0 up to this many pixels; the average shift is about half. 1 to 3 px is subtle.",
+          "unit": "px",
+          "group": "Strength"
+        },
+        {
+          "name": "falloff",
+          "type": "Float",
+          "def": 2,
+          "min": 0.5,
+          "max": 4,
+          "label": "Falloff",
+          "desc": "How quickly the effect grows from centre to edge; higher = clean centre, fringes only at edges.",
+          "help": "Power curve: 1 grows evenly with distance, 2 (default) is gentle in the middle, 4 is almost only in the corners.",
+          "group": "Look"
+        },
+        {
+          "name": "green_shift",
+          "type": "Float",
+          "def": 0,
+          "min": 0,
+          "max": 1,
+          "label": "Green shift",
+          "desc": "Also shift green partly with red, giving a third fringe colour; 0 = green stays put.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Look"
+        },
+        {
+          "name": "samples",
+          "type": "Int",
+          "def": 3,
+          "min": 1,
+          "max": 8,
+          "label": "Samples",
+          "desc": "Samples along the shift; more = smooth colour smear instead of doubled images.",
+          "help": "1 to 8. Raise it for large shifts. With 1 sample the shift is half the set strength.",
+          "group": "Quality"
+        }
+      ],
+      "importance": 15
+    },
+    {
+      "name": "vignette",
+      "help": "Darkens the edges and corners of the screen to draw the eye to the centre.",
+      "stage": "FinalLook",
+      "shader": "vignette.comp",
+      "needs": [],
+      "before": [
+        "film_grain"
+      ],
+      "after": [
+        "sharpen",
+        "chromatic_aberration"
+      ],
+      "resolutionScale": 1.0,
+      "workgroup": [
+        8,
+        8
+      ],
+      "inputCopy": false,
+      "params": [
+        {
+          "name": "strength",
+          "type": "Float",
+          "def": 0.25,
+          "min": 0,
+          "max": 1,
+          "label": "Strength",
+          "desc": "How dark the edges get; 0% = off, 100% = corners fully black.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Strength"
+        },
+        {
+          "name": "radius",
+          "type": "Float",
+          "def": 0.6,
+          "min": 0,
+          "max": 1.5,
+          "label": "Radius",
+          "desc": "Distance from the centre where darkening starts; higher = smaller vignette.",
+          "help": "About 0.7 is the top/bottom edge and about 1 the corner (on an oval vignette). 0 starts darkening right at the centre.",
+          "group": "Look"
+        },
+        {
+          "name": "softness",
+          "type": "Float",
+          "def": 0.8,
+          "min": 0.01,
+          "max": 1.5,
+          "label": "Softness",
+          "desc": "How gradual the fade from clear to dark is; higher = softer edge.",
+          "group": "Look"
+        },
+        {
+          "name": "roundness",
+          "type": "Float",
+          "def": 0.5,
+          "min": 0,
+          "max": 1,
+          "label": "Roundness",
+          "desc": "Shape: 0 = stretched oval following the screen, 1 = perfect circle.",
+          "help": "A circle on a widescreen darkens the left and right sides more than the top and bottom.",
+          "group": "Look"
+        }
+      ],
+      "importance": 40
+    },
+    {
+      "name": "film_grain",
+      "help": "Adds moving film-style noise. Strongest in shadows and mid-tones, gentle in bright areas.",
+      "stage": "FinalLook",
+      "shader": "film_grain.comp",
+      "needs": [],
+      "before": [],
+      "after": [
+        "vignette",
+        "sharpen",
+        "color_grade",
+        "lut"
+      ],
+      "resolutionScale": 1.0,
+      "workgroup": [
+        8,
+        8
+      ],
+      "inputCopy": false,
+      "params": [
+        {
+          "name": "intensity",
+          "type": "Float",
+          "def": 0.2,
+          "min": 0,
+          "max": 1,
+          "label": "Intensity",
+          "desc": "How visible the grain is; 0 = off.",
+          "help": "At 1 the grain swings brightness by up to about 15% of white. 0.1 to 0.3 is subtle.",
+          "group": "Strength"
+        },
+        {
+          "name": "size",
+          "type": "Float",
+          "def": 1.25,
+          "min": 0.5,
+          "max": 4,
+          "label": "Grain size",
+          "desc": "Size of each grain speck.",
+          "help": "About 1 is fine film-like grain; 3 to 4 is coarse and blotchy.",
+          "unit": "px",
+          "group": "Look"
+        },
+        {
+          "name": "luma_response",
+          "type": "Float",
+          "def": 0.7,
+          "min": 0,
+          "max": 1,
+          "label": "Shadow weighting",
+          "desc": "0 = same grain everywhere; 1 = grain mainly in shadows and mids, little in highlights.",
+          "group": "Look"
+        },
+        {
+          "name": "color",
+          "type": "Float",
+          "def": 0,
+          "min": 0,
+          "max": 1,
+          "label": "Colour amount",
+          "desc": "0 = grey grain; higher adds coloured specks.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Look"
+        },
+        {
+          "name": "speed",
+          "type": "Int",
+          "def": 1,
+          "min": 1,
+          "max": 8,
+          "label": "Frames per pattern",
+          "desc": "How many frames each grain pattern is held; 1 = new grain every frame.",
+          "help": "Higher values make the grain flicker slower. At high frame rates 2 to 3 can look more film-like.",
+          "group": "Look"
+        }
+      ],
+      "importance": 10
+    },
+    {
+      "name": "debug_depth",
+      "help": "Debug view: shows the depth map. Near things are bright (or red), far things dark (or blue).",
+      "stage": "FinalLook",
+      "shader": "debug_depth.comp",
+      "needs": [
+        "depth"
+      ],
+      "before": [
+        "split_view"
+      ],
+      "after": [
+        "sharpen",
+        "vignette",
+        "film_grain",
+        "chromatic_aberration",
+        "color_grade",
+        "tonemap",
+        "lut",
+        "bloom",
+        "bloom_lite"
+      ],
+      "resolutionScale": 1.0,
+      "workgroup": [
+        8,
+        8
+      ],
+      "inputCopy": false,
+      "importance": 100,
+      "params": [
+        {
+          "name": "layout",
+          "type": "Int",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Layout",
+          "desc": "Show the depth view over the whole screen or as a small inset window.",
+          "help": "0 = fullscreen (replaces the game image), 1 = picture-in-picture inset with a thin white frame.",
+          "group": "Debug",
+          "choices": [
+            "Fullscreen",
+            "Inset (picture-in-picture)"
+          ]
+        },
+        {
+          "name": "pip_size",
+          "type": "Float",
+          "def": 0.3,
+          "min": 0.1,
+          "max": 0.9,
+          "label": "Inset size",
+          "desc": "Size of the inset window as a share of the screen width and height.",
+          "help": "Only used when Layout is picture-in-picture. 30% = an inset 30% as wide and 30% as tall as the screen.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Debug"
+        },
+        {
+          "name": "pip_corner",
+          "type": "Int",
+          "def": 0,
+          "min": 0,
+          "max": 3,
+          "label": "Inset corner",
+          "desc": "Which screen corner the inset window sits in.",
+          "help": "0 = top right, 1 = top left, 2 = bottom right, 3 = bottom left. Only used when Layout is picture-in-picture.",
+          "group": "Debug",
+          "choices": [
+            "Top right",
+            "Top left",
+            "Bottom right",
+            "Bottom left"
+          ]
+        },
+        {
+          "name": "colormap",
+          "type": "Int",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Colours",
+          "desc": "0 = greyscale (white near, black far), 1 = colour ramp (red near via yellow, green, cyan to blue far).",
+          "group": "Debug",
+          "choices": [
+            "Greyscale",
+            "Colour ramp"
+          ]
+        },
+        {
+          "name": "gamma",
+          "type": "Float",
+          "def": 1,
+          "min": 0.2,
+          "max": 4,
+          "label": "Gamma",
+          "desc": "Above 1 brightens far areas to show detail in the distance; below 1 shows near detail.",
+          "group": "Debug"
+        },
+        {
+          "name": "sky_cutoff",
+          "type": "Float",
+          "def": 0,
+          "min": 0,
+          "max": 0.2,
+          "label": "Mark sky below",
+          "desc": "Tint everything farther than this magenta, to see what counts as sky; 0 = off.",
+          "help": "Same scale as fog's Sky cutoff (100% = nearest, 0% = farthest), so you can tune that value here.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Debug"
+        }
+      ]
+    },
+    {
+      "name": "debug_depth_align",
+      "help": "Debug view: draws the depth map's edges over the game image so you can check that depth lines up with objects. Used by the depth alignment tool.",
+      "stage": "FinalLook",
+      "shader": "debug_depth_align.comp",
+      "needs": [
+        "depth",
+        "motion"
+      ],
+      "before": [
+        "split_view"
+      ],
+      "after": [
+        "sharpen",
+        "vignette",
+        "film_grain",
+        "chromatic_aberration",
+        "color_grade",
+        "tonemap",
+        "lut",
+        "bloom",
+        "bloom_lite"
+      ],
+      "resolutionScale": 1.0,
+      "workgroup": [
+        8,
+        8
+      ],
+      "inputCopy": false,
+      "importance": 100,
+      "params": [
+        {
+          "name": "mode",
+          "type": "Int",
+          "def": 0,
+          "min": 0,
+          "max": 1,
+          "label": "Mode",
+          "desc": "0 = draw depth edges in magenta over the image, 1 = raw export for the alignment tool.",
+          "help": "Export packs depth into red, image brightness into green and depth edges into blue; it is not meant for viewing.",
+          "group": "Debug",
+          "choices": [
+            "Edges over the image",
+            "Raw export"
+          ]
+        },
+        {
+          "name": "threshold",
+          "type": "Float",
+          "def": 0.04,
+          "min": 0.005,
+          "max": 0.5,
+          "label": "Depth edge threshold",
+          "desc": "How strong a depth change must be to draw an edge; lower = more, fainter edges.",
+          "help": "Relative to the local depth, so far edges show as well as near ones. Edges fade in between this value and twice it.",
+          "group": "Debug"
+        },
+        {
+          "name": "color_edges",
+          "type": "Int",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Show colour edges",
+          "desc": "Also draw the image's own edges in cyan, to compare with the magenta depth edges.",
+          "help": "0 = off, 1 = on. Only in overlay mode.",
+          "group": "Debug",
+          "choices": [
+            "Off",
+            "On"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "debug_motion",
+      "help": "Debug view: shows motion vectors. Colour = direction of movement, brightness = speed; black = still.",
+      "stage": "FinalLook",
+      "shader": "debug_motion.comp",
+      "needs": [
+        "motion"
+      ],
+      "before": [
+        "split_view"
+      ],
+      "after": [
+        "sharpen",
+        "vignette",
+        "film_grain",
+        "chromatic_aberration",
+        "color_grade",
+        "tonemap",
+        "lut",
+        "bloom",
+        "bloom_lite"
+      ],
+      "resolutionScale": 1.0,
+      "workgroup": [
+        8,
+        8
+      ],
+      "inputCopy": false,
+      "importance": 100,
+      "params": [
+        {
+          "name": "layout",
+          "type": "Int",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Layout",
+          "desc": "Show the motion view over the whole screen or as a small inset window.",
+          "help": "0 = fullscreen (replaces the game image), 1 = picture-in-picture inset with a thin white frame.",
+          "group": "Debug",
+          "choices": [
+            "Fullscreen",
+            "Inset (picture-in-picture)"
+          ]
+        },
+        {
+          "name": "pip_size",
+          "type": "Float",
+          "def": 0.3,
+          "min": 0.1,
+          "max": 0.9,
+          "label": "Inset size",
+          "desc": "Size of the inset window as a share of the screen width and height.",
+          "help": "Only used when Layout is picture-in-picture. 30% = an inset 30% as wide and 30% as tall as the screen.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Debug"
+        },
+        {
+          "name": "pip_corner",
+          "type": "Int",
+          "def": 0,
+          "min": 0,
+          "max": 3,
+          "label": "Inset corner",
+          "desc": "Which screen corner the inset window sits in.",
+          "help": "0 = top right, 1 = top left, 2 = bottom right, 3 = bottom left. Only used when Layout is picture-in-picture.",
+          "group": "Debug",
+          "choices": [
+            "Top right",
+            "Top left",
+            "Bottom right",
+            "Bottom left"
+          ]
+        },
+        {
+          "name": "scale",
+          "type": "Float",
+          "def": 16,
+          "min": 0.5,
+          "max": 128,
+          "label": "Speed for full colour",
+          "desc": "Movement per frame that shows at full brightness; lower = slow motion becomes visible.",
+          "unit": "px",
+          "group": "Debug"
+        },
+        {
+          "name": "white_background",
+          "type": "Bool",
+          "def": 0,
+          "min": 0,
+          "max": 1,
+          "label": "White background",
+          "desc": "Still areas white and moving areas coloured, instead of on black.",
+          "group": "Debug"
+        }
+      ]
+    },
+    {
+      "name": "debug_hud_mask",
+      "help": "Debug view: shows what the HUD detector thinks is HUD (static overlays such as health bars or minimaps). The mask only builds up while the scene moves.",
+      "stage": "FinalLook",
+      "shader": "debug_hud_mask.comp",
+      "needs": [
+        "hud_mask",
+        "source"
+      ],
+      "before": [
+        "split_view"
+      ],
+      "after": [
+        "sharpen",
+        "vignette",
+        "film_grain",
+        "chromatic_aberration",
+        "color_grade",
+        "tonemap",
+        "lut",
+        "bloom",
+        "bloom_lite"
+      ],
+      "resolutionScale": 1.0,
+      "workgroup": [
+        8,
+        8
+      ],
+      "inputCopy": false,
+      "importance": 100,
+      "params": [
+        {
+          "name": "layout",
+          "type": "Int",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Layout",
+          "desc": "Show the HUD mask view over the whole screen or as a small inset window.",
+          "help": "0 = fullscreen (replaces the game image), 1 = picture-in-picture inset with a thin white frame.",
+          "group": "Debug",
+          "choices": [
+            "Fullscreen",
+            "Inset (picture-in-picture)"
+          ]
+        },
+        {
+          "name": "pip_size",
+          "type": "Float",
+          "def": 0.3,
+          "min": 0.1,
+          "max": 0.9,
+          "label": "Inset size",
+          "desc": "Size of the inset window as a share of the screen width and height.",
+          "help": "Only used when Layout is picture-in-picture. 30% = an inset 30% as wide and 30% as tall as the screen.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Debug"
+        },
+        {
+          "name": "pip_corner",
+          "type": "Int",
+          "def": 0,
+          "min": 0,
+          "max": 3,
+          "label": "Inset corner",
+          "desc": "Which screen corner the inset window sits in.",
+          "help": "0 = top right, 1 = top left, 2 = bottom right, 3 = bottom left. Only used when Layout is picture-in-picture.",
+          "group": "Debug",
+          "choices": [
+            "Top right",
+            "Top left",
+            "Bottom right",
+            "Bottom left"
+          ]
+        },
+        {
+          "name": "view",
+          "type": "Int",
+          "def": 0,
+          "min": 0,
+          "max": 1,
+          "label": "View",
+          "desc": "0 = red tint over the original image, 1 = black and white mask only (white = HUD).",
+          "group": "Debug",
+          "choices": [
+            "Red tint over the image",
+            "Mask only"
+          ]
+        },
+        {
+          "name": "opacity",
+          "type": "Float",
+          "def": 0.6,
+          "min": 0,
+          "max": 1,
+          "label": "Tint opacity",
+          "desc": "How strong the red HUD tint is.",
+          "help": "Only used when View is 0 (overlay).",
+          "unit": "%",
+          "scale": 100,
+          "group": "Debug"
+        }
+      ]
+    },
+    {
+      "name": "debug_confidence",
+      "help": "Debug view: shows how much the motion vectors can be trusted. Green = reliable, red = unreliable (for example at edges of moving objects).",
+      "stage": "FinalLook",
+      "shader": "debug_confidence.comp",
+      "needs": [
+        "motion"
+      ],
+      "before": [
+        "split_view"
+      ],
+      "after": [
+        "sharpen",
+        "vignette",
+        "film_grain",
+        "chromatic_aberration",
+        "color_grade",
+        "tonemap",
+        "lut",
+        "bloom",
+        "bloom_lite"
+      ],
+      "resolutionScale": 1.0,
+      "workgroup": [
+        8,
+        8
+      ],
+      "inputCopy": false,
+      "importance": 100,
+      "params": [
+        {
+          "name": "layout",
+          "type": "Int",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Layout",
+          "desc": "Show the confidence view over the whole screen or as a small inset window.",
+          "help": "0 = fullscreen (replaces the game image), 1 = picture-in-picture inset with a thin white frame.",
+          "group": "Debug",
+          "choices": [
+            "Fullscreen",
+            "Inset (picture-in-picture)"
+          ]
+        },
+        {
+          "name": "pip_size",
+          "type": "Float",
+          "def": 0.3,
+          "min": 0.1,
+          "max": 0.9,
+          "label": "Inset size",
+          "desc": "Size of the inset window as a share of the screen width and height.",
+          "help": "Only used when Layout is picture-in-picture. 30% = an inset 30% as wide and 30% as tall as the screen.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Debug"
+        },
+        {
+          "name": "pip_corner",
+          "type": "Int",
+          "def": 0,
+          "min": 0,
+          "max": 3,
+          "label": "Inset corner",
+          "desc": "Which screen corner the inset window sits in.",
+          "help": "0 = top right, 1 = top left, 2 = bottom right, 3 = bottom left. Only used when Layout is picture-in-picture.",
+          "group": "Debug",
+          "choices": [
+            "Top right",
+            "Top left",
+            "Bottom right",
+            "Bottom left"
+          ]
+        },
+        {
+          "name": "colormap",
+          "type": "Int",
+          "def": 0,
+          "min": 0,
+          "max": 1,
+          "label": "Colours",
+          "desc": "0 = red (unreliable) to green (reliable), 1 = greyscale (black to white).",
+          "group": "Debug",
+          "choices": [
+            "Red to green",
+            "Greyscale"
+          ]
+        },
+        {
+          "name": "threshold",
+          "type": "Float",
+          "def": 0,
+          "min": 0,
+          "max": 1,
+          "label": "Blink below",
+          "desc": "Pixels with confidence below this blink magenta; 0 = off.",
+          "help": "They flash on and off every 16 frames, which makes weak areas easy to spot.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Debug"
+        }
+      ],
+      "bindings": {
+        "uMotion": "motion.2"
+      }
+    },
+    {
+      "name": "split_view",
+      "help": "Before/after comparison: one side of the divider shows the original game image, the other side the result with all effects.",
+      "stage": "FinalLook",
+      "shader": "split_view.comp",
+      "needs": [
+        "source"
+      ],
+      "before": [],
+      "after": [],
+      "resolutionScale": 1.0,
+      "workgroup": [
+        8,
+        8
+      ],
+      "inputCopy": false,
+      "params": [
+        {
+          "name": "position",
+          "type": "Float",
+          "def": 0.5,
+          "min": 0,
+          "max": 1,
+          "label": "Divider position",
+          "desc": "Where the divider sits; 0% = left edge (all processed), 100% = right edge (all original).",
+          "help": "Without Swap sides the original is on the left.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Look"
+        },
+        {
+          "name": "line_width",
+          "type": "Float",
+          "def": 2,
+          "min": 0,
+          "max": 16,
+          "label": "Line width",
+          "desc": "Thickness of the divider line; 0 = no line.",
+          "unit": "px",
+          "group": "Look"
+        },
+        {
+          "name": "swap",
+          "type": "Bool",
+          "def": 0,
+          "min": 0,
+          "max": 1,
+          "label": "Swap sides",
+          "desc": "Put the original image on the right and the processed one on the left.",
+          "group": "Look"
+        },
+        {
+          "name": "line_brightness",
+          "type": "Float",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Line brightness",
+          "desc": "Divider line colour from black (0%) to white (100%).",
+          "unit": "%",
+          "scale": 100,
+          "group": "Look"
+        }
+      ],
+      "importance": 100
+    },
+    {
+      "name": "taa",
+      "help": "Temporal anti-aliasing on the finished frame: each pixel is blended with where it was in the previous frame (using refrakt's motion vectors), smoothing jagged edges and shimmer. Costs some sharpness and can leave faint trails on fast motion; the HUD is kept out of the blend.",
+      "stage": "Temporal",
+      "native": true,
+      "shader": "",
+      "needs": [
+        "motion",
+        "hud_mask",
+        "scene_cut",
+        "history"
+      ],
+      "before": [],
+      "after": [],
+      "resolutionScale": 1.0,
+      "params": [
+        {
+          "name": "history_weight",
+          "type": "Float",
+          "def": 0.9,
+          "min": 0.0,
+          "max": 0.98,
+          "label": "Smoothing",
+          "desc": "Share of the previous frame kept per pixel; higher = smoother but softer, more trails",
+          "help": "0 turns the blending off, 90% averages roughly the last 10 frames. With exact engine motion and this left untouched, 60% is used. Lowered automatically where motion is unsure or fast.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Strength"
+        },
+        {
+          "name": "clamp_gamma",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0.5,
+          "max": 3.0,
+          "label": "Ghost clamp width",
+          "desc": "How far old colours may differ from their neighbours; lower = fewer trails, more shimmer",
+          "help": "Old colours are pulled into the range mean +- this many standard deviations of the 3x3 neighbourhood. 1-1.25 is a good balance.",
+          "group": "Quality"
+        },
+        {
+          "name": "confidence_power",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0.25,
+          "max": 4.0,
+          "label": "Motion confidence power",
+          "desc": "How quickly blending is dropped where the motion estimate is unsure; higher = fewer trails",
+          "help": "History weight is multiplied by confidence to this power. Only matters when the motion provider reports confidence.",
+          "group": "Advanced"
+        },
+        {
+          "name": "motion_scale",
+          "type": "Float",
+          "def": 1.0,
+          "min": -4.0,
+          "max": 4.0,
+          "label": "Motion vector scale",
+          "desc": "Multiplier for motion vectors; 1 = correct, -1 flips them, 0 ignores motion",
+          "unit": "x",
+          "group": "Advanced"
+        },
+        {
+          "name": "hud_bypass",
+          "type": "Bool",
+          "def": 1.0,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "HUD bypasses history",
+          "desc": "Keep the HUD (from the HUD mask) out of the blending so text and icons stay crisp",
+          "group": "Inputs"
+        },
+        {
+          "name": "sharpen",
+          "type": "Bool",
+          "def": 1,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Sharpen after TAA",
+          "desc": "Restore detail lost to the blending with a contrast-aware sharpen",
+          "help": "Sharpens only as much as each pixel was blended (new or moving pixels are left alone) and less on strong edges.",
+          "group": "Look"
+        },
+        {
+          "name": "sharpen_strength",
+          "type": "Float",
+          "def": 0.35,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Sharpen strength",
+          "desc": "How strong the after-TAA sharpen is; only used when Sharpen after TAA is on",
+          "help": "With exact engine motion and this left untouched, 50% is used.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Look"
+        },
+        {
+          "name": "debug",
+          "type": "Int",
+          "def": 0.0,
+          "min": 0.0,
+          "max": 3.0,
+          "label": "Debug view",
+          "desc": "0 off, 1 motion confidence, 2 blend weight (red) / motion edges / alignment, 3 motion vectors",
+          "help": "View 3: red/green = horizontal/vertical motion (16 px = full), blue = HUD mask. Sharpening is off in debug views.",
+          "group": "Debug",
+          "choices": [
+            "Off",
+            "Motion confidence",
+            "Blend weight / edges",
+            "Motion vectors"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "accumulate",
+      "help": "FSR 2-style temporal anti-aliasing at full resolution (like DLAA, but works on any GPU; uses AMD FidelityFX FSR 2's passes): blends frames along motion vectors with FSR 2's own protection against trails. Smoother and steadier than TAA but heavier on the GPU. If the GPU cannot run it, refrakt's TAA runs instead and these settings are ignored.",
+      "stage": "Temporal",
+      "native": true,
+      "shader": "",
+      "needs": [
+        "motion",
+        "hud_mask",
+        "scene_cut",
+        "history"
+      ],
+      "before": [],
+      "after": [
+        "taa"
+      ],
+      "resolutionScale": 1.0,
+      "params": [
+        {
+          "name": "motion_scale",
+          "type": "Float",
+          "def": 1.0,
+          "min": -4.0,
+          "max": 4.0,
+          "label": "Motion vector scale",
+          "desc": "Multiplier for motion vectors; 1 = correct, -1 flips them, 0 ignores motion",
+          "unit": "x",
+          "group": "Advanced"
+        },
+        {
+          "name": "hud_reactive",
+          "type": "Float",
+          "def": 0.9,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "HUD reactivity",
+          "desc": "How much the HUD avoids blending with old frames; 100% = HUD never blended",
+          "help": "Needs the HUD mask provider. Keeps text and icons crisp and free of trails.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Inputs"
+        },
+        {
+          "name": "conf_reactive",
+          "type": "Float",
+          "def": 0.5,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Reactivity where motion unsure",
+          "desc": "Blend less with old frames where motion estimation is unsure; higher = fewer trails, more shimmer",
+          "unit": "%",
+          "scale": 100,
+          "group": "Quality"
+        },
+        {
+          "name": "flat_depth",
+          "type": "Float",
+          "def": 0.5,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Depth used when no depth provider",
+          "desc": "Constant depth used when no depth map is available (0 far, 1 near)",
+          "help": "With a constant depth the depth-based checks have nothing to compare, so the value hardly matters.",
+          "group": "Advanced"
+        },
+        {
+          "name": "use_depth",
+          "type": "Bool",
+          "def": 1.0,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Use depth provider when present",
+          "desc": "Use the depth map (if the depth provider already runs) to detect uncovered areas",
+          "help": "accumulate does not start the depth provider itself. Depth improves FSR 2's rejection of stale history at object edges.",
+          "group": "Inputs"
+        }
+      ]
+    },
+    {
+      "name": "stabilize",
+      "help": "Lightweight anti-flicker: where a pixel's brightness changes only slightly from frame to frame (shimmer, noise, flicker) it keeps part of the previous frame; real changes pass straight through. Cheaper and less blurry than TAA, but it does not smooth jagged edges.",
+      "stage": "Temporal",
+      "native": true,
+      "shader": "",
+      "needs": [
+        "history"
+      ],
+      "before": [],
+      "after": [
+        "taa"
+      ],
+      "resolutionScale": 1.0,
+      "params": [
+        {
+          "name": "strength",
+          "type": "Float",
+          "def": 0.7,
+          "min": 0.0,
+          "max": 0.95,
+          "label": "Strength",
+          "desc": "How much of the previous frame is kept on flickering pixels; 0 = off",
+          "help": "The result feeds back into the next frame, so 70% already averages several frames. Very high values can smear slow changes.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Strength"
+        },
+        {
+          "name": "threshold",
+          "type": "Float",
+          "def": 0.04,
+          "min": 0.005,
+          "max": 0.25,
+          "label": "Change threshold",
+          "desc": "Brightness changes above this count as real and are not smoothed; higher = smooths more",
+          "help": "In % of full brightness. Smoothing fades out between half this value and this value. Too high starts to smear moving or animated content.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Strength"
+        },
+        {
+          "name": "use_motion",
+          "type": "Bool",
+          "def": 1.0,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Use motion vectors if available",
+          "desc": "Follow motion vectors (when the motion provider is running) so moving content is compared correctly",
+          "help": "stabilize does not start the motion provider itself; it uses it only if another effect already runs it.",
+          "group": "Inputs"
+        },
+        {
+          "name": "motion_scale",
+          "type": "Float",
+          "def": 1.0,
+          "min": -4.0,
+          "max": 4.0,
+          "label": "Motion vector scale",
+          "desc": "Multiplier for motion vectors; 1 = correct, -1 flips them, 0 ignores motion",
+          "unit": "x",
+          "group": "Advanced"
+        },
+        {
+          "name": "hud_bypass",
+          "type": "Bool",
+          "def": 1.0,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "HUD bypasses history",
+          "desc": "Keep the HUD (from the HUD mask, when running) out of the smoothing",
+          "group": "Inputs"
+        },
+        {
+          "name": "debug",
+          "type": "Int",
+          "def": 0.0,
+          "min": 0.0,
+          "max": 2.0,
+          "label": "Debug view",
+          "desc": "0 off, 1 smoothing amount (white = previous frame kept), 2 brightness change vs threshold",
+          "group": "Debug",
+          "choices": [
+            "Off",
+            "Smoothing amount",
+            "Brightness change"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "bloom",
+      "help": "A glow around bright lights and highlights, built from several progressively blurrier copies of the bright parts of the image. More levels make a wider glow.",
+      "stage": "FinalLook",
+      "native": true,
+      "shader": "",
+      "needs": [],
+      "before": [
+        "color_grade",
+        "tonemap",
+        "lut",
+        "film_grain",
+        "vignette"
+      ],
+      "after": [],
+      "resolutionScale": 1.0,
+      "params": [
+        {
+          "name": "threshold",
+          "type": "Float",
+          "def": 0.8,
+          "min": 0,
+          "max": 1,
+          "label": "Threshold",
+          "desc": "Brightness a pixel needs before it glows; lower makes more of the image glow.",
+          "help": "Compared with the brightest colour channel in linear light, where 1 is white (paper white in HDR). The default 0.8 is about 90% on-screen brightness. At 0 the whole image contributes, giving an overall haze.",
+          "group": "Look"
+        },
+        {
+          "name": "knee",
+          "type": "Float",
+          "def": 0.2,
+          "min": 0,
+          "max": 1,
+          "label": "Soft knee",
+          "desc": "Softens the start of the glow so pixels near the threshold fade in instead of popping.",
+          "help": "Width of the soft transition around the threshold, in the same brightness units. 0 is a hard cut, which can make the glow flicker on surfaces near the threshold.",
+          "group": "Advanced"
+        },
+        {
+          "name": "intensity",
+          "type": "Float",
+          "def": 0.2,
+          "min": 0,
+          "max": 2,
+          "label": "Intensity",
+          "desc": "How much glow is added to the picture.",
+          "help": "The blurred glow is added to the image at this strength; very bright results roll off softly instead of clipping. 0.1-0.3 is subtle, above 1 is very strong.",
+          "unit": "x",
+          "group": "Strength"
+        },
+        {
+          "name": "levels",
+          "type": "Int",
+          "def": 6,
+          "min": 2,
+          "max": 8,
+          "label": "Size (levels)",
+          "desc": "Glow size: each extra level roughly doubles the radius. 6 reaches about 1/8 of 1080p screen height.",
+          "help": "Number of half-size blur steps, starting at half resolution; the glow reaches very roughly 2^(levels+1) pixels. Size is in pixels, so the same setting looks smaller at higher resolutions. Extra levels are cheap (each is a quarter of the previous); levels under 4 px are skipped.",
+          "group": "Look"
+        },
+        {
+          "name": "scatter",
+          "type": "Float",
+          "def": 0.7,
+          "min": 0,
+          "max": 1,
+          "label": "Scatter",
+          "desc": "How far the glow spreads: 0 keeps it tight around lights, 100% makes it wide and soft.",
+          "help": "How much each wider level is blended into the next finer one. At 0 only the finest level shows, at 100% only the widest. 60-80% gives a natural falloff.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Look"
+        }
+      ]
+    },
+    {
+      "name": "lut",
+      "help": "Recolours the image with a 3D colour lookup table (.cube file), the format photo and video editors use for looks. Put .cube files in ~/.config/refrakt/luts (or the folder named by REFRAKT_LUT_DIR).",
+      "stage": "FinalLook",
+      "native": true,
+      "shader": "",
+      "needs": [],
+      "before": [
+        "film_grain",
+        "vignette"
+      ],
+      "after": [
+        "color_grade",
+        "tonemap"
+      ],
+      "resolutionScale": 1.0,
+      "params": [
+        {
+          "name": "strength",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0,
+          "max": 1,
+          "label": "Strength",
+          "desc": "How much of the LUT's look is applied; 0 keeps the original colours, 100% is the full look.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Strength"
+        },
+        {
+          "name": "index",
+          "type": "Int",
+          "def": 0,
+          "min": 0,
+          "max": 63,
+          "label": "LUT file",
+          "desc": "Which .cube file to use, counting from 0 in alphabetical order in the LUT folder.",
+          "help": "Numbers past the last file use the last file. Ignored when the REFRAKT_LUT environment variable names a single file. Changing it loads the new file right away.",
+          "group": "Inputs"
+        },
+        {
+          "name": "reload",
+          "type": "Int",
+          "def": 0,
+          "min": 0,
+          "max": 1000000,
+          "label": "Reload file",
+          "desc": "Change this number to re-read the current .cube file from disk after editing it.",
+          "help": "Any change triggers a reload; the value itself means nothing. The folder is rescanned too, so newly added files become selectable.",
+          "group": "Advanced"
+        }
+      ]
+    },
+    {
+      "name": "late_warp",
+      "help": "Mouse late warp (like NVIDIA Reflex 2): right before a frame is shown it rotates the image by the mouse movement the game has not drawn yet, so turning feels more immediate. It learns the right amount by watching how the picture moves while you turn (a few seconds), and stays off until then and whenever a menu or free cursor is shown.",
+      "stage": "FinalLook",
+      "native": true,
+      "shader": "",
+      "needs": [],
+      "before": [
+        "split_view"
+      ],
+      "after": [
+        "sharpen",
+        "vignette",
+        "film_grain",
+        "chromatic_aberration",
+        "color_grade",
+        "tonemap",
+        "lut",
+        "bloom",
+        "bloom_lite",
+        "fog_depth",
+        "dof",
+        "ssao"
+      ],
+      "resolutionScale": 1.0,
+      "params": [
+        {
+          "name": "strength",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0.0,
+          "max": 1.5,
+          "label": "Strength (fraction of the measured turn)",
+          "desc": "How much of the not-yet-drawn mouse turn is applied; 100% = all of it",
+          "help": "Below 100% under-corrects (safer), above over-corrects. 0 = no warp.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Strength"
+        },
+        {
+          "name": "calib",
+          "type": "Int",
+          "def": 0,
+          "min": 0,
+          "max": 1,
+          "label": "Calibration",
+          "desc": "0 auto (measured from the image), 1 manual (uses FOV, sensitivity and yaw/pitch below)",
+          "help": "Auto needs a few seconds of turning before it does anything. Manual works at once but only as well as the values you enter.",
+          "group": "Inputs",
+          "choices": [
+            "Auto (measured)",
+            "Manual"
+          ]
+        },
+        {
+          "name": "gate",
+          "type": "Int",
+          "def": 0,
+          "min": 0,
+          "max": 2,
+          "label": "Warp when",
+          "desc": "0 only while the picture follows the mouse, 1 always, 2 while right button held",
+          "help": "0 (recommended) turns itself off in menus, with a free cursor, or after a right/middle click or wheel change until frames confirm again. 1 also warps in menus. 2 suits games that turn the camera by right-dragging.",
+          "group": "Inputs",
+          "choices": [
+            "While the picture follows the mouse",
+            "Always",
+            "While right button held"
+          ]
+        },
+        {
+          "name": "fov",
+          "type": "Float",
+          "def": 90.0,
+          "min": 30.0,
+          "max": 150.0,
+          "label": "Game FOV",
+          "desc": "The game's field of view; sets the perspective of the warp (and the amount in manual mode)",
+          "help": "Horizontal unless 'FOV is vertical' is on. Used in both modes.",
+          "unit": "°",
+          "group": "Inputs"
+        },
+        {
+          "name": "fov_vertical",
+          "type": "Bool",
+          "def": 0.0,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "FOV is vertical",
+          "desc": "The FOV value above is vertical instead of horizontal",
+          "group": "Advanced"
+        },
+        {
+          "name": "sens",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0.001,
+          "max": 100.0,
+          "label": "In-game sensitivity",
+          "desc": "Manual mode only: the game's mouse sensitivity",
+          "group": "Advanced"
+        },
+        {
+          "name": "yaw",
+          "type": "Float",
+          "def": 0.022,
+          "min": 0.0001,
+          "max": 1.0,
+          "label": "Yaw per count",
+          "desc": "Manual mode only: degrees turned per mouse count at sensitivity 1 (Source: m_yaw 0.022)",
+          "unit": "°",
+          "group": "Advanced"
+        },
+        {
+          "name": "pitch",
+          "type": "Float",
+          "def": 0.022,
+          "min": 0.0001,
+          "max": 1.0,
+          "label": "Pitch per count",
+          "desc": "Manual mode only: degrees pitched per mouse count at sensitivity 1 (Source: m_pitch 0.022)",
+          "unit": "°",
+          "group": "Advanced"
+        },
+        {
+          "name": "invert_y",
+          "type": "Bool",
+          "def": 0.0,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Invert Y",
+          "desc": "Manual mode only: the game uses inverted mouse Y",
+          "group": "Advanced"
+        },
+        {
+          "name": "latency_ms",
+          "type": "Float",
+          "def": -1.0,
+          "min": -1.0,
+          "max": 100.0,
+          "label": "Manual latency",
+          "desc": "Manual mode only: input-to-frame delay to compensate; -1 = measured",
+          "help": "Ignored in auto mode, which always measures it. With -1 and nothing measured yet, half a frame interval is used.",
+          "unit": "ms",
+          "group": "Advanced"
+        },
+        {
+          "name": "max_deg",
+          "type": "Float",
+          "def": 2.5,
+          "min": 0.0,
+          "max": 10.0,
+          "label": "Max warp",
+          "desc": "Largest rotation applied to one frame; limits edge artefacts and errors on fast flicks",
+          "help": "0 disables the warp. Large values show more stretched or black border on fast turns.",
+          "unit": "°",
+          "group": "Strength"
+        },
+        {
+          "name": "edge",
+          "type": "Int",
+          "def": 0,
+          "min": 0,
+          "max": 2,
+          "label": "Edge fill",
+          "desc": "What fills uncovered edges: 0 repeat edge pixels, 1 mirror, 2 black",
+          "help": "Mostly irrelevant while the edge fade is on.",
+          "group": "Advanced",
+          "choices": [
+            "Repeat edge pixels",
+            "Mirror",
+            "Black"
+          ]
+        },
+        {
+          "name": "edge_fade",
+          "type": "Bool",
+          "def": 1.0,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Fade the warp out at the frame border",
+          "desc": "Fade the warp out towards the frame border so nothing outside the frame is shown",
+          "help": "On, the border band is stretched slightly instead of showing clamped, mirrored or black edges; 'Edge fill' then rarely matters.",
+          "group": "Look"
+        },
+        {
+          "name": "overscan",
+          "type": "Float",
+          "def": 1.0,
+          "min": 1.0,
+          "max": 1.25,
+          "label": "Zoom to hide edges",
+          "desc": "Zooms in slightly so warped edges stay off screen; 1 = no zoom",
+          "help": "The zoom (crop) is applied all the time, also while no warp happens.",
+          "unit": "x",
+          "group": "Look"
+        }
+      ]
+    },
+    {
+      "name": "dlss5",
+      "help": "Sends the game picture to NVIDIA's DLSS 5 neural-rendering model, which repaints lighting, materials and faces to look more realistic. The model runs in a separate helper program (dlssnr-helper, which you install; refrakt starts and stops it for you). Its answer arrives a few frames late, so it is only applied where the picture has not moved: while you turn or things move, those areas show the normal game image, and the DLSS 5 look returns a moment after they settle. If the helper is not running, the game passes through unchanged.",
+      "stage": "Neural",
+      "native": true,
+      "shader": "",
+      "needs": [],
+      "before": [],
+      "after": [],
+      "resolutionScale": 1.0,
+      "importance": 40,
+      "params": [
+        {
+          "name": "style",
+          "type": "Int",
+          "def": 2,
+          "min": 0,
+          "max": 2,
+          "label": "Look preset",
+          "desc": "NVIDIA's look: 0 Native (closest to the game), 1 Natural (realistic), 2 Cinematic (most dramatic)",
+          "help": "Picks which of the model's built-in looks is used. Changing it makes the helper rebuild the model, so the effect pauses for a moment.",
+          "group": "Look",
+          "choices": [
+            "Native",
+            "Natural",
+            "Cinematic"
+          ]
+        },
+        {
+          "name": "intensity",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Intensity",
+          "desc": "How strongly the model changes the picture; 0 = no change, 100% = full DLSS 5 look",
+          "help": "Sent to the model itself (the model saturates at 100%). Changing it makes the helper rebuild the model, so the effect briefly pauses. For a quick, pause-free fade use 'Blend with the original' instead.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Strength"
+        },
+        {
+          "name": "tone",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0.0,
+          "max": 4.0,
+          "label": "Local lighting",
+          "desc": "How much the model reworks local light and shade; 1 = model default, 0 = none, 4 = strong",
+          "help": "Controls the model's local tone (relighting / local contrast) changes. Changing it makes the helper rebuild the model (short pause).",
+          "unit": "x",
+          "group": "Look"
+        },
+        {
+          "name": "structure",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0.0,
+          "max": 4.0,
+          "label": "Surface detail",
+          "desc": "How much the model adds surface detail and material structure; 1 = default, 0 = none, 4 = strong",
+          "help": "Controls the model's local structure (texture / micro detail) changes. Changing it makes the helper rebuild the model (short pause).",
+          "unit": "x",
+          "group": "Look"
+        },
+        {
+          "name": "skin",
+          "type": "Float",
+          "def": -1.0,
+          "min": -1.0,
+          "max": 4.0,
+          "label": "Skin detail",
+          "desc": "Surface detail on skin and faces; -1 = same as Surface detail, 0 = smooth, 4 = strong",
+          "help": "Lets faces get a different amount of structure than the rest of the scene, e.g. 0.5 for softer skin. Changing it makes the helper rebuild the model (short pause).",
+          "unit": "x",
+          "group": "Look"
+        },
+        {
+          "name": "sharpness",
+          "type": "Float",
+          "def": 0.0,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Sharpness",
+          "desc": "Extra sharpening done by the model; 0 = none, 100% = maximum",
+          "unit": "%",
+          "scale": 100,
+          "group": "Look"
+        },
+        {
+          "name": "passes",
+          "type": "Int",
+          "def": 1,
+          "min": 1,
+          "max": 5,
+          "label": "Model passes",
+          "desc": "Runs the model this many times in a row per frame; more = stronger, slower look updates",
+          "help": "Each extra pass adds helper GPU time and delay before the look appears (and refreshes) on screen. 1 is the normal setting; refrakt's own GPU cost does not change.",
+          "unit": "x",
+          "group": "Quality"
+        },
+        {
+          "name": "motion",
+          "type": "Bool",
+          "def": 1.0,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Helper motion tracking",
+          "desc": "Lets the helper track motion between frames (optical flow) to keep its result steady",
+          "help": "These are the helper's own motion vectors computed from the frames refrakt sends; refrakt's motion provider cannot be passed to the helper. Costs a little helper GPU time.",
+          "group": "Advanced"
+        },
+        {
+          "name": "motion_quality",
+          "type": "Int",
+          "def": 1,
+          "min": 0,
+          "max": 2,
+          "label": "Helper motion quality",
+          "desc": "Quality of the helper's motion tracking: 0 fast, 1 balanced, 2 quality",
+          "help": "Only used when helper motion tracking is on. Higher costs more helper GPU time.",
+          "group": "Advanced",
+          "choices": [
+            "Fast",
+            "Balanced",
+            "Quality"
+          ]
+        },
+        {
+          "name": "mix",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Blend with the original",
+          "desc": "How much of the model's change is shown on screen; 0 = original game image, 100% = full change",
+          "help": "Applied by refrakt, not the model, so it reacts instantly without a pause. 0 also skips refrakt's compose pass (the helper keeps running).",
+          "unit": "%",
+          "scale": 100,
+          "group": "Strength"
+        },
+        {
+          "name": "ghost_guard",
+          "type": "Float",
+          "def": 0.5,
+          "min": 0.0,
+          "max": 4.0,
+          "label": "Brightness limit (4 = off)",
+          "desc": "Keeps edited pixels close to the brightness of their neighbours; lower = safer, higher = freer",
+          "help": "After the edit is added, each pixel's brightness is limited to the range of its 3x3 neighbours, widened by this value: 0 = may not leave that range, 0.5 = up to 50% brighter than the brightest neighbour, 1 or more also allows full darkening, 4 = no limit. Stops bright or dark speckles; moved content is handled separately (it is never edited).",
+          "group": "Advanced"
+        },
+        {
+          "name": "send_every",
+          "type": "Int",
+          "def": 1,
+          "min": 1,
+          "max": 8,
+          "label": "Send every Nth frame",
+          "desc": "Send at most one frame out of N to the helper; higher = less helper load, slower look updates",
+          "help": "Only one frame is ever in flight, so the helper already answers only every few frames (about 4-8 at 60 fps). Values below that change nothing; higher values save helper GPU time.",
+          "unit": "frames",
+          "group": "Advanced"
+        },
+        {
+          "name": "max_age_ms",
+          "type": "Int",
+          "def": 500,
+          "min": 20,
+          "max": 1000,
+          "label": "Max answer age",
+          "desc": "A model answer older than this (since its frame was captured) is no longer shown",
+          "help": "Answers normally arrive 130-190 ms after their frame at 60 fps, so values below about 200 ms show little or nothing. Higher keeps the look on screen longer when the helper is slow, at the risk of an older edit on still parts.",
+          "unit": "ms",
+          "group": "Advanced"
+        }
+      ]
+    },
+    {
+      "name": "dlss_dlaa",
+      "help": "Experimental: runs the NVIDIA driver's own DLSS (the Ray Reconstruction model) as DLAA, i.e. anti-aliasing at full resolution, on the finished frame. Needs an NVIDIA GPU, a refrakt build with DLSS enabled and the motion provider; works best with depth. Not available in the gamescope hook.",
+      "stage": "Temporal",
+      "native": true,
+      "shader": "",
+      "needs": [
+        "motion"
+      ],
+      "optionalNeeds": {
+        "depth": "",
+        "scene_cut": ""
+      },
+      "before": [
+        "taa",
+        "stabilize"
+      ],
+      "after": [],
+      "resolutionScale": 1.0,
+      "params": [
+        {
+          "name": "use_depth",
+          "type": "Bool",
+          "def": 1.0,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Use depth provider",
+          "desc": "Give DLSS the depth map from the depth provider; off = a flat dummy depth",
+          "help": "Depth helps DLSS tell foreground from background. The surface guide is still built from depth when available.",
+          "group": "Inputs"
+        },
+        {
+          "name": "mv_invert",
+          "type": "Bool",
+          "def": 0.0,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Invert motion vectors",
+          "desc": "Flip the direction of the motion vectors (for motion sources with the opposite convention)",
+          "help": "Leave off: refrakt's motion already matches what DLSS expects; turning it on made ghosting worse in tests.",
+          "group": "Advanced"
+        },
+        {
+          "name": "mv_scale",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0.0,
+          "max": 4.0,
+          "label": "Motion vector scale",
+          "desc": "Multiplier for motion vector length; 1 = correct, 0 = no motion",
+          "unit": "x",
+          "group": "Advanced"
+        },
+        {
+          "name": "feature",
+          "type": "Int",
+          "def": 0,
+          "min": 0,
+          "max": 1,
+          "label": "DLSS model",
+          "desc": "0 Ray Reconstruction (ships with the driver), 1 Super Resolution (needs your own snippet)",
+          "help": "The Linux driver does not ship the Super Resolution model, so 1 only works with a bring-your-own file. Switching recreates the DLSS feature.",
+          "group": "Advanced",
+          "choices": [
+            "Ray Reconstruction",
+            "Super Resolution"
+          ]
+        },
+        {
+          "name": "normals",
+          "type": "Int",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Surface guide",
+          "desc": "Surface directions DLSS needs: 0 flat, 1 computed from depth (better)",
+          "help": "Ray Reconstruction outputs black without this guide. 1 falls back to flat while no depth is available.",
+          "group": "Inputs",
+          "choices": [
+            "Flat",
+            "From depth"
+          ]
+        },
+        {
+          "name": "matrices",
+          "type": "Bool",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Pass camera matrices",
+          "desc": "Give DLSS a camera projection matching the assumed FOV and depth range",
+          "group": "Advanced"
+        },
+        {
+          "name": "fov",
+          "type": "Float",
+          "def": 70,
+          "min": 20,
+          "max": 140,
+          "label": "Assumed vertical FOV",
+          "desc": "Vertical field of view assumed when turning depth into 3D surfaces; match the game if known",
+          "help": "Used for the surface guide and the camera matrices. Only matters with Surface guide = 1 and depth available.",
+          "unit": "°",
+          "group": "Inputs"
+        },
+        {
+          "name": "depth_ratio",
+          "type": "Float",
+          "def": 40,
+          "min": 2,
+          "max": 1000,
+          "label": "Scene depth ratio far/near",
+          "desc": "How much farther the far plane is than the near one when turning depth into 3D",
+          "help": "Shapes the surface guide and the camera matrix. Larger = deeper scene.",
+          "unit": "x",
+          "group": "Advanced"
+        },
+        {
+          "name": "sky_cutoff",
+          "type": "Float",
+          "def": 0.02,
+          "min": 0,
+          "max": 0.2,
+          "label": "Sky cutoff (inverse depth)",
+          "desc": "Depth values below this count as sky (flat surface facing the camera)",
+          "help": "Inverse depth: 0 = infinitely far, 1 = nearest. Raise it if the sky gets noisy surface directions.",
+          "group": "Advanced"
+        },
+        {
+          "name": "debug",
+          "type": "Int",
+          "def": 0,
+          "min": 0,
+          "max": 1,
+          "label": "Show surface guide",
+          "desc": "Show the surface-direction guide (from depth) instead of the DLSS result",
+          "help": "Skips DLSS entirely while on; needs the depth provider.",
+          "group": "Debug",
+          "choices": [
+            "Off",
+            "On"
+          ]
+        },
+        {
+          "name": "jitter_sign",
+          "type": "Float",
+          "def": 1,
+          "min": -1,
+          "max": 1,
+          "label": "Engine jitter sign for NGX (+1 / -1)",
+          "desc": "Sign of the game's camera jitter passed to DLSS (+1 or -1)",
+          "help": "Only matters in injector mode with engine jitter enabled. Any negative value means -1, otherwise +1.",
+          "group": "Advanced"
+        }
+      ]
+    },
+    {
+      "name": "refrakt_gtao",
+      "help": "High-quality ambient occlusion (a port of Intel's XeGTAO): soft shadowing in corners, creases and under objects, computed from the depth map. Use this or SSGI, not both.",
+      "stage": "Scene",
+      "native": true,
+      "shader": "",
+      "needs": [
+        "depth",
+        "hud_mask",
+        "scene_cut"
+      ],
+      "optionalNeeds": {
+        "motion": "use_motion"
+      },
+      "before": [
+        "fog_depth",
+        "dof",
+        "bloom",
+        "bloom_lite"
+      ],
+      "after": [
+        "ssao"
+      ],
+      "resolutionScale": 1.0,
+      "params": [
+        {
+          "name": "intensity",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0,
+          "max": 2,
+          "label": "Intensity",
+          "desc": "How dark the shading gets. 0 = off, 1 = normal, above 1 deepens it further.",
+          "help": "Up to 1 the AO blends in linearly; above 1 the AO is raised to that power, darkening shaded areas without turning them black.",
+          "group": "Strength"
+        },
+        {
+          "name": "radius",
+          "type": "Float",
+          "def": 0.35,
+          "min": 0.02,
+          "max": 5,
+          "label": "Radius (x nearest distance)",
+          "desc": "Size of the shaded area around objects. Higher = wider, softer shadows.",
+          "help": "Measured in 3D, in multiples of the distance to the nearest point in view, so the AO shrinks on screen with distance like real contact shadows. 0.2-0.5 looks natural; large values give big dark halos and cost a little more.",
+          "unit": "x",
+          "group": "Look"
+        },
+        {
+          "name": "min_radius_px",
+          "type": "Float",
+          "def": 6,
+          "min": 0,
+          "max": 64,
+          "label": "Minimum radius (px)",
+          "desc": "Smallest AO size on screen, so distant objects still get some shading.",
+          "help": "Far away the 3D radius would shrink below a pixel; this keeps at least this many output pixels (not scaled with resolution). 0 = pure 3D radius, so almost no AO in the distance.",
+          "unit": "px",
+          "group": "Advanced"
+        },
+        {
+          "name": "quality",
+          "type": "Int",
+          "def": 2,
+          "min": 0,
+          "max": 4,
+          "label": "Quality",
+          "desc": "Samples per pixel: low, medium, high, ultra or auto. Higher = smoother AO, more GPU time.",
+          "help": "Low 4, medium 8, high 18, ultra 54 samples per pixel; cost scales roughly with that (ultra is about 3x high). Auto picks high up to 1440p and medium above.",
+          "group": "Quality",
+          "choices": [
+            "Low",
+            "Medium",
+            "High",
+            "Ultra",
+            "Auto"
+          ]
+        },
+        {
+          "name": "resolution",
+          "type": "Int",
+          "def": 2,
+          "min": 0,
+          "max": 2,
+          "label": "Resolution",
+          "desc": "Compute AO at full or half resolution (auto: half above 1440p). Half is about 4x cheaper.",
+          "help": "0 full, 1 half, 2 auto. Half resolution is upscaled with depth awareness so edges stay clean, but fine contact shadows get softer. The performance governor can force half when the GPU is overloaded.",
+          "group": "Quality",
+          "choices": [
+            "Full",
+            "Half",
+            "Auto"
+          ]
+        },
+        {
+          "name": "denoise",
+          "type": "Int",
+          "def": 2,
+          "min": 0,
+          "max": 3,
+          "label": "Denoise passes",
+          "desc": "Blur passes that clean up AO noise (0-3). More = smoother but softer detail.",
+          "help": "Edge-aware blur at AO resolution; cheap. 0 shows the raw grain. 2 is a good balance; use 3 if you see noise without motion vectors.",
+          "group": "Advanced"
+        },
+        {
+          "name": "temporal",
+          "type": "Bool",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Temporal smoothing",
+          "desc": "Smooth AO over several frames (only works while motion vectors are running).",
+          "help": "Blends this frame's AO with earlier frames, moved along with the motion vectors, which removes most noise for little cost. Ignored when motion vectors are not running.",
+          "group": "Advanced"
+        },
+        {
+          "name": "history",
+          "type": "Int",
+          "def": 8,
+          "min": 1,
+          "max": 256,
+          "label": "History length with motion (frames)",
+          "desc": "How many past frames AO averages over. More = smoother but slower to react.",
+          "help": "Only with temporal smoothing and motion vectors. Long histories can leave faint trails behind moving objects; 4-16 is sensible, very high values are for still reference shots.",
+          "unit": "frames",
+          "group": "Advanced"
+        },
+        {
+          "name": "history_clamp",
+          "type": "Float",
+          "def": 1.5,
+          "min": 0,
+          "max": 8,
+          "label": "History clamp (sigmas of the current 3x3; 0 = off, reference renders)",
+          "desc": "Anti-ghosting strength: lower = fewer trails but more noise. 0 = off.",
+          "help": "Old AO is kept within this many standard deviations of the current 3x3 pixel neighbourhood. 1-2 suits gameplay; 0 disables the clamp, only useful for static reference renders.",
+          "group": "Advanced"
+        },
+        {
+          "name": "use_motion",
+          "type": "Bool",
+          "def": 0,
+          "min": 0,
+          "max": 1,
+          "label": "Start motion vectors",
+          "desc": "Start motion vectors just for AO so it can smooth over frames. Costs extra GPU time.",
+          "help": "Temporal smoothing needs motion vectors. If another effect already runs them, AO uses them anyway and this can stay off. Without motion, AO uses a fixed noise pattern plus the blur passes only.",
+          "group": "Inputs"
+        },
+        {
+          "name": "depth_smooth",
+          "type": "Float",
+          "def": -1,
+          "min": -1,
+          "max": 8,
+          "label": "Depth smoothing for normals/AO, px at 1080p (-1 auto: AI depth, engine depth)",
+          "desc": "Smooth the depth before AO to hide AI-depth bumps and banding. -1 = auto.",
+          "help": "Edge-preserving blur radius in pixels at 1080p (scaled with resolution). Auto: 2.5 for AI depth, 1.0 for engine depth; 0 = off. Too high rounds off real small details.",
+          "unit": "px",
+          "group": "Advanced"
+        },
+        {
+          "name": "multibounce",
+          "type": "Bool",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Coloured AO (multi-bounce)",
+          "desc": "Keeps bright and coloured surfaces lighter and tinted in shadow instead of flat grey.",
+          "help": "Approximates light bouncing inside creases using the pixel's own colour, so AO on white or saturated surfaces is lighter and keeps their hue. Off = classic neutral grey AO.",
+          "group": "Look"
+        },
+        {
+          "name": "falloff",
+          "type": "Float",
+          "def": 0.615,
+          "min": 0.05,
+          "max": 1,
+          "label": "Falloff range",
+          "desc": "How gently occlusion fades towards the edge of the radius. Higher = softer edge.",
+          "help": "Fraction of the radius over which a sample's influence fades to zero. Low values give a hard boundary and stronger mid-range AO.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Advanced"
+        },
+        {
+          "name": "power",
+          "type": "Float",
+          "def": 2.2,
+          "min": 0.5,
+          "max": 5,
+          "label": "Final power",
+          "desc": "Contrast of the AO. Higher = darker, punchier shadows; lower = lighter.",
+          "help": "The raw AO is raised to this power before blending. XeGTAO's default is 2.2.",
+          "group": "Advanced"
+        },
+        {
+          "name": "thin_occluders",
+          "type": "Float",
+          "def": 0,
+          "min": 0,
+          "max": 0.7,
+          "label": "Thin occluder compensation",
+          "desc": "Treat objects as thinner so poles, fences and leaves cast less AO behind them.",
+          "help": "Makes blockers far in front of the surface count less. 0 = every object is assumed solid; higher values reduce dark halos around thin things.",
+          "group": "Advanced"
+        },
+        {
+          "name": "fov",
+          "type": "Float",
+          "def": 70,
+          "min": 30,
+          "max": 120,
+          "label": "Assumed vertical FOV",
+          "desc": "Vertical field of view the depth is assumed to come from. Set it near the game's FOV.",
+          "help": "Used to rebuild 3D shape and surface angles, since there is no camera data. Rarely needs changing.",
+          "unit": "°",
+          "group": "Advanced"
+        },
+        {
+          "name": "depth_ratio",
+          "type": "Float",
+          "def": 40,
+          "min": 2,
+          "max": 1000,
+          "label": "Scene depth ratio",
+          "desc": "How deep the scene is assumed to be (farthest / nearest distance). Higher = deeper world.",
+          "help": "Turns relative depth into pseudo 3D distance; it sets how fast the radius shrinks with distance and where the distance limit falls. 40 suits most games.",
+          "unit": "x",
+          "group": "Advanced"
+        },
+        {
+          "name": "max_depth",
+          "type": "Float",
+          "def": 0.8,
+          "min": 0.05,
+          "max": 1,
+          "label": "AO distance limit",
+          "desc": "How far into the scene AO reaches. Lower = only nearby objects get AO.",
+          "help": "Fraction of the assumed scene depth; AO fades out between 70% and 100% of it.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Advanced"
+        },
+        {
+          "name": "sky_cutoff",
+          "type": "Float",
+          "def": 0.02,
+          "min": 0,
+          "max": 0.2,
+          "label": "Sky cutoff (inverse depth)",
+          "desc": "Pixels farther than this are treated as sky and get no AO.",
+          "help": "Threshold on inverse depth (0 = infinitely far, 1 = nearest). Raise it if the sky or horizon gets dark smudges.",
+          "group": "Advanced"
+        },
+        {
+          "name": "respect_hud",
+          "type": "Bool",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Skip HUD",
+          "desc": "Keep AO off the HUD, menus and crosshair (needs the HUD mask).",
+          "group": "Advanced"
+        },
+        {
+          "name": "confidence",
+          "type": "Float",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Fade on unsure depth",
+          "desc": "Fade AO where the AI depth estimate is unsure (silhouettes, wires, fences). 0 = never.",
+          "help": "Uses the AI depth's uncertainty map to avoid fake creases and halos. No effect with engine depth.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Advanced"
+        },
+        {
+          "name": "edge_guard",
+          "type": "Float",
+          "def": -1,
+          "min": -1,
+          "max": 1,
+          "label": "Halo guard",
+          "desc": "Prevents dark halos on the background around foreground objects. -1 = auto (full).",
+          "help": "Strength 0-1 of ignoring samples that jump far towards the camera (a silhouette), so the wall behind a character is not shaded by its outline. 0 = original XeGTAO behaviour.",
+          "group": "Advanced"
+        },
+        {
+          "name": "depth_noise",
+          "type": "Float",
+          "def": -1,
+          "min": -1,
+          "max": 0.2,
+          "label": "Ignore relief below this inverse-depth step (-1 auto: AI 0.005, engine 0)",
+          "desc": "Ignore depth bumps smaller than this so AI-depth noise does not speckle flat areas. -1 = auto.",
+          "help": "A step in inverse depth (0-1 range). Auto: 0.005 for AI depth, 0 for engine depth. Raise if far ground looks speckled or ringed; too high erases small real details.",
+          "group": "Advanced"
+        },
+        {
+          "name": "depth_kind",
+          "type": "Int",
+          "def": 0,
+          "min": 0,
+          "max": 2,
+          "label": "Depth kind",
+          "desc": "What the depth comes from: auto, AI estimate, or real game (engine) depth.",
+          "help": "0 auto (AI when the depth comes with an uncertainty map), 1 AI, 2 engine. Picks the automatic smoothing, noise and confidence defaults. Leave on auto.",
+          "group": "Advanced",
+          "choices": [
+            "Auto",
+            "AI estimate",
+            "Engine depth"
+          ]
+        },
+        {
+          "name": "debug",
+          "type": "Int",
+          "def": 0,
+          "min": 0,
+          "max": 1,
+          "label": "Debug view",
+          "desc": "Show only the AO as greyscale (1) instead of the shaded game image.",
+          "help": "Shows the final AO after intensity and fades; useful to judge noise and halos.",
+          "group": "Debug",
+          "choices": [
+            "Off",
+            "AO only"
+          ]
+        }
+      ],
+      "minScale": 0.5,
+      "importance": 35
+    },
+    {
+      "name": "refrakt_ssr",
+      "help": "Adds reflections of what is on screen to floors and other flat, smooth-looking surfaces. The game gives no material data, so refrakt guesses which surfaces are shiny from the depth and the image. Where no reflection can be found (off-screen, too rough), the surface keeps its own colour.",
+      "stage": "Scene",
+      "native": true,
+      "shader": "",
+      "needs": [
+        "depth",
+        "hud_mask",
+        "scene_cut"
+      ],
+      "optionalNeeds": {
+        "motion": "temporal"
+      },
+      "before": [
+        "fog_depth",
+        "dof",
+        "bloom",
+        "bloom_lite"
+      ],
+      "after": [
+        "refrakt_gtao",
+        "refrakt_ssgi",
+        "ssao"
+      ],
+      "resolutionScale": 1.0,
+      "params": [
+        {
+          "name": "strength",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0.0,
+          "max": 2.0,
+          "label": "Strength",
+          "desc": "Overall reflection amount; multiplies every surface's reflectivity. 2 gives a wet-floor look.",
+          "help": "Scales the floor and wall weights before Fresnel is applied; the result is capped at full reflection. At 0 no rays are traced, but the setup passes still run.",
+          "unit": "x",
+          "group": "Strength"
+        },
+        {
+          "name": "floor",
+          "type": "Float",
+          "def": 0.7,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Floors",
+          "desc": "How reflective floors and other flat, upward-facing surfaces are.",
+          "help": "Applies to surfaces whose estimated direction points up and that look flat in the depth. Textured or busy-looking floors get less (down to 30%). Ceilings never reflect.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Strength"
+        },
+        {
+          "name": "walls",
+          "type": "Float",
+          "def": 0.15,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Walls and other surfaces",
+          "desc": "How reflective flat non-floor surfaces are, only where they look very smooth.",
+          "help": "Weighted by smoothness squared, so only plain, low-detail flat areas (glass, polished panels) pick it up. Keep it low: high values make ordinary painted walls mirror-like. Ceilings are excluded.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Strength"
+        },
+        {
+          "name": "f0",
+          "type": "Float",
+          "def": 0.06,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Head-on reflectance (F0)",
+          "desc": "Reflection strength when looking straight at a surface; glancing views always reflect more.",
+          "help": "Schlick Fresnel: the reflection amount rises from this value head-on to full at grazing angles, then is multiplied by the surface reflectivity. 0.04-0.06 is physically typical and subtle; raise it (or Strength) for a stronger look at normal camera angles.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Advanced"
+        },
+        {
+          "name": "roughness_bias",
+          "type": "Float",
+          "def": 0.0,
+          "min": -0.5,
+          "max": 0.5,
+          "label": "Blurriness",
+          "desc": "Makes all reflections blurrier (+) or sharper (-).",
+          "help": "Added to the guessed roughness of every surface. Pushing roughness past the ray roughness cutoff stops reflections there entirely, so large positive values remove reflections from textured surfaces.",
+          "group": "Look"
+        },
+        {
+          "name": "roughness_min",
+          "type": "Float",
+          "def": 0.15,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Roughness, smoothest surfaces",
+          "desc": "Blurriness of the flattest, plainest surfaces. 0 is a perfect mirror.",
+          "help": "The guessed roughness is blended per pixel between this value (smooth, flat) and 'Roughness, textured surfaces' (detailed or curved).",
+          "group": "Advanced"
+        },
+        {
+          "name": "roughness_max",
+          "type": "Float",
+          "def": 0.4,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Roughness, textured surfaces",
+          "desc": "Blurriness of detailed or uneven-looking surfaces.",
+          "help": "If this value squared exceeds the ray roughness cutoff, textured surfaces get no rays and keep their own colour. With the defaults (0.4, cutoff 0.2) every reflective surface is traced.",
+          "group": "Advanced"
+        },
+        {
+          "name": "roughness_threshold",
+          "type": "Float",
+          "def": 0.2,
+          "min": 0.01,
+          "max": 1.0,
+          "label": "Ray roughness cutoff",
+          "desc": "Surfaces rougher than this get no reflection rays and keep their own colour; lower is cheaper.",
+          "help": "Compared against roughness squared: the default 0.2 traces surfaces with roughness up to about 0.45. Lowering it skips rough surfaces and saves GPU time; the denoiser uses the same cutoff.",
+          "group": "Advanced"
+        },
+        {
+          "name": "blend",
+          "type": "Int",
+          "def": 0.0,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Blend mode",
+          "desc": "0 replaces part of the surface with the reflection (natural); 1 adds it on top (brighter).",
+          "help": "Mix (0) is energy conserving: a reflective spot shows less of its own colour. Add (1) keeps the full surface colour and adds the reflection, which brightens the image and can wash it out.",
+          "group": "Advanced",
+          "choices": [
+            "Mix (natural)",
+            "Add (brighter)"
+          ]
+        },
+        {
+          "name": "resolution",
+          "type": "Int",
+          "def": 1.0,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Trace resolution",
+          "desc": "0 traces at full resolution, 1 at half (default). Full is sharper but costs about 4x.",
+          "help": "Half resolution is upsampled with depth and normal awareness, and fine surface detail is restored afterwards. Measured on an RTX 5060 Ti at 1080p: about 0.6 ms at half vs 2.3 ms at full. The performance governor forces half when it needs to save time.",
+          "group": "Quality",
+          "choices": [
+            "Full",
+            "Half"
+          ]
+        },
+        {
+          "name": "quality",
+          "type": "Int",
+          "def": 4.0,
+          "min": 0.0,
+          "max": 4.0,
+          "label": "Ray steps",
+          "desc": "Max steps per ray: 0=32, 1=48, 2=64, 3=128, 4=auto (64, or 48 above 1440p).",
+          "help": "More steps let rays find more distant reflections before giving up, at higher GPU cost (most noticeable at 128). Rays that run out of steps fall back to the surface's own colour.",
+          "group": "Quality",
+          "choices": [
+            "32 steps",
+            "48 steps",
+            "64 steps",
+            "128 steps",
+            "Auto"
+          ]
+        },
+        {
+          "name": "temporal",
+          "type": "Bool",
+          "def": 1.0,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Use motion vectors",
+          "desc": "Use the motion source to follow reflections across frames while the camera moves.",
+          "help": "When off (or when no motion source is available), the denoiser still blends frames over time but assumes nothing moves, so reflections may smear or lag during movement. Toggling it resets the history.",
+          "group": "Advanced"
+        },
+        {
+          "name": "temporal_stability",
+          "type": "Float",
+          "def": 0.7,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Temporal stability",
+          "desc": "How strongly past frames are kept: higher is calmer but can ghost when things move.",
+          "help": "Passed to the FidelityFX reflection denoiser as its history weight (it also guides how many new rays are traced). Lower values react faster with more flicker; 0.7 is the default.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Advanced"
+        },
+        {
+          "name": "thickness",
+          "type": "Float",
+          "def": -1.0,
+          "min": -1.0,
+          "max": 4.0,
+          "label": "Object thickness",
+          "desc": "How thick objects are assumed to be behind their visible surface; -1 picks automatically.",
+          "help": "In view units where 1 is the distance to the nearest thing on screen (not metres). Auto uses 0.4 for AI-estimated depth and 0.15 for real game depth. Too small lets rays pass behind objects (gaps); too large gives smeared, stretched reflections.",
+          "group": "Advanced"
+        },
+        {
+          "name": "normal_px",
+          "type": "Float",
+          "def": -1.0,
+          "min": -1.0,
+          "max": 8.0,
+          "label": "Normal sample distance",
+          "desc": "Pixel distance used to estimate surface direction from depth; -1 auto (AI depth 3, game depth 1).",
+          "help": "Measured in full-resolution pixels; values between 0 and 1 count as 1. Larger values give smoother, less noisy surface directions on AI depth but soften small shapes and edges.",
+          "unit": "px",
+          "group": "Advanced"
+        },
+        {
+          "name": "planar_tolerance",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0.1,
+          "max": 10.0,
+          "label": "Flatness tolerance",
+          "desc": "How flat a surface must look to reflect; higher lets slightly curved or noisy surfaces reflect.",
+          "help": "Scales the flatness test on the depth; with real game depth the test is twice as strict. Raise it if floors reflect only in patches; lower it if bumpy objects pick up reflections.",
+          "unit": "x",
+          "group": "Advanced"
+        },
+        {
+          "name": "confidence",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Fade on unsure depth",
+          "desc": "How much reflections fade where the AI depth estimate is unsure. Ignored with real game depth.",
+          "help": "Uses the depth estimator's uncertainty output (plus detected depth edges). At 0 uncertainty is ignored, but sharp depth edges still get no reflection. Has no effect when depth is treated as engine depth.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Inputs"
+        },
+        {
+          "name": "edge_guard",
+          "type": "Int",
+          "def": -1.0,
+          "min": -1.0,
+          "max": 1.0,
+          "label": "Silhouette guard",
+          "desc": "Do not reflect unsure object edges, to avoid halos. -1 auto (on for AI depth), 0 off, 1 on.",
+          "help": "AI depth is blurry around object outlines, and reflecting those produces halos; the guard leaves a slightly darker outline instead. Game depth has exact edges, so auto turns it off there.",
+          "group": "Inputs",
+          "choices": [
+            "Auto",
+            "Off",
+            "On"
+          ]
+        },
+        {
+          "name": "depth_kind",
+          "type": "Int",
+          "def": 0.0,
+          "min": 0.0,
+          "max": 2.0,
+          "label": "Depth source type",
+          "desc": "0 auto, 1 treat depth as AI-estimated, 2 treat it as real game depth.",
+          "help": "Auto treats depth as AI-estimated when the depth estimator's confidence output is present. Engine (2) disables the AI-specific safeguards (uncertainty fade, auto silhouette guard) and uses tighter thickness and flatness defaults.",
+          "group": "Inputs",
+          "choices": [
+            "Auto",
+            "AI estimate",
+            "Engine depth"
+          ]
+        },
+        {
+          "name": "depth_ratio",
+          "type": "Float",
+          "def": 0.0,
+          "min": 0.0,
+          "max": 200.0,
+          "label": "Scene depth range",
+          "desc": "Assumed far/near distance ratio of the scene; 0 uses 40. Higher stretches distances apart.",
+          "help": "Depth has no real scale, so refrakt assumes the farthest visible point is this many times farther away than the nearest. It changes the shape of the rebuilt 3D scene and where 'Max distance' cuts off. Values below 1.5 count as 1.5.",
+          "unit": "x",
+          "group": "Advanced"
+        },
+        {
+          "name": "fov",
+          "type": "Float",
+          "def": 70.0,
+          "min": 30.0,
+          "max": 120.0,
+          "label": "Assumed vertical FOV",
+          "desc": "Vertical field of view the reflections assume. Match the game's vertical FOV for correct angles.",
+          "help": "A post effect does not know the game camera, so it builds one from this value. Many games show horizontal FOV in their menus; 90 horizontal at 16:9 is about 59 vertical.",
+          "unit": "deg",
+          "group": "Inputs"
+        },
+        {
+          "name": "max_depth",
+          "type": "Float",
+          "def": 1.0,
+          "min": 0.05,
+          "max": 1.0,
+          "label": "Max distance",
+          "desc": "Only surfaces closer than this share of the scene depth reflect; 100% means no limit.",
+          "help": "Reflections fade out from 70% of this distance to the limit. Distance is measured on the assumed scene depth range, not in metres.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Advanced"
+        },
+        {
+          "name": "sky_cutoff",
+          "type": "Float",
+          "def": 0.02,
+          "min": 0.0,
+          "max": 0.2,
+          "label": "Sky cutoff",
+          "desc": "Depth below which a pixel counts as sky: it gets no reflection and is never reflected.",
+          "help": "On refrakt's inverse depth scale (1 nearest, 0 farthest). Raise it if distant sky or haze gets or shows up in reflections; lower it if far scenery is wrongly ignored.",
+          "group": "Advanced"
+        },
+        {
+          "name": "respect_hud",
+          "type": "Bool",
+          "def": 1.0,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Skip HUD",
+          "desc": "Keep the HUD out of reflections and do not draw reflections over it.",
+          "help": "Uses the HUD mask; without one this has no effect. The mask is learned over time, so a HUD element may be reflected briefly after it first appears.",
+          "group": "Inputs"
+        },
+        {
+          "name": "debug",
+          "type": "Int",
+          "def": 0.0,
+          "min": 0.0,
+          "max": 7.0,
+          "label": "Debug view",
+          "desc": "0 off, 1 reflection, 2 final amount, 3 reflectivity, 4 roughness, 5 normals, 6 hit confidence, 7 raw.",
+          "help": "Views replace the picture; sky shows black. 2 is what actually gets blended (reflectivity x Fresnel). 7 shows the reflection without the denoiser (noisy) and skips the denoiser's cost.",
+          "group": "Debug"
+        }
+      ],
+      "minScale": 0.5,
+      "importance": 30
+    },
+    {
+      "name": "refrakt_ssgi",
+      "help": "Ambient occlusion plus optional indirect light: shadows corners and creases and, with indirect light on, lets lit surfaces bleed coloured light onto their neighbours. Built for AI-estimated depth. Use this or GTAO, not both.",
+      "stage": "Scene",
+      "native": true,
+      "shader": "",
+      "needs": [
+        "depth",
+        "hud_mask",
+        "scene_cut"
+      ],
+      "optionalNeeds": {
+        "motion": "gi"
+      },
+      "before": [
+        "fog_depth",
+        "dof",
+        "bloom",
+        "bloom_lite"
+      ],
+      "after": [
+        "ssao"
+      ],
+      "resolutionScale": 1.0,
+      "params": [
+        {
+          "name": "intensity",
+          "type": "Float",
+          "def": 0.5,
+          "min": 0,
+          "max": 2,
+          "label": "AO intensity",
+          "desc": "How dark the AO shading gets. 0 = no AO, 1 = full, above 1 deepens it further.",
+          "help": "Only affects the AO darkening, not the indirect light. Above 1 the AO is raised to that power.",
+          "group": "Strength"
+        },
+        {
+          "name": "radius",
+          "type": "Float",
+          "def": 0.35,
+          "min": 0.02,
+          "max": 5,
+          "label": "Radius (x nearest distance)",
+          "desc": "Size of the shaded area around objects. Higher = wider, softer shadows.",
+          "help": "Measured in 3D, in multiples of the distance to the nearest point in view, then kept between the minimum and maximum on-screen sizes. 0.2-0.5 looks natural.",
+          "unit": "x",
+          "group": "Look"
+        },
+        {
+          "name": "min_radius_px",
+          "type": "Float",
+          "def": 4,
+          "min": 0,
+          "max": 64,
+          "label": "Minimum radius (px, full res)",
+          "desc": "Smallest AO size on screen, so distant objects still get some shading.",
+          "help": "Pixels at 1080p, scaled with your resolution so 4K looks the same. 0 = pure 3D radius (almost no AO far away).",
+          "unit": "px",
+          "group": "Advanced"
+        },
+        {
+          "name": "max_radius_px",
+          "type": "Float",
+          "def": 192,
+          "min": 16,
+          "max": 512,
+          "label": "Maximum radius (px, full res)",
+          "desc": "Largest AO size on screen, so objects right at the camera do not get huge halos.",
+          "help": "Pixels at 1080p, scaled with resolution. Larger values spread samples further, which is slower and noisier.",
+          "unit": "px",
+          "group": "Advanced"
+        },
+        {
+          "name": "quality",
+          "type": "Int",
+          "def": 4,
+          "min": 0,
+          "max": 4,
+          "label": "Quality",
+          "desc": "Samples per pixel: low, medium, high, ultra or auto. Higher = smoother, more GPU time.",
+          "help": "With motion vectors 8 / 12 / 24 / 48 samples per pixel, without 4 / 8 / 18 / 32. High and ultra also check which way light sources face (GI). Auto: high up to 1440p, medium above or with GI at full resolution.",
+          "group": "Quality",
+          "choices": [
+            "Low",
+            "Medium",
+            "High",
+            "Ultra",
+            "Auto"
+          ]
+        },
+        {
+          "name": "resolution",
+          "type": "Int",
+          "def": 2,
+          "min": 0,
+          "max": 2,
+          "label": "Resolution",
+          "desc": "Compute at full or half resolution. Half is about 4x cheaper but slightly softer.",
+          "help": "0 full, 1 half, 2 auto: half above 1080p, or from 1080p when GI is on. The result is upscaled with depth awareness. The performance governor can force half.",
+          "group": "Quality",
+          "choices": [
+            "Full",
+            "Half",
+            "Auto"
+          ]
+        },
+        {
+          "name": "gi",
+          "type": "Bool",
+          "def": 0,
+          "min": 0,
+          "max": 1,
+          "label": "Indirect light (GI)",
+          "desc": "Add bounced light: bright surfaces tint nearby ones. Starts motion vectors; about 2.5x the cost.",
+          "help": "Gathers light from the visible image in the same pass as the AO. Needs motion vectors for clean results (started automatically); without them it shows a warning and blurs harder.",
+          "group": "Strength"
+        },
+        {
+          "name": "gi_strength",
+          "type": "Float",
+          "def": 1,
+          "min": 0,
+          "max": 4,
+          "label": "GI strength",
+          "desc": "How bright the bounced light is. Only used when indirect light is on.",
+          "help": "Multiplier on the gathered light, applied before the GI brightness cap. 0.6 is subtle and realistic, 1 more cinematic.",
+          "unit": "x",
+          "group": "Strength"
+        },
+        {
+          "name": "gi_radius",
+          "type": "Float",
+          "def": 1.5,
+          "min": 0.5,
+          "max": 2,
+          "label": "GI radius (x radius)",
+          "desc": "How far bounced light reaches, relative to the AO radius.",
+          "help": "1 = same reach as the AO, 2 = twice as far (wider colour bleed, a bit more cost). Only with GI on.",
+          "unit": "x",
+          "group": "Advanced"
+        },
+        {
+          "name": "gi_albedo",
+          "type": "Float",
+          "def": 0.7,
+          "min": 0,
+          "max": 1,
+          "label": "GI surface colour",
+          "desc": "How much the receiving surface's own colour tints the bounced light. 0 = neutral grey.",
+          "help": "Surface colour is estimated from the image. At 0 every surface reflects as mid grey (no tint of its own); at 100% the estimate is used fully. Only with GI on.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Advanced"
+        },
+        {
+          "name": "gi_max",
+          "type": "Float",
+          "def": 0.5,
+          "min": 0,
+          "max": 2,
+          "label": "GI brightness cap",
+          "desc": "Limit on added light relative to the pixel's own brightness, so dark areas do not glow.",
+          "help": "Bounced light is capped at this fraction of the pixel's brightness. 0 effectively turns GI off; above 100% GI may outshine the surface. Only with GI on.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Advanced"
+        },
+        {
+          "name": "gi_bounce",
+          "type": "Float",
+          "def": 0,
+          "min": 0,
+          "max": 1,
+          "label": "GI second bounce",
+          "desc": "Feed last frame's bounce back in for a second bounce: fuller, brighter indirect light.",
+          "help": "Adds half of last frame's GI at each light source, times this value. Only works with GI on and temporal smoothing running; high values can build up and smear.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Advanced"
+        },
+        {
+          "name": "thickness",
+          "type": "Float",
+          "def": -1,
+          "min": -1,
+          "max": 4,
+          "label": "Object thickness",
+          "desc": "Assumed object thickness. Thin = light passes behind poles; 4 = everything solid. -1 = auto.",
+          "help": "In multiples of the radius. Auto: 0.5 for AI depth, 0.35 for engine depth. Thin values reduce dark halos behind thin objects; 4 treats everything as infinitely thick, like GTAO.",
+          "unit": "x",
+          "group": "Advanced"
+        },
+        {
+          "name": "falloff",
+          "type": "Float",
+          "def": 0.6,
+          "min": 0,
+          "max": 1,
+          "label": "Falloff range (relative to radius)",
+          "desc": "How gently shading and GI fade towards the edge of the radius. Higher = softer edge.",
+          "help": "Fraction of the radius over which a sample's influence fades out. 0 gives a hard cut-off at the radius.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Advanced"
+        },
+        {
+          "name": "power",
+          "type": "Float",
+          "def": 1,
+          "min": 0.5,
+          "max": 3,
+          "label": "AO curve power",
+          "desc": "Contrast of the AO. Higher = darker, punchier shadows; lower = lighter.",
+          "help": "The AO is raised to this power before blending. Does not affect GI.",
+          "group": "Advanced"
+        },
+        {
+          "name": "multibounce",
+          "type": "Bool",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Coloured AO (multi-bounce)",
+          "desc": "Keeps bright and coloured surfaces lighter and tinted in shadow instead of flat grey.",
+          "help": "Approximates light bouncing inside creases using the surface colour. Off = classic neutral grey AO.",
+          "group": "Advanced"
+        },
+        {
+          "name": "temporal",
+          "type": "Bool",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Temporal smoothing",
+          "desc": "Smooth AO and GI over several frames (only while motion vectors are running).",
+          "help": "With motion vectors, noise is averaged over frames for a much cleaner result. Without them the effect uses a fixed pattern and heavier blurring instead.",
+          "group": "Advanced"
+        },
+        {
+          "name": "history_ao",
+          "type": "Int",
+          "def": 8,
+          "min": 1,
+          "max": 32,
+          "label": "AO history frames",
+          "desc": "How many past frames AO averages over. More = smoother but slower to react.",
+          "help": "Only with temporal smoothing and motion vectors. Long histories can leave faint trails on moving objects.",
+          "unit": "frames",
+          "group": "Advanced"
+        },
+        {
+          "name": "history_gi",
+          "type": "Int",
+          "def": 24,
+          "min": 1,
+          "max": 64,
+          "label": "GI history frames",
+          "desc": "How many past frames GI averages over. More = smoother light, slower to react.",
+          "help": "GI is noisier than AO, so it needs a longer history. Only with GI, temporal smoothing and motion vectors.",
+          "unit": "frames",
+          "group": "Advanced"
+        },
+        {
+          "name": "denoise",
+          "type": "Int",
+          "def": 2,
+          "min": 0,
+          "max": 3,
+          "label": "Denoise passes",
+          "desc": "Blur passes that clean up noise (0-3). More = smoother but softer detail.",
+          "help": "Edge-aware blur. With temporal smoothing running and GI off, AO only ever gets 1 pass; with GI and no motion vectors at least 3 passes always run.",
+          "group": "Advanced"
+        },
+        {
+          "name": "normal_smooth",
+          "type": "Float",
+          "def": -1,
+          "min": -1,
+          "max": 3,
+          "label": "Normal smoothing (px; -1 auto)",
+          "desc": "Smooth surface directions so AI-depth bumps do not cause blotchy shading. -1 = auto.",
+          "help": "Blur width in internal (AO-resolution) pixels. Auto: 1.5 for AI depth, 0.5 for engine depth. Higher hides blotches but softens small details.",
+          "unit": "px",
+          "group": "Advanced"
+        },
+        {
+          "name": "depth_smooth",
+          "type": "Float",
+          "def": -1,
+          "min": -1,
+          "max": 8,
+          "label": "Depth smoothing for the march, px at 1080p (-1 auto: AI depth, engine depth)",
+          "desc": "Smooth the depth before tracing to hide AI-depth steps and banding. -1 = auto.",
+          "help": "Edge-preserving blur radius in pixels at 1080p, scaled with resolution. Auto: 2.5 for AI depth, 1.0 for engine depth; 0 = off.",
+          "unit": "px",
+          "group": "Advanced"
+        },
+        {
+          "name": "confidence",
+          "type": "Float",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Fade on unsure depth",
+          "desc": "Fade AO and GI where the AI depth estimate is unsure (silhouettes, wires). 0 = never.",
+          "help": "Uses the AI depth's uncertainty map (and depth edges) to avoid fake creases and halos. Ignored with engine depth.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Advanced"
+        },
+        {
+          "name": "occluder_confidence",
+          "type": "Float",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Distrust unsure samples",
+          "desc": "Unsure depth samples cast less shadow and light. 0 = trust every sample.",
+          "help": "Samples on uncertain AI depth are treated as thinner and, past a threshold, skipped, which removes halos around silhouettes. With Skip HUD on, the HUD also counts as unsure.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Advanced"
+        },
+        {
+          "name": "depth_ratio",
+          "type": "Float",
+          "def": 0,
+          "min": 0,
+          "max": 200,
+          "label": "Scene depth ratio",
+          "desc": "How deep the scene is assumed to be (farthest / nearest). 0 = auto from AI depth.",
+          "help": "Auto uses the AI depth model's scene-scale estimate (kept between 8 and 60, smoothed over frames), or 40 without one. Higher pushes the background further away.",
+          "unit": "x",
+          "group": "Advanced"
+        },
+        {
+          "name": "depth_kind",
+          "type": "Int",
+          "def": 0,
+          "min": 0,
+          "max": 2,
+          "label": "Depth kind",
+          "desc": "What the depth comes from: auto, AI estimate, or real game (engine) depth.",
+          "help": "0 auto (AI when the depth comes with an uncertainty map), 1 AI, 2 engine. Picks the automatic smoothing, thickness and confidence defaults. Leave on auto.",
+          "group": "Advanced",
+          "choices": [
+            "Auto",
+            "AI estimate",
+            "Engine depth"
+          ]
+        },
+        {
+          "name": "edge_guard",
+          "type": "Int",
+          "def": -1,
+          "min": -1,
+          "max": 1,
+          "label": "Halo guard",
+          "desc": "Prevents dark halos on the background around foreground objects. -1 = auto (on).",
+          "help": "Stops the search at a big jump towards the camera (a silhouette) and drops the shading gathered on that side. 0 = off, 1 = on.",
+          "group": "Advanced",
+          "choices": [
+            "Auto",
+            "Off",
+            "On"
+          ]
+        },
+        {
+          "name": "depth_noise",
+          "type": "Float",
+          "def": -1,
+          "min": -1,
+          "max": 0.2,
+          "label": "Ignore relief below this inverse-depth step (-1 auto: AI 0.005, engine 0)",
+          "desc": "Ignore depth bumps smaller than this so AI-depth noise does not speckle flat areas. -1 = auto.",
+          "help": "A step in inverse depth (0-1 range). Auto: 0.005 for AI depth, 0 for engine depth. Too high erases small real details.",
+          "group": "Advanced"
+        },
+        {
+          "name": "fov",
+          "type": "Float",
+          "def": 70,
+          "min": 30,
+          "max": 120,
+          "label": "Assumed vertical FOV",
+          "desc": "Vertical field of view the depth is assumed to come from. Set it near the game's FOV.",
+          "help": "Used to rebuild 3D shape from depth, since there is no camera data. Rarely needs changing.",
+          "unit": "°",
+          "group": "Advanced"
+        },
+        {
+          "name": "max_depth",
+          "type": "Float",
+          "def": 0.8,
+          "min": 0.05,
+          "max": 1,
+          "label": "Distance limit",
+          "desc": "How far into the scene AO and GI reach. Lower = only nearby objects are affected.",
+          "help": "Fraction of the assumed scene depth; the effect fades out between 70% and 100% of it.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Advanced"
+        },
+        {
+          "name": "sky_cutoff",
+          "type": "Float",
+          "def": 0.02,
+          "min": 0,
+          "max": 0.2,
+          "label": "Sky cutoff (inverse depth)",
+          "desc": "Pixels farther than this count as sky: no shading, and they neither block nor emit light.",
+          "help": "Threshold on inverse depth (0 = infinitely far, 1 = nearest). Raise it if the sky or horizon gets dark smudges.",
+          "group": "Advanced"
+        },
+        {
+          "name": "edge_fade",
+          "type": "Float",
+          "def": 0.05,
+          "min": 0,
+          "max": 0.2,
+          "label": "Screen-edge fade",
+          "desc": "Fade the effect near the screen borders, where AI depth tends to go wrong.",
+          "help": "Width of the fade as a fraction of the screen. Always fades GI and its light sources; on AI depth it fades the AO too. 0 = no fade.",
+          "unit": "%",
+          "scale": 100,
+          "group": "Advanced"
+        },
+        {
+          "name": "respect_hud",
+          "type": "Bool",
+          "def": 1,
+          "min": 0,
+          "max": 1,
+          "label": "Skip HUD",
+          "desc": "Keep the effect off the HUD, and stop the HUD casting shadows or light.",
+          "group": "Advanced"
+        },
+        {
+          "name": "debug",
+          "type": "Int",
+          "def": 0,
+          "min": 0,
+          "max": 10,
+          "label": "Debug (1 AO, 2 GI, 3 raw AO, 4 raw GI, 5 normals, 6 fade, 7 history, 8 albedo, 9/10 AO/GI no fades)",
+          "desc": "Debug views: 1 AO, 2 GI, 3/4 raw AO/GI, 5 normals, 6 fade, 7 history, 8 colour, 9/10 no fades.",
+          "help": "1 final AO, 2 added GI light, 3/4 AO/GI before smoothing and denoise, 5 surface normals, 6 confidence fade (red = faded), 7 history length (red = just reset), 8 estimated surface colour, 9/10 AO/GI without distance, HUD and confidence fades.",
+          "group": "Debug"
+        }
+      ]
+    }
+  ]
+}

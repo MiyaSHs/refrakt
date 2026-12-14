@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: MIT-0
+// Luma pyramid downsample. mode 0: RGB frame -> luma (level 0, half res),
+// mode 1: R16F level i-1 -> level i. Bilinear tap at the 2x2 block centre = box filter.
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uSrc;
+layout(set = 0, binding = 1, r16f) uniform writeonly image2D uDst;
+layout(push_constant) uniform PC { ivec2 dstSize; vec2 invDst; uint mode; } pc;
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(p, pc.dstSize))) return;
+  vec2 uv = (vec2(p) + 0.5) * pc.invDst;
+  vec4 c = textureLod(uSrc, uv, 0.0);
+  float l = pc.mode == 0u ? dot(clamp(c.rgb, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722)) : c.r;
+  imageStore(uDst, p, vec4(l, 0.0, 0.0, 1.0));
+}

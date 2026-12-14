@@ -1,0 +1,284 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: refrakt <refrakt@localhost>
+Date: Wed, 9 Dec 2026 13:14:37 -0300
+Subject: [PATCH] WaylandBackend: explicit sync (linux-drm-syncobj-v1) for our
+ buffers
+
+The Wayland backend attached its dmabufs with implicit sync only and
+counted a buffer as free on wl_buffer.release. NVIDIA has no implicit
+dma-buf sync, and when the host compositor scans a fullscreen buffer out
+directly (KWin), the buffer must stay untouched until the next flip has
+replaced it. With refrakt's forced composition, gamescope's output images
+showed heavy corruption in the lower part of the screen under KWin direct
+scanout on NVIDIA, and none when KWin composited.
+
+If the host offers wp_linux_drm_syncobj_manager_v1 (and
+wayland_explicit_sync is on, the default), every dmabuf a plane attaches
+gets:
+- an acquire point on a gamescope timeline, signalled on the CPU right
+  away: composites are waited for before Present and client buffers are
+  only presented once ready, so this adds no wait and no latency;
+- a release point on a per-buffer timeline. The buffer stays held
+  (CWaylandFb compositor ref) until that point signals, polled at the
+  start of each Present; wl_buffer.release is ignored for such buffers.
+Non-dmabuf buffers (single-pixel black backing) destroy the plane's
+syncobj surface, so they go back to implicit sync.
+
+With patch 0003, a still-held output image gets a spare swapped in
+instead of being overwritten. Disable with
+gamescope_wayland_explicit_sync=false.
+---
+ src/Backends/WaylandBackend.cpp | 137 ++++++++++++++++++++++++++++++++
+ 1 file changed, 137 insertions(+)
+
+diff --git a/src/Backends/WaylandBackend.cpp b/src/Backends/WaylandBackend.cpp
+index 9191521..e5a08c7 100644
+--- a/src/Backends/WaylandBackend.cpp
++++ b/src/Backends/WaylandBackend.cpp
+@@ -35,6 +35,7 @@
+ #include <primary-selection-unstable-v1-client-protocol.h>
+ #include <fractional-scale-v1-client-protocol.h>
+ #include <xdg-toplevel-icon-v1-client-protocol.h>
++#include <linux-drm-syncobj-v1-client-protocol.h>
+ #include "wlr_end.hpp"
+ 
+ #include "drm_include.h"
+@@ -122,6 +123,7 @@ namespace gamescope
+     gamescope::ConVar<bool> cv_wayland_mouse_warp_without_keyboard_focus( "wayland_mouse_warp_without_keyboard_focus", true, "Should we only forward mouse warps to the app when we have keyboard focus?" );
+     gamescope::ConVar<bool> cv_wayland_mouse_relmotion_without_keyboard_focus( "wayland_mouse_relmotion_without_keyboard_focus", false, "Should we only forward mouse relative motion to the app when we have keyboard focus?" );
+     gamescope::ConVar<bool> cv_wayland_use_modifiers( "wayland_use_modifiers", true, "Use DMA-BUF modifiers?" );
++    gamescope::ConVar<bool> cv_wayland_explicit_sync( "wayland_explicit_sync", true, "Use linux-drm-syncobj-v1 explicit sync for our buffers on the host compositor, if it supports it?" );
+ 
+     gamescope::ConVar<float> cv_wayland_hdr10_saturation_scale( "wayland_hdr10_saturation_scale", 1.0, "Saturation scale for HDR10 content by gamut expansion. 1.0 - 1.2 is a good range to play with." );
+ 
+@@ -145,6 +147,7 @@ namespace gamescope
+         std::shared_ptr<gamescope::BackendBlob> pHDRMetadata;
+         bool bOpaque;
+         uint32_t uFractionalScale;
++        CWaylandFb *pFb = nullptr; // Set for dmabuf buffers (explicit sync).
+     };
+ 
+     inline std::optional<WaylandPlaneState> ClipPlane( const WaylandPlaneState &state )
+@@ -295,6 +298,7 @@ namespace gamescope
+         wp_color_management_surface_feedback_v1 *m_pWPColorManagedSurfaceFeedback = nullptr;
+         wp_fractional_scale_v1 *m_pFractionalScale = nullptr;
+         wl_subsurface *m_pSubsurface = nullptr;
++        wp_linux_drm_syncobj_surface_v1 *m_pSyncobjSurface = nullptr;
+         libdecor_frame *m_pFrame = nullptr;
+         libdecor_window_state m_eWindowState = LIBDECOR_WINDOW_STATE_NONE;
+         std::vector<wl_output *> m_pOutputs;
+@@ -505,11 +509,22 @@ namespace gamescope
+         void Wayland_Buffer_Release( wl_buffer *pBuffer );
+         static const wl_buffer_listener s_BufferListener;
+ 
++        // Explicit sync: the host holds us until the release point set for its
++        // latest attach signals (wl_buffer.release is then ignored).
++        bool SetReleasePoint( wp_linux_drm_syncobj_surface_v1 *pSyncobjSurface );
++        // True (and released) once that release point has signalled.
++        bool PollReleasePoint();
++
+     private:
+         CWaylandBackend *m_pBackend = nullptr;
+         wl_buffer *m_pHostBuffer = nullptr;
+         wlr_buffer *m_pClientBuffer = nullptr;
+         bool m_bCompositorAcquired = false;
++
++        uint32_t m_uReleaseSyncobj = 0;
++        wp_linux_drm_syncobj_timeline_v1 *m_pReleaseTimeline = nullptr;
++        uint64_t m_ulReleasePoint = 0;
++        bool m_bReleasePointPending = false;
+     };
+     const wl_buffer_listener CWaylandFb::s_BufferListener =
+     {
+@@ -740,6 +755,18 @@ namespace gamescope
+         xdg_wm_base *GetXDGWMBase() const { return m_pXdgWmBase; }
+         wp_viewporter *GetViewporter() const { return m_pViewporter; }
+         wp_presentation *GetPresentation() const { return m_pPresentation; }
++
++        // linux-drm-syncobj-v1, or nullptr if unsupported/disabled.
++        wp_linux_drm_syncobj_manager_v1 *GetSyncobjManager() const
++        {
++            return cv_wayland_explicit_sync && m_pSyncobjManager && g_device.drmRenderFd() >= 0 ? m_pSyncobjManager : nullptr;
++        }
++        // Imports a new DRM timeline syncobj into the host compositor.
++        wp_linux_drm_syncobj_timeline_v1 *CreateSyncobjTimeline( uint32_t *puHandle );
++        // Sets an already-signalled acquire point (we only present finished buffers).
++        bool SetAcquirePoint( wp_linux_drm_syncobj_surface_v1 *pSyncobjSurface );
++        void AddPendingRelease( CWaylandFb *pFb ) { m_PendingReleaseFbs.push_back( pFb ); }
++        void PollPendingReleases();
+         frog_color_management_factory_v1 *GetFrogColorManagementFactory() const { return m_pFrogColorMgmtFactory; }
+         wp_color_manager_v1 *GetWPColorManager() const { return m_pWPColorManager; }
+         wp_image_description_v1 *GetWPImageDescription( GamescopeAppTextureColorspace eColorspace ) const { return m_pWPImageDescriptions[ (uint32_t)eColorspace ]; }
+@@ -828,6 +855,11 @@ namespace gamescope
+         OwningRc<CWaylandFb> m_pOwnedBlackFb;
+         OwningRc<CVulkanTexture> m_pBlackTexture;
+         wp_presentation *m_pPresentation = nullptr;
++        wp_linux_drm_syncobj_manager_v1 *m_pSyncobjManager = nullptr;
++        uint32_t m_uAcquireSyncobj = 0;
++        wp_linux_drm_syncobj_timeline_v1 *m_pAcquireTimeline = nullptr;
++        uint64_t m_ulAcquirePoint = 0;
++        std::vector<CWaylandFb *> m_PendingReleaseFbs;
+         frog_color_management_factory_v1 *m_pFrogColorMgmtFactory = nullptr;
+         wp_color_manager_v1 *m_pWPColorManager = nullptr;
+         wp_image_description_v1 *m_pWPImageDescriptions[ GamescopeAppTextureColorspace_Count ]{};
+@@ -972,6 +1004,38 @@ namespace gamescope
+         // I own the pHostBuffer.
+         wl_buffer_destroy( m_pHostBuffer );
+         m_pHostBuffer = nullptr;
++
++        if ( m_pReleaseTimeline )
++            wp_linux_drm_syncobj_timeline_v1_destroy( m_pReleaseTimeline );
++        if ( m_uReleaseSyncobj )
++            drmSyncobjDestroy( g_device.drmRenderFd(), m_uReleaseSyncobj );
++    }
++
++    bool CWaylandFb::SetReleasePoint( wp_linux_drm_syncobj_surface_v1 *pSyncobjSurface )
++    {
++        if ( !m_pReleaseTimeline && !( m_pReleaseTimeline = m_pBackend->CreateSyncobjTimeline( &m_uReleaseSyncobj ) ) )
++            return false;
++
++        OnCompositorAcquire(); // Also for a re-attach of the current state on configure.
++        m_ulReleasePoint++;
++        wp_linux_drm_syncobj_surface_v1_set_release_point( pSyncobjSurface, m_pReleaseTimeline, uint32_t( m_ulReleasePoint >> 32 ), uint32_t( m_ulReleasePoint ) );
++        if ( !m_bReleasePointPending )
++        {
++            m_bReleasePointPending = true;
++            m_pBackend->AddPendingRelease( this );
++        }
++        return true;
++    }
++
++    bool CWaylandFb::PollReleasePoint()
++    {
++        uint64_t ulSignalled = 0;
++        if ( drmSyncobjQuery( g_device.drmRenderFd(), &m_uReleaseSyncobj, &ulSignalled, 1u ) != 0 || ulSignalled < m_ulReleasePoint )
++            return false;
++
++        m_bReleasePointPending = false;
++        OnCompositorRelease(); // May destroy us.
++        return true;
+     }
+ 
+     void CWaylandFb::OnCompositorAcquire()
+@@ -1011,6 +1075,11 @@ namespace gamescope
+         if ( this == m_pBackend->GetBlackFb() )
+             return;
+ 
++        // With explicit sync the release point is authoritative: the host may send
++        // wl_buffer.release while it still scans the buffer out.
++        if ( m_pReleaseTimeline )
++            return;
++
+         OnCompositorRelease();
+     }
+ 
+@@ -1088,6 +1157,9 @@ namespace gamescope
+     {
+         UpdateFullscreenState();
+ 
++        // Before compositing: output images whose release point signalled are free again.
++        m_pBackend->PollPendingReleases();
++
+         bool bNeedsFullComposite = false;
+ 
+         if ( !m_bVisible )
+@@ -1395,6 +1467,8 @@ namespace gamescope
+ 
+         if ( m_pSubsurface )
+             wl_subsurface_destroy( m_pSubsurface );
++        if ( m_pSyncobjSurface )
++            wp_linux_drm_syncobj_surface_v1_destroy( m_pSyncobjSurface );
+         if ( m_pFractionalScale )
+             wp_fractional_scale_v1_destroy( m_pFractionalScale );
+         if ( m_pWPColorManagedSurface )
+@@ -1641,6 +1715,20 @@ namespace gamescope
+             m_bHasAttachedBuffer = true;
+ 
+             wl_surface_attach( m_pSurface, oState->pBuffer, 0, 0 );
++
++            // Explicit sync for our dmabufs, so the host keeps a buffer it scans out
++            // directly until its release point instead of relying on implicit sync.
++            wp_linux_drm_syncobj_manager_v1 *pSyncobjManager = oState->pFb ? m_pBackend->GetSyncobjManager() : nullptr;
++            if ( pSyncobjManager && !m_pSyncobjSurface )
++                m_pSyncobjSurface = wp_linux_drm_syncobj_manager_v1_get_surface( pSyncobjManager, m_pSurface );
++            if ( m_pSyncobjSurface &&
++                 ( !pSyncobjManager || !m_pBackend->SetAcquirePoint( m_pSyncobjSurface ) || !oState->pFb->SetReleasePoint( m_pSyncobjSurface ) ) )
++            {
++                // Not a dmabuf (or a failure): implicit sync again from this commit on.
++                wp_linux_drm_syncobj_surface_v1_destroy( m_pSyncobjSurface );
++                m_pSyncobjSurface = nullptr;
++            }
++
+             wl_surface_damage( m_pSurface, 0, 0, INT32_MAX, INT32_MAX );
+             wl_surface_set_opaque_region( m_pSurface, oState->bOpaque ? m_pBackend->GetFullRegion() : nullptr );
+             wl_surface_set_buffer_scale( m_pSurface, 1 );
+@@ -1724,6 +1812,7 @@ namespace gamescope
+                     .pHDRMetadata = pLayer->hdr_metadata_blob,
+                     .bOpaque     = pLayer->zpos == g_zposBase,
+                     .uFractionalScale = GetScale(),
++                    .pFb         = pWaylandFb,
+                 } ) );
+         }
+         else
+@@ -2255,6 +2344,50 @@ namespace gamescope
+     void CWaylandBackend::DirtyState( bool bForce, bool bForceModeset )
+     {
+     }
++    wp_linux_drm_syncobj_timeline_v1 *CWaylandBackend::CreateSyncobjTimeline( uint32_t *puHandle )
++    {
++        const int nRenderFd = g_device.drmRenderFd();
++        uint32_t uHandle = 0;
++        int nSyncobjFd = -1;
++        if ( drmSyncobjCreate( nRenderFd, 0, &uHandle ) != 0 )
++        {
++            xdg_log.errorf_errno( "drmSyncobjCreate failed" );
++            return nullptr;
++        }
++        if ( drmSyncobjHandleToFD( nRenderFd, uHandle, &nSyncobjFd ) != 0 )
++        {
++            xdg_log.errorf_errno( "drmSyncobjHandleToFD failed" );
++            drmSyncobjDestroy( nRenderFd, uHandle );
++            return nullptr;
++        }
++        wp_linux_drm_syncobj_timeline_v1 *pTimeline = wp_linux_drm_syncobj_manager_v1_import_timeline( m_pSyncobjManager, nSyncobjFd );
++        close( nSyncobjFd );
++        *puHandle = uHandle;
++        return pTimeline;
++    }
++
++    bool CWaylandBackend::SetAcquirePoint( wp_linux_drm_syncobj_surface_v1 *pSyncobjSurface )
++    {
++        if ( !m_pAcquireTimeline && !( m_pAcquireTimeline = CreateSyncobjTimeline( &m_uAcquireSyncobj ) ) )
++            return false;
++
++        // Composites are waited for before presenting and client buffers are only
++        // presented once ready, so the point is signalled right away.
++        uint64_t ulPoint = ++m_ulAcquirePoint;
++        if ( drmSyncobjTimelineSignal( g_device.drmRenderFd(), &m_uAcquireSyncobj, &ulPoint, 1u ) != 0 )
++        {
++            xdg_log.errorf_errno( "drmSyncobjTimelineSignal failed" );
++            return false;
++        }
++        wp_linux_drm_syncobj_surface_v1_set_acquire_point( pSyncobjSurface, m_pAcquireTimeline, uint32_t( ulPoint >> 32 ), uint32_t( ulPoint ) );
++        return true;
++    }
++
++    void CWaylandBackend::PollPendingReleases()
++    {
++        std::erase_if( m_PendingReleaseFbs, []( CWaylandFb *pFb ) { return pFb->PollReleasePoint(); } );
++    }
++
+     bool CWaylandBackend::PollState()
+     {
+         wl_display_flush( m_pDisplay );
+@@ -2604,6 +2737,10 @@ namespace gamescope
+         {
+             m_pPresentation = (wp_presentation *)wl_registry_bind( pRegistry, uName, &wp_presentation_interface, 1u );
+         }
++        else if ( !strcmp( pInterface, wp_linux_drm_syncobj_manager_v1_interface.name ) )
++        {
++            m_pSyncobjManager = (wp_linux_drm_syncobj_manager_v1 *)wl_registry_bind( pRegistry, uName, &wp_linux_drm_syncobj_manager_v1_interface, 1u );
++        }
+         else if ( !strcmp( pInterface, wl_output_interface.name ) )
+         {
+             wl_output *pOutput  = (wl_output *)wl_registry_bind( pRegistry, uName, &wl_output_interface, 4u );

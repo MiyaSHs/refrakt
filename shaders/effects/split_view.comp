@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: MIT-0
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "include/refrakt_common.glsl"
+
+// A/B compare. Always the last effect. Left of the divider = untouched input
+// (uSource), right = processed chain output.
+// p0 = divider position 0..1, p1 = line width px, p2 = swap sides (0/1),
+// p3 = line brightness.
+void main()
+{
+    ivec2 px; vec2 uv;
+    if (!rfx_coords(px, uv)) return;
+    vec2 sz = vec2(imageSize(uColor));
+    float splitX = clamp(pc.p[0], 0.0, 1.0) * sz.x;
+    float x = float(px.x) + 0.5;
+    bool left = x < splitX;
+    if (pc.p[2] > 0.5) left = !left;
+    vec4 c = imageLoad(uColor, px);
+    if (left) c.rgb = texture(uSource, uv).rgb;
+    float halfW = max(pc.p[1], 0.0) * 0.5;
+    if (halfW > 0.0 && abs(x - splitX) <= halfW)
+        c.rgb = rfx_from_display(vec3(clamp(pc.p[3], 0.0, 1.0)));
+    imageStore(uColor, px, c);
+}

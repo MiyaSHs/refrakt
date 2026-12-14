@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MIT-0
+// Hierarchical block matching for one pyramid level: candidate predictors
+// (zero, global motion, upsampled parent + neighbours), integer search around
+// the best predictor, parabola sub-pixel refinement. Output in level px,
+// direction cur -> ref (offset to add to a cur pixel to find it in ref).
+//
+// One 8x8 workgroup per 8x8 block (thread = pixel). The current block and the
+// reference search tile (sampled at the predictor's sub-pixel phase) live in
+// shared memory, so every SAD of the integer search reads shared memory only.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "motion_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uCur;      // linear, clamp
+layout(set = 0, binding = 1) uniform sampler2D uRef;      // linear, clamp
+layout(set = 0, binding = 2) uniform sampler2D uParent;   // RG16F flow of level+1 (nearest)
+layout(set = 0, binding = 3, rg16f) uniform writeonly image2D uOut;
+layout(std430, set = 0, binding = 4) readonly buffer GM { ivec2 center; vec2 gmL0; float sad[GM_MAX_CANDS]; } gm;
+layout(push_constant) uniform PC {
+  ivec2 size; ivec2 grid; ivec2 parentGrid;
+  int level; int radius; int hasParent; int block;   // block must be 8
+  float gmSign; float lambda;
+} pc;
+
+const int B = 8;
+const int MAXR = 4;
+const int MAXT = B + 2 * MAXR;          // search tile side
+const int NC = 7;                       // predictor candidates
+
+shared float sCur[B * B];
+shared float sTile[MAXT * MAXT];
+shared float sPart[NC][B * B];
+shared float sCost[(2 * MAXR + 1) * (2 * MAXR + 1)];
+shared vec2 sPred;
+
+void main() {
+  ivec2 b = ivec2(gl_WorkGroupID.xy);
+  ivec2 l = ivec2(gl_LocalInvocationID.xy);
+  int t = l.y * B + l.x;
+  ivec2 origin = b * B;
+  vec2 invSize = 1.0 / vec2(pc.size);
+
+  vec2 cands[NC];
+  int nc = 0;
+  cands[nc++] = vec2(0.0);
+  cands[nc++] = pc.gmSign * gm.gmL0 / float(1 << pc.level);
+  if (pc.hasParent != 0) {
+    ivec2 pb = min(b / 2, pc.parentGrid - 1);
+    ivec2 pmax = pc.parentGrid - 1;
+    cands[nc++] = 2.0 * texelFetch(uParent, pb, 0).rg;
+    cands[nc++] = 2.0 * texelFetch(uParent, clamp(pb + ivec2(1, 0), ivec2(0), pmax), 0).rg;
+    cands[nc++] = 2.0 * texelFetch(uParent, clamp(pb - ivec2(1, 0), ivec2(0), pmax), 0).rg;
+    cands[nc++] = 2.0 * texelFetch(uParent, clamp(pb + ivec2(0, 1), ivec2(0), pmax), 0).rg;
+    cands[nc++] = 2.0 * texelFetch(uParent, clamp(pb - ivec2(0, 1), ivec2(0), pmax), 0).rg;
+  }
+
+  // Predictor costs: per-pixel differences, tree-reduced in shared memory.
+  ivec2 p = min(origin + l, pc.size - 1);
+  float c = texelFetch(uCur, p, 0).r;
+  sCur[t] = c;
+  for (int i = 0; i < NC; ++i)
+    sPart[i][t] = i < nc ? abs(c - textureLod(uRef, (vec2(p) + 0.5 + cands[i]) * invSize, 0.0).r) : 0.0;
+  barrier();
+  for (int s = 32; s > 0; s >>= 1) {
+    if (t < s)
+      for (int i = 0; i < NC; ++i) sPart[i][t] += sPart[i][t + s];
+    barrier();
+  }
+  if (t == 0) {
+    vec2 pred = cands[0];
+    float predCost = 1e9;
+    for (int i = 0; i < nc; ++i) {
+      float cost = sPart[i][0] / float(B * B) +
+                   pc.lambda * (abs(cands[i].x) + abs(cands[i].y)) * 0.001;
+      if (cost < predCost) { predCost = cost; pred = cands[i]; }
+    }
+    sPred = pred;
+  }
+  barrier();
+  vec2 pred = sPred;
+
+  // Reference tile at the predictor's phase: tile(i,j) = ref(origin + (i,j) - r + pred).
+  int r = min(pc.radius, MAXR);
+  int T = B + 2 * r;
+  for (int i = t; i < T * T; i += B * B) {
+    vec2 q = vec2(origin + ivec2(i % T, i / T) - r) + 0.5 + pred;
+    sTile[i] = textureLod(uRef, q * invSize, 0.0).r;
+  }
+  barrier();
+
+  // Integer search: one candidate offset per thread (two passes for r = 4).
+  int n = 2 * r + 1;
+  for (int k = t; k < n * n; k += B * B) {
+    int dx = k % n, dy = k / n;   // tile offset of the block's top-left
+    float s = 0.0;
+    for (int y = 0; y < B; ++y)
+      for (int x = 0; x < B; ++x)
+        s += abs(sCur[y * B + x] - sTile[(y + dy) * T + x + dx]);
+    sCost[k] = s / float(B * B);
+  }
+  barrier();
+
+  if (t == 0 && all(lessThan(b, pc.grid))) {
+    int best = r * n + r;
+    for (int k = 0; k < n * n; ++k)
+      if (sCost[k] < sCost[best]) best = k;
+    int bx = best % n - r, by = best / n - r;
+    vec2 sub = vec2(0.0);
+    if (bx > -r && bx < r)
+      sub.x = parabolaOffset(sCost[best - 1], sCost[best], sCost[best + 1]);
+    if (by > -r && by < r)
+      sub.y = parabolaOffset(sCost[best - n], sCost[best], sCost[best + n]);
+    imageStore(uOut, b, vec4(pred + vec2(bx, by) + sub, 0.0, 0.0));
+  }
+}

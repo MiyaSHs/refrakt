@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: MIT-0
+// Injector pre-UI grab: HUD split (mode 0) and composite (mode 1), working space.
+// F = final frame (with HUD), S = pre-UI snapshot (scene only). With
+// F = a*H + (1-a)*S per pixel (H, a unknown), the effects run on S and the
+// composite is F + (1-a) * (fx(S) - S): exact where a is exact, F itself under
+// opaque HUD (a = 1), fx(S) where there is no HUD (a = 0). a is estimated as the
+// smallest alpha that explains F with H in [0, 1] (exact for opaque white/black
+// text), kept as a running max while the HUD stays (lower bounds of different
+// scene colours converge to the true alpha of static HUD) and dropped at once
+// where F == S again. Mirrors inj_logic preUiAlphaMin.
+// mode 0: uIn = F (copy_in), uPre = S -> uFinal = F, uAlpha = a, counts pixels with
+//         a > kCount (HUD share, frame validation); use: uIn = S (clean source and
+//         history), else uColor = F (copy_in of S overwrote it).
+// mode 1: uColor = fx(S) -> composite.
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba16f) uniform image2D uIn;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D uPre;
+layout(set = 0, binding = 2, rgba16f) uniform image2D uFinal;
+layout(set = 0, binding = 3, rgba16f) uniform image2D uAlpha;
+layout(set = 0, binding = 4, rgba16f) uniform image2D uColor;
+layout(set = 0, binding = 5, std430) buffer Count { uint n[]; } cnt;
+layout(push_constant) uniform PC {
+  uint mode; uint use; uint slot; float eps;
+  uint lutBase;  // uint index of the tone-LUT region in cnt.n
+  uint it;       // mode 2/3: fit iteration (0 all pixels, 1 inliers of fit 0)
+  uint lutOn;    // modes 0/2(it 1): map S through the fitted LUT
+  uint pad;
+} pc;
+
+// Global tone fit: engines often grade/tonemap the whole frame between the scene
+// and the UI (Source: HDR tonemap scale + colour correction after the last depth
+// draw). A per-channel 256-bin LUT S -> F is fitted every frame (mean of F per S
+// level on a 1/9 subsample, then again on the inliers of that fit, so the HUD
+// does not bias it) and S' = LUT(S) is the clean scene. Identity when nothing
+// sits in between. Layout from lutBase (uints): acc[it 2][ch 3][bin 256][sum, n],
+// then lut float[ch 3][bin 256].
+const uint kAcc = 2u * 3u * 256u * 2u;
+const uint kStride = 3u;  // subsample step of the fit
+const float kInlier = 12.0 / 255.0;
+
+const float kCount = 0.03;  // a above this counts as HUD (dither and codec noise stay below)
+const float kDecay = 0.05;  // per frame, running max of the alpha lower bound
+const float kAlphaGain = 4.0;  // composite only (see mode 1)
+
+shared uint sN;
+
+float lutAt(uint c, float x) {
+  float v = clamp(x, 0.0, 1.0) * 255.0;
+  uint i0 = min(uint(v), 254u);
+  float t = v - float(i0);
+  uint b = pc.lutBase + kAcc + c * 256u;
+  return mix(uintBitsToFloat(cnt.n[b + i0]), uintBitsToFloat(cnt.n[b + i0 + 1u]), t);
+}
+
+vec3 tone(vec3 s) {
+  if (pc.lutOn == 0u) return s;
+  return vec3(lutAt(0u, s.r), lutAt(1u, s.g), lutAt(2u, s.b));
+}
+
+float alphaMin(vec3 f, vec3 s) {
+  float a = 0.0;
+  for (int c = 0; c < 3; ++c) {
+    float d = f[c] - s[c];
+    if (abs(d) <= pc.eps) continue;
+    float room = d > 0.0 ? 1.0 - s[c] : s[c];
+    a = max(a, room > 1e-4 ? min(abs(d) / room, 1.0) : 1.0);
+  }
+  return a;
+}
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  bool inside = all(lessThan(p, imageSize(uColor)));
+  if (pc.mode == 1u) {
+    if (!inside) return;
+    vec4 c = imageLoad(uColor, p);
+    vec3 f = imageLoad(uFinal, p).rgb;
+    vec3 s = imageLoad(uIn, p).rgb;
+    // a is only a lower bound: an opaque menu whose colour is close to the scene behind it gets a
+    // small a and the effect would show through it. Composite with a gained bound, so any pixel the
+    // UI clearly touched stays the game's own (HUD untouched; translucent panels keep the
+    // unprocessed scene behind them rather than a ghost of the processed one).
+    float a = min(imageLoad(uAlpha, p).r * kAlphaGain, 1.0);
+    imageStore(uColor, p, vec4(f + (1.0 - a) * (c.rgb - s), c.a));
+    return;
+  }
+  if (pc.mode == 2u) {  // accumulate the fit (dispatched over size / kStride)
+    ivec2 q = p * int(kStride) + ivec2(1);
+    if (!all(lessThan(q, imageSize(uColor)))) return;
+    vec3 f = imageLoad(uIn, q).rgb;
+    vec3 s = imageLoad(uPre, q).rgb;
+    if (pc.it == 1u && any(greaterThan(abs(f - tone(s)), vec3(kInlier)))) return;
+    for (uint c = 0u; c < 3u; ++c) {
+      uint bin = uint(clamp(s[c], 0.0, 1.0) * 255.0 + 0.5);
+      uint i = pc.lutBase + ((pc.it * 3u + c) * 256u + bin) * 2u;
+      atomicAdd(cnt.n[i], uint(clamp(f[c], 0.0, 1.0) * 1023.0 + 0.5));
+      atomicAdd(cnt.n[i + 1u], 1u);
+    }
+    return;
+  }
+  if (pc.mode == 3u) {  // finalize: 768 threads, mean per bin, gaps interpolated
+    uint idx = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
+    if (idx >= 768u) return;
+    uint c = idx / 256u, b = idx % 256u;
+    uint a0 = pc.lutBase + (pc.it * 3u + c) * 256u * 2u;
+    const uint kMin = 3u;
+    float v;
+    if (cnt.n[a0 + b * 2u + 1u] >= kMin) {
+      v = float(cnt.n[a0 + b * 2u]) / (1023.0 * float(cnt.n[a0 + b * 2u + 1u]));
+    } else {
+      int l = int(b) - 1, r = int(b) + 1;
+      while (l >= 0 && cnt.n[a0 + uint(l) * 2u + 1u] < kMin) --l;
+      while (r < 256 && cnt.n[a0 + uint(r) * 2u + 1u] < kMin) ++r;
+      float x = float(b) / 255.0;
+      float vl = l >= 0 ? float(cnt.n[a0 + uint(l) * 2u]) / (1023.0 * float(cnt.n[a0 + uint(l) * 2u + 1u])) : 0.0;
+      float vr = r < 256 ? float(cnt.n[a0 + uint(r) * 2u]) / (1023.0 * float(cnt.n[a0 + uint(r) * 2u + 1u])) : 0.0;
+      if (l >= 0 && r < 256) v = mix(vl, vr, float(int(b) - l) / float(r - l));
+      else if (l >= 0) v = vl + (x - float(l) / 255.0);
+      else if (r < 256) v = vr + (x - float(r) / 255.0);
+      else v = x;
+    }
+    cnt.n[pc.lutBase + kAcc + idx] = floatBitsToUint(clamp(v, 0.0, 1.0));
+    return;
+  }
+  if (gl_LocalInvocationIndex == 0u) sN = 0u;
+  barrier();
+  if (inside) {
+    vec4 f = imageLoad(uIn, p);
+    vec4 s = imageLoad(uPre, p);
+    s.rgb = tone(s.rgb);
+    float a = alphaMin(f.rgb, s.rgb);
+    float prev = imageLoad(uAlpha, p).r;
+    float st = a == 0.0 ? 0.0 : max(a, prev - kDecay);
+    imageStore(uAlpha, p, vec4(st));
+    imageStore(uFinal, p, f);
+    if (a > kCount) atomicAdd(sN, 1u);
+    if (pc.use != 0u) imageStore(uIn, p, vec4(s.rgb, f.a));
+    else imageStore(uColor, p, f);
+  }
+  barrier();
+  if (gl_LocalInvocationIndex == 0u && sN != 0u) atomicAdd(cnt.n[pc.slot * 4u], sN);
+}

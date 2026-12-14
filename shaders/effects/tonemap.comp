@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: MIT-0
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "include/refrakt_common.glsl"
+
+// Filmic re-tonemap of the frame. SDR: maps to 0..1 display. HDR (linear scRGB):
+// the curve maps scene light to 0..rfx_peak() (paper white-relative), so the
+// result fits the display's peak instead of being clipped to SDR.
+// p0 exposure (EV), p1 mode (0 = ACES fit, 1 = AgX-like), p2 white scale
+// (how far the input range is stretched into the curve), p3 strength (mix),
+// p4 AgX-like contrast. SDR: the toe is faded out below mid grey (shadows
+// kept, see main()).
+vec3 aces_fit(vec3 x)
+{
+    // Rational fit of the ACES RRT+ODT (public-domain coefficients).
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+// Own AgX-like curve: mild inset towards achromatic, log2 encode, logistic
+// sigmoid, outset. Output is roughly display encoded.
+const float AGX_MIN_EV = -10.0;
+const float AGX_MAX_EV = 6.5;
+float agx_sigmoid(float x, float k)
+{
+    // logistic through 0..1 normalised to hit exactly 0 and 1 at the ends
+    float a = 1.0 / (1.0 + exp(-k * (0.0 - 0.6)));
+    float b = 1.0 / (1.0 + exp(-k * (1.0 - 0.6)));
+    float y = 1.0 / (1.0 + exp(-k * (x - 0.6)));
+    return (y - a) / (b - a);
+}
+vec3 agx_like(vec3 lin, float k)
+{
+    float l = rfx_luma(lin);
+    vec3 inset = mix(lin, vec3(l), 0.12);
+    vec3 e = (log2(max(inset, vec3(1e-6))) - AGX_MIN_EV) / (AGX_MAX_EV - AGX_MIN_EV);
+    e = clamp(e, 0.0, 1.0);
+    vec3 y = vec3(agx_sigmoid(e.r, k), agx_sigmoid(e.g, k), agx_sigmoid(e.b, k));
+    float ly = rfx_luma(y);
+    return clamp(mix(vec3(ly), y, 1.08), 0.0, 1.0);    // outset: restore some chroma
+}
+
+void main()
+{
+    ivec2 px; vec2 uv;
+    if (!rfx_coords(px, uv)) return;
+    vec4 src = imageLoad(uColor, px);
+    // Linear, 1 = paper white. HDR: normalise by the peak so the curve's
+    // 0..1 output spans 0..peak.
+    float peak = rfx_peak();
+    vec3 lin = rfx_to_linear(src.rgb) * exp2(pc.p[0]) / peak;
+    float w = max(pc.p[2], 0.05);
+    vec3 y;  // linear 0..1 (of peak)
+    if (pc.p[1] < 0.5) {
+        // The fit is steep at the bottom: at the default white scale 1.5 an
+        // unscaled input lifted mid grey 0.18 -> 0.46 (washed-out SDR frames).
+        // w / 3 keeps 0.18 ~ 0.18 at the default; larger w still brightens.
+        float wa = w / 3.0;
+        y = aces_fit(lin * wa) / aces_fit(vec3(wa));
+    } else {
+        float k = max(pc.p[4], 1.0);
+        y = rfx_srgb_to_linear(agx_like(lin * w, k) / agx_like(vec3(w), k).r);
+    }
+    y = clamp(y, 0.0, 1.0);
+    if (!rfx_is_hdr()) {
+        // SDR input is already tonemapped by the game: both curves have a
+        // scene-referred toe that crushed it (sRGB 0.1 -> 0.03, 0.2 -> 0.12).
+        // Keep the shadows and fade the curve in towards mid grey, so the
+        // effect is a highlight shoulder + mild mid contrast.
+        vec3 x = clamp(lin, 0.0, 1.0);
+        y = mix(x, y, smoothstep(0.0, 0.18, x));
+    }
+    vec3 outc = rfx_from_linear(y * peak);
+    outc = mix(src.rgb, outc, clamp(pc.p[3], 0.0, 1.0));
+    rfx_store(px, outc, src.a);
+}

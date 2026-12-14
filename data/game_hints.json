@@ -1,0 +1,365 @@
+{
+  "_comment": [
+    "Licence: MIT-0 (see REUSE.toml). refrakt per-game effect hints.",
+    "games: keyed by Steam AppID; 'exe' = executable basenames without .exe (lower case, the profile-id rule) for the fallback.",
+    "features: false = the game has none; {has, off, note, unverified}: has true/false/null (null = unknown);",
+    "off = where to turn it off in game (string), false = it can't be turned off, null/missing = unknown.",
+    "A game's missing features come from its engine entry. 'unverified': true on a game marks all of its own features unverified.",
+    "recommend: per-effect overrides {rec: on|off|off_unless, reason}. Everything else is derived from features (feature_effects).",
+    "Hints only inform: refrakt never changes settings from them on its own (the panel's 'Recommended for this game' click does).",
+    "upscale (game or engine): Overlay-mode upscaling hint for refrakt run {filter: fsr|sgsr|nis|linear, render_scale (optional), reason}; used only when the upscaler is auto, the user's own settings win (docs/upscale.md).",
+    "no_dlss_override (game only): true = refrakt run/inject/play don't force the latest DLSS presets (DXVK_NVAPI_DRS_*, docs/latency-results.md) for a game known to break with them."
+  ],
+  "version": 1,
+  "feature_titles": {
+    "ssr": "screen-space reflections (SSR)",
+    "ao": "ambient occlusion (SSAO/HBAO/RTAO)",
+    "gi": "global illumination (GI / ray tracing)",
+    "aa": "temporal anti-aliasing / upscaler (TAA/DLSS/FSR)",
+    "dof": "depth of field",
+    "motion_blur": "motion blur",
+    "bloom": "bloom",
+    "film_grain": "film grain",
+    "chromatic_aberration": "chromatic aberration",
+    "vignette": "vignette",
+    "sharpening": "sharpening",
+    "hdr": "HDR output"
+  },
+  "feature_effects": {
+    "ssr": ["refrakt_ssr"],
+    "ao": ["ssao", "refrakt_gtao", "refrakt_ssgi"],
+    "gi": ["refrakt_ssgi"],
+    "aa": ["taa", "accumulate", "dlss_dlaa"],
+    "dof": ["dof"],
+    "bloom": ["bloom", "bloom_lite"],
+    "film_grain": ["film_grain"],
+    "chromatic_aberration": ["chromatic_aberration"],
+    "vignette": ["vignette"],
+    "sharpening": ["sharpen"]
+  },
+  "mild_features": ["bloom", "sharpening"],
+
+  "engines": {
+    "source1": {
+      "name": "Source 1",
+      "exe": ["hl2", "hl2_linux", "hl2_win64", "hl2.sh"],
+      "features": {
+        "ssr": {"has": false, "note": "cubemaps and planar water reflections only"},
+        "ao": false,
+        "gi": {"has": false, "note": "baked lightmaps"},
+        "aa": {"has": false, "note": "MSAA only, no temporal AA"},
+        "dof": false,
+        "motion_blur": {"has": true, "off": "Options > Video > Advanced > Motion Blur: Disabled", "note": "Orange Box branch and later"},
+        "bloom": {"has": true, "off": "Options > Video > Advanced > High Dynamic Range: None", "note": "only on maps built with HDR"},
+        "film_grain": false,
+        "chromatic_aberration": false,
+        "vignette": false,
+        "sharpening": false,
+        "hdr": false
+      }
+    },
+    "goldsrc": {
+      "name": "GoldSrc",
+      "features": {
+        "ssr": false, "ao": false, "gi": {"has": false, "note": "baked lightmaps"},
+        "aa": {"has": false, "note": "no temporal AA"}, "dof": false, "motion_blur": false,
+        "film_grain": false, "chromatic_aberration": false, "vignette": false, "sharpening": false, "hdr": false
+      }
+    },
+    "ue3": {
+      "name": "Unreal Engine 3",
+      "features": {
+        "ssr": false,
+        "gi": {"has": false, "note": "baked lightmaps (Lightmass)"},
+        "aa": {"has": false, "note": "FXAA/MLAA/MSAA, no temporal AA", "unverified": true},
+        "ao": {"has": null, "note": "SSAO exists in the engine; per game"},
+        "dof": {"has": true, "off": "Engine ini: DepthOfField=False", "unverified": true},
+        "motion_blur": {"has": true, "off": "Engine ini: MotionBlur=False", "unverified": true},
+        "bloom": {"has": true, "off": "Engine ini: Bloom=False", "unverified": true},
+        "hdr": false
+      }
+    },
+    "ue4": {
+      "name": "Unreal Engine 4",
+      "config": "Engine.ini [SystemSettings]; Proton: steamapps/compatdata/<appid>/pfx/drive_c/users/steamuser/AppData/Local/<Project>/Saved/Config/WindowsNoEditor/Engine.ini",
+      "features": {
+        "ssr": {"has": true, "off": "Reflections/Effects quality Low if the game has it, else Engine.ini r.SSR.Quality=0"},
+        "ao": {"has": true, "off": "an AO toggle if the game has one, else Engine.ini r.AmbientOcclusionLevels=0"},
+        "gi": {"has": false, "note": "baked lightmaps (LPV/RTGI only in a few games)", "unverified": true},
+        "aa": {"has": true, "off": "the game's anti-aliasing setting if offered, else Engine.ini r.DefaultFeature.AntiAliasing=0", "note": "TAA by default; DLSS/FSR in newer games"},
+        "dof": {"has": true, "off": "a depth-of-field toggle if the game has one, else Engine.ini r.DepthOfFieldQuality=0"},
+        "motion_blur": {"has": true, "off": "usually Settings > Graphics > Motion blur, else Engine.ini r.MotionBlurQuality=0"},
+        "bloom": {"has": true, "off": "Engine.ini r.BloomQuality=0"},
+        "film_grain": {"has": null, "note": "per game"},
+        "chromatic_aberration": {"has": null, "note": "per game (scene fringe)"},
+        "vignette": {"has": true, "off": "Engine.ini r.Tonemapper.Quality=0 (also removes film grain)", "note": "engine default vignette 0.4"},
+        "sharpening": {"has": null, "note": "per game"},
+        "hdr": {"has": null, "note": "per game"}
+      }
+    },
+    "ue5": {
+      "name": "Unreal Engine 5",
+      "config": "Engine.ini [SystemSettings]; Proton: steamapps/compatdata/<appid>/pfx/drive_c/users/steamuser/AppData/Local/<Project>/Saved/Config/Windows/Engine.ini",
+      "features": {
+        "ssr": {"has": true, "off": "Engine.ini r.ReflectionMethod=0 (1 = Lumen reflections, 2 = SSR)", "note": "Lumen reflections when GI quality is High or above"},
+        "ao": {"has": true, "off": "Engine.ini r.AmbientOcclusionLevels=0 (Lumen also adds short-range AO: r.Lumen.ScreenProbeGather.ShortRangeAO=0)"},
+        "gi": {"has": true, "off": "Global illumination quality Low if the game has it, else Engine.ini r.DynamicGlobalIlluminationMethod=0", "note": "Lumen, if the game uses it", "unverified": true},
+        "aa": {"has": true, "off": "the game's anti-aliasing / upscaler setting, else Engine.ini r.AntiAliasingMethod=0", "note": "TSR by default; DLSS/FSR/XeSS in many games"},
+        "dof": {"has": true, "off": "a depth-of-field toggle if the game has one, else Engine.ini r.DepthOfFieldQuality=0"},
+        "motion_blur": {"has": true, "off": "usually Settings > Graphics > Motion blur, else Engine.ini r.MotionBlurQuality=0"},
+        "bloom": {"has": true, "off": "Engine.ini r.BloomQuality=0"},
+        "film_grain": {"has": null, "note": "per game"},
+        "chromatic_aberration": {"has": null, "note": "per game (scene fringe)"},
+        "vignette": {"has": true, "off": "Engine.ini r.Tonemapper.Quality=0", "unverified": true},
+        "sharpening": {"has": null, "note": "per game"},
+        "hdr": {"has": null, "note": "per game"}
+      }
+    },
+    "unity": {
+      "name": "Unity",
+      "features": {
+        "ssr": {"has": null, "note": "per game (HDRP has SSR, built-in/URP pipelines usually don't)"},
+        "ao": {"has": null, "note": "per game"},
+        "gi": {"has": null, "note": "usually baked"},
+        "aa": {"has": null, "note": "per game (TAA, FXAA, SMAA or none)"},
+        "dof": {"has": null, "note": "per game"},
+        "motion_blur": {"has": null, "note": "per game"},
+        "bloom": {"has": true, "note": "most Unity games use the post-processing bloom", "unverified": true},
+        "film_grain": {"has": null}, "chromatic_aberration": {"has": null}, "vignette": {"has": null},
+        "sharpening": {"has": null}, "hdr": {"has": null}
+      }
+    },
+    "redengine4": {
+      "name": "REDengine 4",
+      "features": {
+        "ssr": {"has": true, "off": "Settings > Graphics > Screen Space Reflections Quality: Off"},
+        "ao": {"has": true, "off": "Settings > Graphics > Ambient Occlusion: Off"},
+        "gi": {"has": true, "off": "Settings > Graphics > Ray-Traced Lighting / Path Tracing: Off"},
+        "aa": {"has": true, "off": false, "note": "TAA cannot be switched off (DLSS/FSR/XeSS replace it)"},
+        "dof": {"has": true, "off": "Settings > Graphics > Depth of Field: Off"},
+        "motion_blur": {"has": true, "off": "Settings > Graphics > Motion Blur: Off"},
+        "bloom": {"has": true, "off": false},
+        "film_grain": {"has": true, "off": "Settings > Graphics > Film Grain: Off"},
+        "chromatic_aberration": {"has": true, "off": "Settings > Graphics > Chromatic Aberration: Off"},
+        "hdr": {"has": true, "off": "Settings > Video > HDR Mode: Off"}
+      }
+    },
+    "teardown": {
+      "name": "Teardown engine (voxel, ray-traced)",
+      "features": {
+        "ssr": {"has": true, "off": false, "note": "ray-traced voxel reflections are part of the renderer"},
+        "ao": {"has": true, "off": false, "note": "ray-traced voxel AO"},
+        "gi": {"has": true, "off": false, "note": "ray-traced voxel lighting"},
+        "aa": {"has": true, "off": false, "note": "temporal accumulation/denoise is part of the renderer", "unverified": true}
+      }
+    }
+  },
+
+  "games": {
+    "1091500": {
+      "name": "Cyberpunk 2077",
+      "engine": "redengine4",
+      "exe": ["cyberpunk2077"],
+      "features": {
+        "ssr": {"has": true, "off": "Settings > Graphics > Advanced > Screen Space Reflections Quality: Off", "note": "ray-traced reflections replace it when on"},
+        "ao": {"has": true, "off": "Settings > Graphics > Advanced > Ambient Occlusion: Off"},
+        "gi": {"has": true, "off": "Settings > Graphics > Ray Tracing > Ray-Traced Lighting: Off and Path Tracing: Off", "note": "raster mode still has the game's own probe GI", "unverified": true},
+        "aa": {"has": true, "off": false, "note": "TAA when no upscaler; DLSS/DLAA/FSR/XeSS under Resolution Scaling; no 'off' option"},
+        "dof": {"has": true, "off": "Settings > Graphics > Basic > Depth of Field: Off"},
+        "motion_blur": {"has": true, "off": "Settings > Graphics > Basic > Motion Blur: Off"},
+        "bloom": {"has": true, "off": false},
+        "film_grain": {"has": true, "off": "Settings > Graphics > Basic > Film Grain: Off"},
+        "chromatic_aberration": {"has": true, "off": "Settings > Graphics > Basic > Chromatic Aberration: Off"},
+        "vignette": {"has": true, "off": false, "note": "in some scenes and effects", "unverified": true},
+        "sharpening": {"has": true, "off": "Settings > Graphics > Resolution Scaling: Sharpness 0 / Contrast Adaptive Sharpening off", "unverified": true},
+        "hdr": {"has": true, "off": "Settings > Video > HDR Mode: Off"}
+      }
+    },
+    "1623730": {
+      "name": "Palworld",
+      "engine": "ue5",
+      "exe": ["palworld", "palworld-win64-shipping"],
+      "unverified": true,
+      "features": {
+        "aa": {"has": true, "off": "Options > Graphics > Anti-aliasing (TAA/TSR/FXAA/off) and Upscaling (DLSS/FSR/XeSS)"},
+        "motion_blur": {"has": true, "off": "Options > Graphics > Motion Blur: Off"},
+        "gi": {"has": null, "note": "Lumen use not confirmed"}
+      }
+    },
+    "1326470": {
+      "name": "Sons Of The Forest",
+      "engine": "unity",
+      "exe": ["sonsoftheforest"],
+      "unverified": true,
+      "features": {
+        "ssr": {"has": true, "off": "Options > Graphics > Screen Space Reflections: Off"},
+        "ao": {"has": true, "off": "Options > Graphics > Ambient Occlusion: Off"},
+        "aa": {"has": true, "off": "Options > Graphics > Anti-aliasing / Upscaling (DLSS/FSR)"},
+        "dof": {"has": true, "off": "Options > Graphics > Depth of Field"},
+        "motion_blur": {"has": true, "off": "Options > Graphics > Motion Blur: Off"},
+        "bloom": {"has": true, "off": null}
+      }
+    },
+    "4000": {
+      "name": "Garry's Mod",
+      "engine": "source1",
+      "exe": ["gmod", "garrysmod"],
+      "features": {
+        "dof": {"has": false, "note": "Spawn menu > Post Process has optional Bokeh/Super DOF, Bloom, Sharpen, Motion Blur, Toy Town (off by default; don't stack them with refrakt's)"},
+        "sharpening": {"has": false, "note": "optional Post Process > Sharpen (off by default)"}
+      }
+    },
+    "440": {
+      "name": "Team Fortress 2",
+      "engine": "source1",
+      "exe": ["tf_win64", "tf_linux64", "tf"],
+      "features": {},
+      "recommend": {
+        "dof": {"rec": "off", "reason": "competitive multiplayer: blurs distant targets"},
+        "refrakt_ssr": {"rec": "off", "reason": "stylised (painterly) art: screen-space reflections look out of place"}
+      }
+    },
+    "240": {
+      "name": "Counter-Strike: Source",
+      "engine": "source1",
+      "exe": ["cstrike_win64", "cstrike_linux64"],
+      "features": {},
+      "recommend": {
+        "dof": {"rec": "off", "reason": "competitive shooter: blurs distant targets"},
+        "film_grain": {"rec": "off", "reason": "competitive shooter: noise hides small targets"}
+      }
+    },
+    "220": {"name": "Half-Life 2", "engine": "source1", "features": {}},
+    "340": {"name": "Half-Life 2: Lost Coast", "engine": "source1",
+            "features": {"bloom": {"has": true, "off": "Options > Video > Advanced > High Dynamic Range: None", "note": "the HDR/bloom showcase map"}}},
+    "380": {"name": "Half-Life 2: Episode One", "engine": "source1", "features": {}},
+    "420": {"name": "Half-Life 2: Episode Two", "engine": "source1", "features": {}},
+    "550": {
+      "name": "Left 4 Dead 2",
+      "engine": "source1",
+      "exe": ["left4dead2"],
+      "features": {
+        "film_grain": {"has": true, "off": null, "note": "film-grain overlay (mat_grain_scale_override)", "unverified": true},
+        "vignette": {"has": null, "unverified": true}
+      }
+    },
+    "1583720": {"name": "Entropy : Zero 2", "engine": "source1", "features": {}},
+    "17520": {"name": "Synergy", "engine": "source1", "exe": ["synergy"], "features": {}},
+    "225840": {"name": "Sven Co-op", "engine": "goldsrc", "exe": ["svencoop"], "features": {}},
+    "223470": {
+      "name": "POSTAL 2",
+      "engine": null,
+      "engine_name": "Unreal Engine 2",
+      "exe": ["postal2"],
+      "features": {
+        "ssr": false, "ao": false, "gi": {"has": false, "note": "baked lighting"},
+        "aa": {"has": false, "note": "no temporal AA"}, "dof": false, "film_grain": false,
+        "chromatic_aberration": false, "sharpening": false, "hdr": false,
+        "bloom": {"has": null, "unverified": true}
+      }
+    },
+    "21090": {
+      "name": "F.E.A.R.",
+      "engine": null,
+      "engine_name": "LithTech Jupiter EX",
+      "exe": ["fear"],
+      "features": {
+        "ssr": false, "ao": false, "gi": {"has": false, "note": "no GI"},
+        "aa": {"has": false, "note": "MSAA only"}, "dof": false, "hdr": false,
+        "motion_blur": {"has": null, "note": "slow-motion blur effect is part of gameplay", "unverified": true},
+        "film_grain": {"has": null, "unverified": true}
+      }
+    },
+    "21110": {"name": "F.E.A.R.: Extraction Point", "same_as": "21090"},
+    "21120": {"name": "F.E.A.R.: Perseus Mandate", "same_as": "21090"},
+    "1167630": {
+      "name": "Teardown",
+      "engine": "teardown",
+      "exe": ["teardown"],
+      "unverified": true,
+      "features": {
+        "dof": {"has": true, "off": "Options > Graphics > Depth of field"},
+        "motion_blur": {"has": true, "off": "Options > Graphics > Motion blur"},
+        "bloom": {"has": true, "off": false}
+      }
+    },
+    "1118200": {
+      "name": "People Playground",
+      "engine": "unity",
+      "exe": ["people playground"],
+      "features": {"ssr": false, "ao": false, "gi": false, "dof": false},
+      "recommend": {
+        "refrakt_gtao": {"rec": "off", "reason": "2D side-view game: there is no scene depth to shade"},
+        "ssao": {"rec": "off", "reason": "2D side-view game: there is no scene depth to shade"},
+        "refrakt_ssgi": {"rec": "off", "reason": "2D side-view game: there is no scene depth to light"},
+        "refrakt_ssr": {"rec": "off", "reason": "2D side-view game: no floors to reflect in"},
+        "fog_depth": {"rec": "off", "reason": "2D side-view game: no distance to haze"},
+        "dof": {"rec": "off", "reason": "2D side-view game: no depth to focus on"}
+      }
+    },
+    "1384160": {
+      "name": "GUILTY GEAR -STRIVE-",
+      "engine": "ue4",
+      "unverified": true,
+      "upscale": {"filter": "fsr", "reason": "cel line art: SGSR draws a fine grid pattern and NIS halos on the lines; FSR 1 keeps them clean"},
+      "features": {"ssr": {"has": false}, "ao": {"has": false}, "dof": {"has": true, "off": false, "note": "used in cutscenes/supers"}},
+      "recommend": {
+        "refrakt_gtao": {"rec": "off", "reason": "cel-shaded art: contact shadows break the anime look"},
+        "ssao": {"rec": "off", "reason": "cel-shaded art: contact shadows break the anime look"},
+        "refrakt_ssgi": {"rec": "off", "reason": "cel-shaded art: bounced light breaks the flat shading"},
+        "refrakt_ssr": {"rec": "off", "reason": "cel-shaded art: reflections look out of place"},
+        "fog_depth": {"rec": "off", "reason": "fighting-game stage: haze washes out the backdrop art"}
+      }
+    },
+    "1164940": {"name": "Trepang2", "engine": "ue4", "exe": ["cppfps", "cppfps-win64-shipping"], "unverified": true,
+                "features": {"motion_blur": {"has": true, "off": "Settings > Graphics > Motion blur"},
+                             "aa": {"has": true, "off": "Settings > Graphics > Anti-aliasing / DLSS / FSR"},
+                             "film_grain": {"has": true, "off": "Settings > Graphics > Film grain"},
+                             "chromatic_aberration": {"has": true, "off": "Settings > Graphics > Chromatic aberration"}}},
+    "3533730": {"name": "Warhammer 40,000: Boltgun - Words of Vengeance", "engine": "ue4", "exe": ["boltgunwov", "boltgunwov-win64-shipping"], "unverified": true, "features": {},
+                "recommend": {"refrakt_ssr": {"rec": "off", "reason": "retro pixel/sprite art: reflections look out of place"}}},
+    "2642680": {"name": "Half Sword Demo", "engine": "ue5", "exe": ["halfswordue5", "halfswordue5-win64-shipping"], "unverified": true, "features": {}},
+    "3124540": {"name": "Far Far West", "engine": "ue5", "unverified": true, "features": {}},
+    "321360": {"name": "Primal Carnage: Extinction", "engine": "ue3", "unverified": true, "features": {}},
+    "1063660": {"name": "Bendy and the Dark Revival", "engine": "unity", "unverified": true, "features": {}},
+    "1129310": {"name": "Receiver 2", "engine": "unity", "exe": ["receiver2"], "unverified": true, "features": {}},
+    "1949740": {"name": "Banana Shooter", "engine": "unity", "unverified": true, "features": {}},
+    "1966720": {
+      "name": "Lethal Company",
+      "engine": "unity",
+      "exe": ["lethal company"],
+      "unverified": true,
+      "features": {"aa": {"has": false, "note": "renders at a low internal resolution on purpose"}},
+      "recommend": {
+        "sharpen": {"rec": "off", "reason": "deliberately low-resolution, pixelated look: sharpening only adds aliasing"},
+        "taa": {"rec": "off", "reason": "deliberately low-resolution look: TAA smears the pixel art"}
+      }
+    },
+    "2088840": {
+      "name": "Picayune Dreams",
+      "engine": null,
+      "engine_name": "GameMaker",
+      "exe": ["picayunedreams"],
+      "unverified": true,
+      "features": {"ssr": false, "ao": false, "gi": false, "dof": false, "aa": {"has": false}},
+      "recommend": {
+        "refrakt_gtao": {"rec": "off", "reason": "2D GameMaker game: no scene depth to shade", "unverified": true},
+        "ssao": {"rec": "off", "reason": "2D GameMaker game: no scene depth to shade", "unverified": true},
+        "refrakt_ssgi": {"rec": "off", "reason": "2D GameMaker game: no scene depth to light", "unverified": true},
+        "refrakt_ssr": {"rec": "off", "reason": "2D GameMaker game: no floors to reflect in", "unverified": true},
+        "fog_depth": {"rec": "off", "reason": "2D GameMaker game: no distance to haze", "unverified": true},
+        "dof": {"rec": "off", "reason": "2D GameMaker game: no depth to focus on", "unverified": true}
+      }
+    },
+    "285900": {"name": "Gang Beasts", "engine": "unity", "exe": ["gang beasts"], "unverified": true, "features": {}},
+    "2908480": {"name": "Gladio Mori Demo", "engine": "unity", "unverified": true, "features": {}},
+    "493520": {"name": "GTFO", "engine": "unity", "exe": ["gtfo"], "unverified": true,
+               "features": {"ao": {"has": true, "off": "Settings > Video > Ambient occlusion"},
+                            "motion_blur": {"has": true, "off": "Settings > Video > Motion blur"}}},
+    "3274300": {"name": "Awaria", "engine": "unity", "unverified": true, "features": {}},
+    "4106740": {"name": "Dinoblade Demo", "engine": null, "unverified": true, "features": {},
+                "_note": "Unreal (Engine/ folder on disk); UE4 vs UE5 not known: the engine is detected from the install folder"},
+    "5321770": {"name": "SLAM TANK Demo", "engine": null, "unverified": true, "features": {},
+                "_note": "Unreal (Engine/ folder on disk); UE4 vs UE5 not known: the engine is detected from the install folder"}
+  }
+}

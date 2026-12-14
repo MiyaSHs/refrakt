@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: MIT-0
+# Maintainer: MiyaSHs <https://github.com/MiyaSHs>
+#
+# refrakt-git: system-wide install (meson install into /usr) of the current main branch.
+#   makepkg -si                                 build + install
+#   makepkg --printsrcinfo > .SRCINFO           regenerate .SRCINFO after editing this file
+#                                               (an AUR upload needs it committed next to PKGBUILD)
+#
+# After installing, per user:
+#   refrakt-fetch-model                         default depth model -> ~/.local/share/refrakt/models
+#   systemctl --user enable --now refraktd      depth daemon (NVIDIA; needs onnxruntime-cuda)
+#   refrakt gamescope update                    optional: refrakt's patched gamescope (soft fork,
+#                                               built per user into ~/.local/lib/refrakt/gamescope;
+#                                               needs gamescope's build deps; without it
+#                                               `refrakt run` uses the stock gamescope)
+#
+# Do not combine with the user-local install (install.sh / `refrakt install`): both register a
+# Vulkan layer manifest. Run `install.sh --uninstall` (or `refrakt uninstall`) first.
+
+pkgname=refrakt-git
+_pkgname=refrakt
+pkgver=0.0.1.r0.g0000000
+pkgrel=1
+pkgdesc='Linux post-processing for games (ReShade-like Vulkan layer in nested gamescope, live depth)'
+arch=(x86_64)
+url='https://github.com/MiyaSHs/refrakt'
+license=(MIT-0)
+depends=(
+  gcc-libs
+  glibc
+  libpng
+  python
+  qt6-base
+  qt6-declarative
+  vulkan-icd-loader
+  zlib
+)
+makedepends=(
+  git
+  glslang
+  meson
+  ninja
+  shaderc
+  vulkan-headers
+)
+optdepends=(
+  'gamescope: nested compositor for post mode (stock build; patched one: refrakt gamescope update)'
+  'onnxruntime-cuda: refraktd depth daemon on NVIDIA (CUDA provider)'
+  'uv: refrakt-fetch-model --trt-libs (TensorRT libraries for refraktd)'
+  'curl: refrakt-fetch-model'
+  'layer-shell-qt: refrakt-panel as a Home-key overlay on KDE Plasma'
+  'nvidia-utils: CUDA for depth, Vulkan optical flow for motion'
+  'base-devel: refrakt gamescope update (builds the patched gamescope)'
+  'cmake: refrakt gamescope update'
+  'glm: refrakt gamescope update'
+  'wayland-protocols: refrakt gamescope update'
+)
+provides=("$_pkgname")
+conflicts=("$_pkgname")
+source=("git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$_pkgname"
+  printf '%s.r%s.g%s' \
+    "$(sed -n "s/^ *version : '\([^']*\)'.*/\1/p" meson.build | head -1)" \
+    "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+  # arch-meson: --prefix=/usr --libexecdir=lib --buildtype=plain + makepkg's flags
+  arch-meson "$_pkgname" build \
+    -Dtests=false \
+    -Dml=disabled \
+    -Dmotion_eval=disabled \
+    -Ddlss=disabled
+  meson compile -C build
+}
+
+package() {
+  meson install -C build --destdir "$pkgdir"
+  install -Dm644 "$_pkgname/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

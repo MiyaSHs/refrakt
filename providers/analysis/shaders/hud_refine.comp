@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: MIT-0
+// HUD mask output (full frame res, R8, soft). Mirrors hudRimStep in src/hud_logic.h.
+// Core (hysteresis on) = 1. Pixels within rimRadius of the core get a feathered
+// weight: 1 - (their change EMA / the largest change EMA of non-core pixels
+// refRadius away), smoothed over time. Flat static pixels enclosed by core on
+// two opposite sides within fillRadius (white glyph interiors: flat, so they
+// never pass the edge test on their own) are filled. Everything else is exactly 0, so effects
+// run right up to the HUD edge (no dilation ring = no "no-fx halo").
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D uState;
+layout(set = 0, binding = 1, r16f) uniform readonly image2D uChg;
+layout(set = 0, binding = 2, r16f) uniform image2D uAlpha;
+layout(set = 0, binding = 3, r8) uniform writeonly image2D uMask;
+layout(push_constant) uniform PC {
+  ivec2 size; int rimRadius; int refRadius;
+  float refMin; float alphaRate; float rimLo; float rimHi;
+  int fillRadius; float fillConf;
+} pc;
+
+// Core bits of the 8x8 group + kB px border (rimRadius, fillRadius, refRadius <= kB).
+const int kB = 8;
+const int kT = 8 + 2 * kB;
+shared uint sCore[kT][kT];
+
+bool coreAt(ivec2 l) {  // l: offset inside the tile
+  return sCore[l.y][l.x] != 0u;
+}
+// A core pixel along dir within fillRadius.
+bool coreAlong(ivec2 l, ivec2 dir) {
+  for (int i = 1; i <= pc.fillRadius; ++i)
+    if (coreAt(l + dir * i)) return true;
+  return false;
+}
+
+void main() {
+  ivec2 base = ivec2(gl_WorkGroupID.xy) * 8 - kB;
+  for (uint i = gl_LocalInvocationIndex; i < uint(kT * kT); i += 64u) {
+    ivec2 q = clamp(base + ivec2(i % uint(kT), i / uint(kT)), ivec2(0), pc.size - 1);
+    sCore[i / uint(kT)][i % uint(kT)] = imageLoad(uState, q).a > 0.5 ? 1u : 0u;
+  }
+  barrier();
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(p, pc.size))) return;
+  ivec2 l = ivec2(gl_LocalInvocationID.xy) + kB;
+  bool core = coreAt(l);
+  bool enclosed = false;
+  if (!core && imageLoad(uState, p).g >= pc.fillConf)
+    enclosed = (coreAlong(l, ivec2(1, 0)) && coreAlong(l, ivec2(-1, 0))) ||
+               (coreAlong(l, ivec2(0, 1)) && coreAlong(l, ivec2(0, -1)));
+  if (core || enclosed) {
+    imageStore(uAlpha, p, vec4(1.0));
+    imageStore(uMask, p, vec4(1.0));
+    return;
+  }
+  bool near = false;
+  for (int y = -pc.rimRadius; y <= pc.rimRadius && !near; ++y)
+    for (int x = -pc.rimRadius; x <= pc.rimRadius; ++x)
+      if (coreAt(l + ivec2(x, y))) { near = true; break; }
+  if (!near) {
+    imageStore(uAlpha, p, vec4(0.0));
+    imageStore(uMask, p, vec4(0.0));
+    return;
+  }
+  float ref = 0.0;
+  for (int k = 0; k < 8; ++k) {
+    ivec2 o = ivec2(round(vec2(cos(float(k) * 0.785398), sin(float(k) * 0.785398)) * float(pc.refRadius)));
+    ivec2 q = clamp(p + o, ivec2(0), pc.size - 1);
+    if (!coreAt(l + o)) ref = max(ref, imageLoad(uChg, q).r);
+  }
+  float a = imageLoad(uAlpha, p).r;
+  if (ref > pc.refMin) {
+    float est = clamp(1.0 - imageLoad(uChg, p).r / ref, 0.0, 1.0);
+    a += (est - a) * pc.alphaRate;
+  }
+  imageStore(uAlpha, p, vec4(a));
+  imageStore(uMask, p, vec4(smoothstep(pc.rimLo, pc.rimHi, a)));
+}

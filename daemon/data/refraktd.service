@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT-0
+[Unit]
+Description=refrakt depth model daemon
+
+[Service]
+ExecStart=@BINDIR@/refraktd
+Restart=on-failure
+RestartSec=5
+# refraktd's own teardown watchdog exits after 30 s; never leave a stuck
+# instance holding GPU channels: SIGKILL after 45 s.
+TimeoutStopSec=45
+
+[Install]
+WantedBy=default.target

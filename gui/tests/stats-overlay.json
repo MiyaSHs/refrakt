@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "mode": "gamescope",
+  "depth_source": "model",
+  "motion_source": "none",
+  "enabled": true,
+  "width": 3840, "height": 2160, "presents": 6000, "processed": 6000,
+  "fps": 59.9,
+  "present_interval_ms": {"p50": 16.7, "p99": 17.9},
+  "gpu_ms": {"total": 0.1, "passes": {"sharpen": 0.1}},
+  "chain": ["fog_depth", "taa", "sharpen"],
+  "warnings": ["fog_depth: skipped, needs depth (AI depth off)", "taa: skipped, needs motion vectors (off)"]
+}

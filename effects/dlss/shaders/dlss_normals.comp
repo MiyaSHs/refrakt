@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: MIT-0
+// dlss_dlaa: view-space normals guide for Ray Reconstruction, reconstructed
+// from the depth provider (relative inverse depth, 1 = near, 0 = far) with
+// refrakt_gtao's helper (XeGTAO edge-aware normals, effects/screenspace).
+// Output: RGBA16F, xyz = unit normal in [-1, 1] ("unpacked"), w = 0, in the
+// view space dlss_dlaa hands to NGX: x right, y up, z forward (left-handed,
+// D3D-style), normals facing the camera; WorldToView is identity, so this is
+// also "world" space. Sky / no-geometry pixels face the camera (0, 0, -1).
+// AI depth: where depth.2 (tUncert.r, hasUncert = 1) says the depth is unsure
+// (silhouettes, wires, foliage: the model blends two layers into a fake slope),
+// the normal leans back toward the camera, so RR does not get bogus side-facing
+// rims to denoise along. Engine depth / no provider: hasUncert = 0, unchanged.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D tDepth;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D oNormals;
+layout(set = 0, binding = 2) uniform sampler2D tUncert;
+
+layout(push_constant) uniform Push {
+    vec2 size;        // output extent
+    float vfovDeg;    // assumed vertical field of view
+    float depthRatio; // far / near of the pseudo view space
+    float skyCutoff;  // inverse depth below this = sky
+    float encode;     // 1 = write n * 0.5 + 0.5 (debug view into the frame)
+    float hasUncert;  // 1 = tUncert is depth.2 (uncertainty in .r)
+} pc;
+
+void store(ivec2 px, vec3 n)
+{
+    imageStore(oNormals, px, pc.encode > 0.5 ? vec4(n * 0.5 + 0.5, 1.0) : vec4(n, 0.0));
+}
+
+#include "ss_view.glsl"
+#include "xegtao.glsl"
+#include "ss_normals.glsl"
+
+// xegtao.glsl's main pass needs these; the normals path does not use them.
+float xe_sample_z(vec2 uv, float mip) { return 1.0; }
+vec2 xe_load_ao_edges(ivec2 px) { return vec2(0.0); }
+
+float invd_at(vec2 uv) { return textureLod(tDepth, uv, 0.0).r; }
+
+void main()
+{
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(px, ivec2(pc.size)))) return;
+    vec2 inv = 1.0 / pc.size;
+    vec2 uv = (vec2(px) + 0.5) * inv;
+    float dc = invd_at(uv);
+    if (dc < pc.skyCutoff) {
+        store(px, vec3(0.0, 0.0, -1.0));
+        return;
+    }
+    SsCam cam = ss_cam(pc.vfovDeg, pc.size.x / pc.size.y);
+    XeGtaoConsts c;
+    c.viewportPixelSize = inv;
+    c.ndcToViewMul = cam.mul;
+    c.ndcToViewAdd = cam.add;
+    c.ndcToViewMulXPixelSize = cam.mul * inv;
+    float r = pc.depthRatio;
+    float zc = ss_view_z(dc, r);
+    float zl = ss_view_z(invd_at(uv + vec2(-inv.x, 0.0)), r);
+    float zr = ss_view_z(invd_at(uv + vec2(inv.x, 0.0)), r);
+    float zt = ss_view_z(invd_at(uv + vec2(0.0, -inv.y)), r);
+    float zb = ss_view_z(invd_at(uv + vec2(0.0, inv.y)), r);
+    vec4 edges;
+    vec3 n = ss_normal_from_z(uv, inv, zc, zl, zr, zt, zb, c, edges);
+    if (any(isnan(n))) n = vec3(0.0, 0.0, -1.0);
+    if (pc.hasUncert > 0.5) {
+        float u = clamp(textureLod(tUncert, uv, 0.0).r, 0.0, 1.0);
+        n = normalize(mix(n, vec3(0.0, 0.0, -1.0), 0.85 * u));
+    }
+    store(px, n);
+}

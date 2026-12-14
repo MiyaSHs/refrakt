@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: MIT-0
+// Injector mode, engine depth missing: model inverse depth -> engine 0..1 scale
+// with the last hybrid fit (inv = clamp(k * m + c)), so effects tuned on engine
+// depth see the same range when the model fills in.
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uModel;
+layout(set = 0, binding = 1, r16f) uniform writeonly image2D uOut;
+layout(push_constant) uniform PC { ivec2 size; float k; float c; } pc;
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(p, pc.size))) return;
+  float m = texelFetch(uModel, p, 0).r;
+  imageStore(uOut, p, vec4(clamp(pc.k * m + pc.c, 0.0, 1.0)));
+}

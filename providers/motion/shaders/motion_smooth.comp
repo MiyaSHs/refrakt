@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: MIT-0
+// Smoothness prior on the grid flow (forward and backward): a vector of cell
+// confidence c is replaced by mix(avg, v, c), avg = confidence- and luma-weighted
+// mean of the (2r+1)^2 neighbourhood (itself with weight c) plus the global
+// motion of cell_conf.comp with a small weight (dominates only where no
+// confident neighbour exists, e.g. a large flat area). High-confidence vectors
+// are kept as they are. Mirrors smoothVector() in src/motion_math.h.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "motion_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uFwd;    // grid RG16F, luma px
+layout(set = 0, binding = 1) uniform sampler2D uBwd;
+layout(set = 0, binding = 2) uniform sampler2D uConf;   // cell_conf output
+layout(set = 0, binding = 3) uniform sampler2D uCurL;   // luma (linear)
+layout(set = 0, binding = 4) uniform sampler2D uPrevL;
+layout(set = 0, binding = 5, rg16f) uniform writeonly image2D uOutF;
+layout(set = 0, binding = 6, rg16f) uniform writeonly image2D uOutB;
+layout(set = 0, binding = 7, std430) readonly buffer GM { int gm[8]; };
+layout(push_constant) uniform PC {
+  ivec2 grid; ivec2 lumaSize;
+  float cellPx; float sigmaL; float globalW; int radius;
+} pc;
+
+float cellLuma(sampler2D L, ivec2 g) {
+  return textureLod(L, (vec2(g) + 0.5) * pc.cellPx / vec2(pc.lumaSize), 0.0).r;
+}
+
+vec2 smoothDir(sampler2D F, sampler2D L, int comp, int gmBase, ivec2 g) {
+  vec2 v = texelFetch(F, g, 0).rg;
+  float c = texelFetch(uConf, g, 0)[comp];
+  if (c > 0.98) return v;
+  float lc = cellLuma(L, g);
+  float inv = 1.0 / (pc.sigmaL * (lc + 0.05));
+  vec3 s = vec3(v * c, c);
+  for (int dy = -pc.radius; dy <= pc.radius; ++dy)
+    for (int dx = -pc.radius; dx <= pc.radius; ++dx) {
+      if (dx == 0 && dy == 0) continue;
+      ivec2 n = g + ivec2(dx, dy);
+      if (any(lessThan(n, ivec2(0))) || any(greaterThanEqual(n, pc.grid))) continue;
+      float w = texelFetch(uConf, n, 0)[comp];
+      if (w <= 0.0) continue;
+      w *= exp(-abs(cellLuma(L, n) - lc) * inv);
+      s += vec3(texelFetch(F, n, 0).rg * w, w);
+    }
+  float gw = gm[gmBase + 2];
+  if (gw > 0.0 && gm[gmBase + 3] >= 8) {
+    vec2 gv = vec2(gm[gmBase], gm[gmBase + 1]) / (4.0 * gw);
+    s += vec3(gv * pc.globalW, pc.globalW);
+  }
+  if (!(s.z > 1e-4)) return v;
+  vec2 a = s.xy / s.z;
+  return mix(a, v, c);
+}
+
+void main() {
+  ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(g, pc.grid))) return;
+  imageStore(uOutF, g, vec4(smoothDir(uFwd, uCurL, 0, 0, g), 0.0, 0.0));
+  imageStore(uOutB, g, vec4(smoothDir(uBwd, uPrevL, 1, 4, g), 0.0, 0.0));
+}

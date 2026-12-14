@@ -1,0 +1,14 @@
+Source: https://github.com/crosire/reshade commit 3d182107587318ad71c07ea1fd2320208945ec1c (source/effect_*, SPIR-V codegen only), BSD-3-Clause.
+
+refrakt patches (marked "refrakt:" in the code, BSD-3-Clause like the rest):
+- effect_symbol_table_intrinsics.inl: tex2D / tex2Dlod with a non-constant
+  offset add offset / textureSize to the coordinates instead of emitting the
+  Offset image operand (Vulkan allows it only on gathers without
+  VK_KHR_maintenance8; VUID-RuntimeSpirv-Offset-10213).
+- effect_codegen_spirv.cpp: SV_DispatchThreadID / SV_GroupID / SV_GroupThreadID
+  (and SV_Position in pixel shaders) declared narrower than the Vulkan built-in
+  are created as the full vector and swizzled (VUID-GlobalInvocationId-...-04238).
+- effect_parser_exp.cpp: compound assignment to a bool lvalue ('b *= c') is
+  accepted like fxc does (computed in int, converted back) instead of X3020.
+The SPIR-V header still says 1.3; refrakt rewrites it to the lowest version the
+module needs (fx/src/compiler.cpp, spirvMinVersion).

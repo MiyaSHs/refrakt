@@ -1,0 +1,45 @@
+#version 460
+// SPDX-License-Identifier: MIT-0
+// refrakt "stabilize": lightweight anti-flicker. Keeps history only where the
+// per-pixel luma change is small (flicker), passes real changes through.
+// p[0] strength, p[1] threshold, p[2] use motion, p[3] motion scale.
+#extension GL_GOOGLE_include_directive : require
+#include "temporal_common.glsl"
+
+void main() {
+  loadTile();
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(p, ivec2(pc.size)))) return;
+  ivec2 l = ivec2(gl_LocalInvocationID.xy) + 1;
+
+  vec3 cur = sTile[l.y][l.x];
+  vec3 lo = cur, hi = cur;
+  for (int y = -1; y <= 1; ++y)
+    for (int x = -1; x <= 1; ++x) {
+      vec3 s = sTile[l.y + y][l.x + x];
+      lo = min(lo, s); hi = max(hi, s);
+    }
+
+  vec2 uv = (vec2(p) + 0.5) * pc.invSize;
+  vec2 mv = vec2(0.0);
+  vec2 prevUv = uv;
+  if (pc.p[2] > 0.5) prevUv = reprojectUv(p, pc.p[3], mv);
+  float hud = hudAt(uv);
+
+  // never touch history on reset frames (fresh images hold garbage, maybe NaN)
+  bool useHist = !hasFlag(FLAG_RESET) && !offscreen(prevUv);
+  vec3 h = cur;
+  float diff = 0.0, w = 0.0;
+  if (useHist) {
+    h = clamp(rgbToYCoCg(max(textureLod(uHistory, prevUv, 0.0).rgb, vec3(0.0))), lo, hi);
+    diff = abs(h.x - cur.x);
+    w = pc.p[0] * (1.0 - smoothstep(pc.p[1] * 0.5, pc.p[1], diff));
+    if (hasFlag(FLAG_HUD_BYPASS)) w *= 1.0 - hud;
+  }
+
+  vec3 outRgb = max(yCoCgToRgb(mix(cur, h, w)), vec3(0.0));
+  uint dv = debugView();
+  if (dv == 1u) outRgb = vec3(w / max(pc.p[0], 1e-3));
+  else if (dv == 2u) outRgb = vec3(diff / max(pc.p[1], 1e-3));
+  imageStore(uHistoryOut, p, vec4(outRgb, imageLoad(uColor, p).a));
+}

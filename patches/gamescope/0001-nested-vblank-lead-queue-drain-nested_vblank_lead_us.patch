@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: refrakt <refrakt@localhost>
+Date: Tue, 8 Dec 2026 22:40:56 -0300
+Subject: [PATCH] nested: vblank lead + queue drain (nested_vblank_lead_us)
+
+Nested (SDL / Vulkan swapchain) gamescope phase-locks its wakeup to the
+parent's present-wait return, which is the parent's display time, and
+composites only draw time + redzone (~4 ms) before it. The parent
+compositor (KWin) latches earlier, so every frame missed one parent
+refresh (+16.7 ms).
+
+- vblankmanager: wake nested_vblank_lead_us earlier on Vulkan-swapchain
+  backends (ConVar, default 6000, 0 = stock behaviour; also settable
+  with gamescope_nested_vblank_lead_us=N or gamescopectl). The existing
+  clamp keeps the offset below one refresh.
+- rendervulkan: if a present is shown more than a refresh after it was
+  queued, the parent holds a queued frame of ours and one-in/one-out
+  keeps it there. Skip one wakeup (CVBlankTimer::SkipNextWakeup) to
+  drain it; frames presented before the skip are not re-checked.
+
+Measured in a hidden kwin_wayland --virtual at 60 Hz (refrakt
+bench-latency): gamescope present -> displayed 20.7 -> 10.0 ms, end to
+end 37.3 -> 26.6 ms (wait-for-previous app) and 54.0 -> 43.3 ms (FIFO).
+---
+ src/rendervulkan.cpp  | 19 +++++++++++++++++++
+ src/vblankmanager.cpp | 17 ++++++++++++++++-
+ src/vblankmanager.hpp |  3 +++
+ 3 files changed, 38 insertions(+), 1 deletion(-)
+
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+index d411417..5228586 100644
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -13,6 +13,7 @@
+ #include <dlfcn.h>
+ #include "vulkan_include.h"
+ #include "Utils/Algorithm.h"
++#include "refresh_rate.h"
+ 
+ #if defined(__linux__)
+ #include <sys/sysmacros.h>
+@@ -3066,6 +3067,10 @@ bool acquire_next_image( void )
+ 
+ 
+ static std::atomic<uint64_t> g_currentPresentWaitId = {0u};
++// Nested pacing: when each present was queued, by present id % 8.
++static std::atomic<uint64_t> g_ulPresentTimes[8];
++static std::atomic<uint64_t> g_uLastPresentId = {0u};
++namespace gamescope { extern ConVar<uint64_t> cv_nested_vblank_lead_us; }
+ static std::mutex present_wait_lock;
+ static std::jthread g_presentWaitThread;
+ static constexpr uint64_t k_uPresentWaitShutdownId = ~0ull;
+@@ -3100,6 +3105,18 @@ static void present_wait_thread_func( std::stop_token stopToken )
+ 			{
+ 				g_device.vk.WaitForPresentKHR( g_device.device(), g_output.swapChain, present_wait_id, 1'000'000'000lu );
+ 				uint64_t vblanktime = get_time_in_nanos();
++				// Nested: shown more than a refresh after it was presented means the
++				// parent holds a queued frame of ours, and one in / one out per refresh
++				// keeps it there for good. Skip one wakeup to drain it (once per
++				// detection: ignore frames presented before the skip).
++				static uint64_t s_uSkipFenceId = 0;
++				if ( gamescope::cv_nested_vblank_lead_us != 0 && present_wait_id > s_uSkipFenceId &&
++				     vblanktime - g_ulPresentTimes[ present_wait_id % 8 ].load() >
++				         gamescope::mHzToRefreshCycle( GetVBlankTimer().GetRefresh() ) + 1'000'000ul )
++				{
++					s_uSkipFenceId = g_uLastPresentId.load();
++					GetVBlankTimer().SkipNextWakeup();
++				}
+ 				GetVBlankTimer().MarkVBlank( vblanktime, true );
+ 				mangoapp_output_update( vblanktime );
+ 			}
+@@ -3186,6 +3203,8 @@ void vulkan_present_to_window( void )
+ 		.pImageIndices = &g_output.nOutImage,
+ 	};
+ 
++	g_ulPresentTimes[ presentId % 8 ] = get_time_in_nanos();
++	g_uLastPresentId = presentId;
+ 	if ( g_device.vk.QueuePresentKHR( g_device.queue(), &presentInfo ) == VK_SUCCESS )
+ 	{
+ 		g_currentPresentWaitId = presentId;
+diff --git a/src/vblankmanager.cpp b/src/vblankmanager.cpp
+index ecf7dce..8100065 100644
+--- a/src/vblankmanager.cpp
++++ b/src/vblankmanager.cpp
+@@ -28,6 +28,10 @@ extern gamescope::ConVar<bool> cv_adaptive_sync_uncapped;
+ namespace gamescope
+ {
+ 	ConVar<bool> vblank_debug( "vblank_debug", false, "Enable vblank debug spew to stderr." );
++	ConVar<uint64_t> cv_nested_vblank_lead_us( "nested_vblank_lead_us", 6'000,
++		"Nested (Vulkan swapchain) backends only: wake this many microseconds earlier than the "
++		"draw time + redzone before the parent's presentation, so the frame makes the parent "
++		"compositor's latch instead of missing it by one refresh. 0 = stock behaviour." );
+ 
+ 	// Target residency of the deepest idle state a CPU may enter, zero without cpuidle.
+ 	static uint64_t GetDeepestIdleResidency()
+@@ -195,6 +199,10 @@ namespace gamescope
+ 				m_ulRollingMaxDrawTime = ulNewRollingDrawTime;
+ 
+ 			ulOffset = ulNewRollingDrawTime + ulRedZone;
++			// In nested mode the "vblank" we are phase-locked to is the parent's
++			// present-wait return (= its display time); the parent latches earlier.
++			if ( GetBackend()->UsesVulkanSwapchain() )
++				ulOffset += cv_nested_vblank_lead_us * 1'000ul;
+ 			// The wake must land after the anchoring vblank is reported, or Next() slips it a whole refresh.
+ 			ulOffset = std::min( ulOffset, ulRefreshInterval - std::min( ulRedZone, ulRefreshInterval / 2 ) );
+ 
+@@ -217,7 +225,7 @@ namespace gamescope
+ 				VBlankDebugSpew( ulOffset, ulDrawTime, ulRedZone );
+ 		}
+ 
+-		return VBlank::Next(
++		VBlankScheduleTime schedule = VBlank::Next(
+ 		{
+ 			.ulLastVBlank = GetLastVBlank(),
+ 			.ulInterval = ulRefreshInterval,
+@@ -226,6 +234,13 @@ namespace gamescope
+ 			.bVRR = bVRR,
+ 			.bRateOverride = GetBackend()->SupportsIndependentRefresh() && nNestedRefresh != 0,
+ 		}, m_LastVBlankSchedule );
++
++		if ( !bVRR && !bPreemptive && m_bSkipNextWakeup.exchange( false ) )
++		{
++			schedule.ulTargetVBlank += ulRefreshInterval;
++			schedule.ulScheduledWakeupPoint += ulRefreshInterval;
++		}
++		return schedule;
+ 	}
+ 
+ 	std::optional<VBlankTime> CVBlankTimer::ProcessVBlank()
+diff --git a/src/vblankmanager.hpp b/src/vblankmanager.hpp
+index 6ade0a4..1354b45 100644
+--- a/src/vblankmanager.hpp
++++ b/src/vblankmanager.hpp
+@@ -46,6 +46,8 @@ namespace gamescope
+ 
+         std::optional<VBlankTime> ProcessVBlank();
+         void MarkVBlank( uint64_t ulNanos, bool bReArmTimer );
++        // Nested pacing: the next (re)arm targets one refresh later than usual.
++        void SkipNextWakeup() { m_bSkipNextWakeup = true; }
+ 
+         bool WasCompositing() const;
+         void UpdateWasCompositing( bool bCompositing );
+@@ -63,6 +65,7 @@ namespace gamescope
+ 
+         uint64_t m_ulTargetVBlank = 0;
+         std::atomic<uint64_t> m_ulLastVBlank = { 0 };
++        std::atomic<bool> m_bSkipNextWakeup = { false };
+         std::atomic<bool> m_bArmed = { false };
+         std::atomic<bool> m_bRunning = { true };
+ 

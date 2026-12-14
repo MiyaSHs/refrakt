@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MIT-0
+// refrakt_ssgi pass 1: inverse depth -> view z MIP atlas (5 levels), like
+// gtao_prefilter.comp (XeGTAO_PrefilterDepths16x16 structure, XeGTAO's MIP
+// filter, farthest depth where a half-res 2x2 footprint straddles a
+// silhouette), plus the effective depth uncertainty u_eff packed into the 4
+// low mantissa bits of every texel of MIPs 0..3 (means), so the march reads a
+// sample's reliability with its depth in one fetch (a second full-res fetch
+// per sample cost +0.37 ms at 1080p). z changes by < 2e-6 relative.
+// u_eff = depth.2 R; AI depth also counts depth edges as uncertain:
+// max(u, 0.5 e), e = relative z spread > 5 % in the footprint / 4-neighbours.
+// The far/near ratio comes from the 1x1 state image (GPU-smoothed auto ratio).
+// Dispatch ceil(W/16) x ceil(H/16) groups.
+// HUD (p[4] = 1: respect_hud with a mask): u_eff = 1 where hud_mask > 0.5, so
+// HUD texels neither occlude nor emit GI light in the march.
+// Non-finite depth (NaN / Inf from the model or engine) is treated as sky.
+// tIn0 = depth provider (full res), tIn1 = state[prev], tIn2 = depth.2 (full res),
+// tIn3 = hud_mask (linear), tIn4 = smoothed inverse depth (SS_FLAG_SMOOTH, AO res).
+// p: 1 radius, 2 falloff range, 3 radius multiplier, 4 HUD, 5 smoothing sigma
+// (AO-res px), 6 smoothing range tolerance, 18/19 ratio, 20/21 MIP 0 size.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "ss_common.glsl"
+#include "gtao_atlas.glsl"
+#include "xegtao.glsl"
+#include "ssgi_bitmask.glsl"
+#include "gtao_depth.glsl"
+
+layout(set = 0, binding = 0, r32f) uniform writeonly image2D oAtlas;
+
+float xe_sample_z(vec2 uv, float mip) { return 0.0; }
+vec2 xe_load_ao_edges(ivec2 px) { return vec2(0.0); }
+
+shared float sDepth[8][8];
+shared float sU[8][8];
+float gFar;
+bool gConf, gEngine;
+
+float zf(ivec2 q) { return ss_view_z(texelFetch(tIn0, clamp(q, ivec2(0), ivec2(pc.full) - 1), 0).r, gFar); }
+float uf(ivec2 q) { return gConf ? texelFetch(tIn2, clamp(q, ivec2(0), ivec2(pc.full) - 1), 0).r : 0.0; }
+
+// SS_FLAG_SMOOTH: vertical half of the edge-preserving depth smoothing on the
+// horizontally smoothed inverse depth of gtao_smooth.comp (tIn4, AO res;
+// gtao_depth.glsl): AI depth facets and fp16 terraces out of the horizons.
+float smoothed_z(ivec2 p, float zRaw)
+{
+    ivec2 m = ivec2(pc.p[20], pc.p[21]) - 1;
+    p = clamp(p, ivec2(0), m);
+    float c = texelFetch(tIn4, p, 0).r;
+    float sigma = pc.p[5];
+    if (!(c > 1e-5)) return zRaw;
+    float sum = c, wsum = 1.0;
+    float step = max(1.0, 0.5 * sigma);
+    for (int k = 1; k <= 4; ++k) {
+        int o = int(float(k) * step + 0.5);
+        float a = texelFetch(tIn4, ivec2(p.x, clamp(p.y - o, 0, m.y)), 0).r;
+        float b = texelFetch(tIn4, ivec2(p.x, clamp(p.y + o, 0, m.y)), 0).r;
+        float w = min(gtao_smooth_weight(c, a, float(o), sigma, pc.p[6]), gtao_smooth_weight(c, b, float(o), sigma, pc.p[6]));
+        sum += w * (a + b);
+        wsum += 2.0 * w;
+    }
+    return ss_view_z(sum / wsum, gFar);
+}
+
+// MIP 0 texel: view z and u_eff
+vec2 load_zu(ivec2 p)
+{
+    vec2 mip0 = vec2(pc.p[20], pc.p[21]);
+    float z, u, e;
+    if (pc.full.x <= mip0.x * 1.5) {
+        ivec2 q = clamp(ivec2((vec2(p) + 0.5) * pc.full / mip0), ivec2(0), ivec2(pc.full) - 1);
+        z = zf(q);
+        u = uf(q);
+        float jmp = 0.0;
+        if (!gEngine) {
+            jmp = max(max(abs(zf(q + ivec2(1, 0)) - z), abs(zf(q - ivec2(1, 0)) - z)),
+                      max(abs(zf(q + ivec2(0, 1)) - z), abs(zf(q - ivec2(0, 1)) - z)));
+        }
+        e = jmp > 0.05 * z ? 1.0 : 0.0;
+    } else {
+        ivec2 q = ivec2(floor((vec2(p) + 0.5) * pc.full / mip0 - 0.5));
+        float z0 = zf(q), z1 = zf(q + ivec2(1, 0)), z2 = zf(q + ivec2(0, 1)), z3 = zf(q + ivec2(1, 1));
+        float zmin = min(min(z0, z1), min(z2, z3)), zmax = max(max(z0, z1), max(z2, z3));
+        bool split = (zmax - zmin) > 0.05 * zmin;
+        // one texel, not the 2x2 mean: the mean smooths AI-depth relief and
+        // made half-res AO (auto above 1080p) about half as strong as full res
+        // (gmod 1 - AO: 4K 0.030 with the mean, 0.044 with one texel, 1080p 0.049)
+        z = split ? zmax : z0;
+        u = uf(q + ivec2(1));  // one tap: depth.2 is smooth (model-res upsample); halves its read
+        e = split ? 1.0 : 0.0;
+    }
+    // smoothed depth on one surface; silhouettes keep the raw (farthest) z
+    if ((pc.flags & SS_FLAG_SMOOTH) != 0u && e < 0.5) z = smoothed_z(p, z);
+    float ueff = gEngine ? u : max(u, 0.5 * e);
+    if (pc.p[4] > 0.5 && textureLod(tIn3, (vec2(p) + 0.5) / mip0, 0.0).r > 0.5) ueff = 1.0;
+    if (!(z >= 0.999 && z <= 65504.0)) z = 65504.0;  // NaN / Inf / invalid -> sky
+    if (!(ueff >= 0.0)) ueff = 1.0;
+    return vec2(z, clamp(ueff, 0.0, 1.0));
+}
+
+void store_mip(int k, ivec2 p, float z, float u)
+{
+    if (all(lessThan(p, atlas_mip_size(k)))) imageStore(oAtlas, atlas_mip_origin(k) + p, vec4(k <= 3 ? ssgi_pack_u(z, u) : z));
+}
+
+void main()
+{
+    gFar = ssgi_ratios(tIn1).x;
+    gConf = ssgi_flag(SSGI_FLAG_DEPTHCONF);
+    gEngine = ssgi_flag(SSGI_FLAG_ENGINE);
+    XeGtaoConsts c;
+    c.effectRadius = pc.p[1];
+    c.effectFalloffRange = pc.p[2];
+    c.radiusMultiplier = pc.p[3];
+    ivec2 base = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 gt = ivec2(gl_LocalInvocationID.xy);
+    ivec2 pix = base * 2;
+    vec2 a0 = load_zu(pix + ivec2(0, 0));
+    vec2 a1 = load_zu(pix + ivec2(1, 0));
+    vec2 a2 = load_zu(pix + ivec2(0, 1));
+    vec2 a3 = load_zu(pix + ivec2(1, 1));
+    store_mip(0, pix + ivec2(0, 0), a0.x, a0.y);
+    store_mip(0, pix + ivec2(1, 0), a1.x, a1.y);
+    store_mip(0, pix + ivec2(0, 1), a2.x, a2.y);
+    store_mip(0, pix + ivec2(1, 1), a3.x, a3.y);
+
+    float dm1 = XeGTAO_DepthMIPFilter(a0.x, a1.x, a2.x, a3.x, c);
+    float um1 = 0.25 * (a0.y + a1.y + a2.y + a3.y);
+    store_mip(1, base, dm1, um1);
+    sDepth[gt.x][gt.y] = dm1;
+    sU[gt.x][gt.y] = um1;
+    barrier();
+    if (all(equal(gt % 2, ivec2(0)))) {
+        float dm2 = XeGTAO_DepthMIPFilter(sDepth[gt.x][gt.y], sDepth[gt.x + 1][gt.y], sDepth[gt.x][gt.y + 1],
+                                          sDepth[gt.x + 1][gt.y + 1], c);
+        float um2 = 0.25 * (sU[gt.x][gt.y] + sU[gt.x + 1][gt.y] + sU[gt.x][gt.y + 1] + sU[gt.x + 1][gt.y + 1]);
+        store_mip(2, base / 2, dm2, um2);
+        sDepth[gt.x][gt.y] = dm2;
+        sU[gt.x][gt.y] = um2;
+    }
+    barrier();
+    if (all(equal(gt % 4, ivec2(0)))) {
+        float dm3 = XeGTAO_DepthMIPFilter(sDepth[gt.x][gt.y], sDepth[gt.x + 2][gt.y], sDepth[gt.x][gt.y + 2],
+                                          sDepth[gt.x + 2][gt.y + 2], c);
+        float um3 = 0.25 * (sU[gt.x][gt.y] + sU[gt.x + 2][gt.y] + sU[gt.x][gt.y + 2] + sU[gt.x + 2][gt.y + 2]);
+        store_mip(3, base / 4, dm3, um3);
+        sDepth[gt.x][gt.y] = dm3;
+    }
+    barrier();
+    if (all(equal(gt % 8, ivec2(0)))) {
+        float dm4 = XeGTAO_DepthMIPFilter(sDepth[gt.x][gt.y], sDepth[gt.x + 4][gt.y], sDepth[gt.x][gt.y + 4],
+                                          sDepth[gt.x + 4][gt.y + 4], c);
+        store_mip(4, base / 8, dm4, 0.0);
+    }
+}

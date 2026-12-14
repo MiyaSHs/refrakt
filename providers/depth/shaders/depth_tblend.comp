@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: MIT-0
+// Temporal filter pass 3 (model resolution): align the new prediction with
+// (a, b), blend with the reprojected history: w = min(n/(n+1), strength) x
+// colour agreement x depth agreement x motion confidence; disocclusion (either
+// disagrees) resets the pixel's sample count n. Cut -> new prediction as is.
+// Mirrors depth_temporal_logic.h temporalBlendPixel().
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "depth_tcommon.glsl"
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(p, pc.lowSize))) return;
+  float cur = texelFetch(uCur, p, 0).r;
+  if (pc.reset != 0u || uParams.v[2] > 0.5) {
+    imageStore(uOut, p, vec4(cur, 1.0, 0.0, 0.0));
+    return;
+  }
+  Reproj r = reproject(p);
+  float c = clamp(uParams.v[0] * cur + uParams.v[1], 0.0, 1.0);
+  float agreeD = clamp(2.0 - abs(c - r.hist) / pc.depthTol, 0.0, 1.0);
+  float n = r.count * r.agreeC * agreeD;
+  float w = min(n / (n + 1.0), pc.strength);
+  imageStore(uOut, p, vec4(mix(c, r.hist, w), min(n + 1.0, pc.maxCount), 0.0, 0.0));
+}

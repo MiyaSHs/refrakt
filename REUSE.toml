@@ -1,0 +1,150 @@
+# SPDX-License-Identifier: MIT-0
+version = 1
+
+# Our own files: MIT-0 (each source file also has an SPDX-License-Identifier
+# header). "closest" lets a file's own header win; the third-party
+# annotations below override this for vendored code.
+[[annotations]]
+path = "**"
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 refrakt contributors"
+SPDX-License-Identifier = "MIT-0"
+
+[[annotations]]
+path = ["**.md", "LICENSE", "third_party/.gitkeep", "ml/configs/*.json", "gui/tests/*.json", "data/game_hints.json", "data/nvidia_sources.json"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 refrakt contributors"
+SPDX-License-Identifier = "MIT-0"
+
+# Bundled ReShade shaders (effects/third_party/): unmodified upstream files,
+# see THIRD_PARTY.md and each directory's LICENSE. Refreshed by
+# tools/fx-bundle-update.sh.
+[[annotations]]
+path = "effects/third_party/reshade-core/Shaders/ReShade.fxh"
+precedence = "override"
+SPDX-FileCopyrightText = "crosire and ReShade contributors"
+SPDX-License-Identifier = "CC0-1.0"
+
+[[annotations]]
+path = "effects/third_party/reshade-core/Shaders/Deband.fx"
+precedence = "override"
+SPDX-FileCopyrightText = "2015 Niklas Haas"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "effects/third_party/reshade-core/Shaders/UIMask.fx"
+precedence = "override"
+SPDX-FileCopyrightText = "2017 Lucas Melo"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["effects/third_party/reshade-legacy/Shaders/AdaptiveSharpen.fx", "effects/third_party/reshade-legacy/Shaders/Colourfulness.fx"]
+precedence = "override"
+SPDX-FileCopyrightText = "2015-2018 bacondither"
+SPDX-License-Identifier = "BSD-2-Clause"
+
+[[annotations]]
+path = "effects/third_party/reshade-legacy/Shaders/MagicBloom.fx"
+precedence = "override"
+SPDX-FileCopyrightText = "2017 luluco250"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["effects/third_party/reshade-core/LICENSE", "effects/third_party/reshade-legacy/LICENSE"]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 refrakt contributors"
+SPDX-License-Identifier = "MIT-0"
+
+[[annotations]]
+path = ["effects/third_party/sweetfx/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "2014 CeeJayDK (Christian Cann Schuldt Jensen)"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["effects/third_party/sweetfx/Shaders/SweetFX/SMAA.fxh", "effects/third_party/sweetfx/Textures/SweetFX/AreaTex.png", "effects/third_party/sweetfx/Textures/SweetFX/SearchTex.png"]
+precedence = "override"
+SPDX-FileCopyrightText = "2013 Jorge Jimenez, Jose I. Echevarria, Belen Masia, Fernando Navarro, Diego Gutierrez"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "effects/third_party/sweetfx/Shaders/SweetFX/CAS.fx"
+precedence = "override"
+SPDX-FileCopyrightText = "2017-2019 Advanced Micro Devices, Inc."
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["effects/third_party/prod80/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "2020 prod80"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "effects/third_party/prod80/Shaders/PD80_04_Color_Temperature.fx"
+precedence = "override"
+SPDX-FileCopyrightText = "2020 prod80; colour-temperature code after Renaud Bédard (shadertoy lsSXW1)"
+SPDX-License-Identifier = "MIT AND CC-BY-3.0"
+
+[[annotations]]
+path = ["effects/screenspace/third_party/xegtao/LICENSE", "effects/screenspace/third_party/xegtao/README.refrakt"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2016-2021 Intel Corporation"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["effects/screenspace/third_party/fidelityfx-sssr/LICENSE", "effects/screenspace/third_party/fidelityfx-sssr/README.refrakt"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2024 Advanced Micro Devices, Inc."
+SPDX-License-Identifier = "MIT"
+
+# Vendored source (see THIRD_PARTY.md and each directory's LICENSE /
+# README.refrakt). Our README.refrakt notes are MIT-0 like the rest of refrakt.
+[[annotations]]
+path = ["fx/third_party/reshadefx/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "2014 Patrick Mours"
+SPDX-License-Identifier = "BSD-3-Clause"
+
+[[annotations]]
+path = ["fx/third_party/spirv-headers/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "2014-2020 The Khronos Group Inc."
+SPDX-License-Identifier = "MIT-Khronos-old"
+
+[[annotations]]
+path = ["fx/third_party/stb/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "2017 Sean Barrett"
+SPDX-License-Identifier = "MIT OR Unlicense"
+
+[[annotations]]
+path = ["daemon/third_party/onnxruntime/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "Microsoft Corporation"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["effects/accum/third_party/fidelityfx/**", "effects/screenspace/third_party/fidelityfx-sssr/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "2024 Advanced Micro Devices, Inc."
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["effects/screenspace/third_party/xegtao/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "2016-2021 Intel Corporation"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["fx/third_party/*/README.refrakt", "effects/accum/third_party/fidelityfx/README.refrakt"]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 refrakt contributors"
+SPDX-License-Identifier = "MIT-0"
+
+# gamescope soft-fork patches: diffs against ValveSoftware/gamescope, whose
+# context lines are gamescope's (BSD-2-Clause); refrakt's added lines are MIT-0.
+[[annotations]]
+path = ["patches/gamescope/*.patch"]
+precedence = "override"
+SPDX-FileCopyrightText = ["Valve Corporation and gamescope contributors", "2026 refrakt contributors"]
+SPDX-License-Identifier = "BSD-2-Clause AND MIT-0"

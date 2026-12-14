@@ -1,0 +1,27 @@
+Intel XeGTAO, ported from HLSL to GLSL for refrakt's "refrakt_gtao" effect.
+
+Source:  GameTechDev/XeGTAO @ a5b1686c7ea37788eeb3576b5be47f7c03db532c (2024-04-22)
+         Source/Rendering/Shaders/XeGTAO.hlsli, XeGTAO.h, vaGTAO.hlsl
+Licence: MIT (LICENSE = the repository's LICENSE; the shader files carry
+         "SPDX-License-Identifier: MIT", Copyright (C) 2016-2021 Intel Corporation).
+
+xegtao.glsl holds the ported functions: XeGTAO_CalculateEdges / PackEdges /
+UnpackEdges / CalculateNormal / FastACos, the Hilbert + R2 SpatioTemporalNoise,
+XeGTAO_MainPass, XeGTAO_DepthMIPFilter and XeGTAO_Denoise. Changes from upstream:
+- HLSL -> GLSL; full fp32 (no min16float path); depth taps go through the
+  includer's xe_sample_z(uv, mip) (refrakt keeps the 5 depth MIPs in one
+  R32F atlas image) instead of Texture2D.SampleLevel/GatherRed;
+- the main pass returns the visibility instead of packing it to UNORM (refrakt
+  stores RG16F = visibility + packed edges), the bent-normal / debug paths are
+  dropped;
+- XeGTAO_Denoise processes one pixel per invocation with texel loads instead of
+  two pixels with gathers (same weights and leak heuristic);
+- normals are flipped to face the camera (estimated depth can be noisy);
+- XeGTAO_MainPass has an optional far-side silhouette guard (XeGtaoConsts
+  silhouetteGuard / silhouetteRelGap, 0 = upstream behaviour): a sample much
+  nearer than the centre (by more than the radius and a share of z) and within
+  ~18 deg of the view ray drops the occlusion its slice side gathered and ends
+  that side (AO halos on the background next to silhouettes, 2026-12-13);
+- the per-pass compute entry points (prefilter, main, denoise) live in
+  ../../shaders/gtao_*.comp (refrakt, MIT-0).
+No SPIR-V is committed; glslangValidator compiles it at build time.

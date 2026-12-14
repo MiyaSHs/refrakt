@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: MIT-0
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "include/refrakt_common.glsl"
+
+// Clarity: mid-frequency local contrast. Luma is compared with a wide
+// Gaussian-weighted local mean (5x5 bilinear taps spaced radius/2 apart, so
+// each tap already averages 2x2 px); the difference is amplified in the
+// midtones, soft-limited, and applied as a luma ratio (hue kept).
+// p0 = strength, p1 = radius (px at 1080p, scales with the frame height),
+// p2 = midtone focus (0 = everywhere, 1 = midtones only), p3 = limit (max luma
+// change, display-referred), p4 = respect HUD (0/1, optionalNeeds requests
+// hud_mask): HUD texels are left out of the local mean (no dark/bright ring in
+// the scene around HUD elements) and HUD pixels keep their value (soft mask).
+void main()
+{
+    ivec2 px; vec2 uv;
+    if (!rfx_coords(px, uv)) return;
+    vec2 size = vec2(imageSize(uColor));
+    vec2 t = 1.0 / size;
+    float step = max(pc.p[1], 1.0) * (size.y / 1080.0) * 0.5;
+
+    vec3 c = rfx_to_display(texture(uInput, uv).rgb);
+    float L = rfx_luma(c);
+
+    // Gaussian 5x5, sigma ~ one tap spacing: weights 1 4 6 4 1 (binomial).
+    const float w5[5] = float[5](1.0, 4.0, 6.0, 4.0, 1.0);
+    bool hud = pc.p[4] > 0.5;
+    float sum = 0.0, wsum = 0.0;
+    for (int j = -2; j <= 2; ++j)
+        for (int i = -2; i <= 2; ++i) {
+            float w = w5[i + 2] * w5[j + 2];
+            vec2 o = vec2(i, j) * step * t;
+            if (hud) w *= 1.0 - clamp(texture(uHudMask, uv + o).r, 0.0, 1.0);
+            sum += w * rfx_luma(rfx_to_display(texture(uInput, uv + o).rgb));
+            wsum += w;
+        }
+    float mean = wsum > 1e-3 ? sum / wsum : L;
+
+    float d = L - mean;
+    float mid = mix(1.0, clamp(4.0 * L * (1.0 - L), 0.0, 1.0), clamp(pc.p[2], 0.0, 1.0));
+    float limit = max(pc.p[3], 1e-3);
+    float dL = limit * tanh(d * pc.p[0] * mid / limit);
+    float target = max(L + dL, 0.0);
+    // Luma ratio keeps hue and saturation; near black fall back to adding grey.
+    vec3 outc = L > 0.02 ? c * clamp(target / L, 0.5, 2.0) : c + vec3(dL);
+    if (hud) outc = mix(outc, c, clamp(texture(uHudMask, uv).r, 0.0, 1.0));
+    vec4 orig = imageLoad(uColor, px);
+    rfx_store(px, rfx_from_display(outc), orig.a);
+}

@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: MIT-0
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "include/refrakt_common.glsl"
+#include "include/refrakt_debug.glsl"
+
+// Debug view of the motion confidence (provider image "motion.2"; effects.json
+// rebinds uMotion to it). R = confidence 0..1 (fwd/bwd consistency).
+// p0 layout (0 fullscreen, 1 PiP), p1 PiP size, p2 PiP corner,
+// p3 colormap (0 red->green, 1 grey), p4 threshold line (pixels below it
+// blink; 0 = off).
+void main()
+{
+    ivec2 px; vec2 uv;
+    if (!rfx_coords(px, uv)) return;
+    vec2 suv; bool border;
+    if (!rfx_debug_place(px, uv, suv, border)) return;
+    vec4 src = imageLoad(uColor, px);
+    if (border) { imageStore(uColor, px, vec4(vec3(1.0), src.a)); return; }
+    float conf = clamp(texture(uMotion, suv).r, 0.0, 1.0);
+    vec3 c = pc.p[3] > 0.5 ? vec3(conf) : mix(vec3(0.9, 0.1, 0.1), vec3(0.1, 0.9, 0.2), conf);
+    if (pc.p[4] > 0.0 && conf < pc.p[4] && ((pc.frame >> 4u) & 1u) == 1u) c = vec3(1.0, 0.0, 1.0);
+    imageStore(uColor, px, vec4(c, src.a));
+}

@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: MIT-0
+// 64-bin luma histogram of one pyramid level into an SSBO (cleared by the host each frame).
+#version 460
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) uniform sampler2D uLevel;   // single-mip view
+layout(set = 0, binding = 1, std430) buffer Hist { uint bins[64]; uint total; } hist;
+layout(push_constant) uniform PC { ivec2 size; } pc;
+
+shared uint sBins[64];
+shared uint sCount;
+
+void main() {
+  uint li = gl_LocalInvocationIndex;
+  if (li < 64u) sBins[li] = 0u;
+  if (li == 0u) sCount = 0u;
+  barrier();
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (all(lessThan(p, pc.size))) {
+    float l = clamp(texelFetch(uLevel, p, 0).r, 0.0, 1.0);
+    uint b = min(uint(l * 64.0), 63u);
+    atomicAdd(sBins[b], 1u);
+    atomicAdd(sCount, 1u);
+  }
+  barrier();
+  if (li < 64u && sBins[li] != 0u) atomicAdd(hist.bins[li], sBins[li]);
+  if (li == 0u && sCount != 0u) atomicAdd(hist.total, sCount);
+}

@@ -1,0 +1,301 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: refrakt <refrakt@localhost>
+Date: Thu, 10 Dec 2026 21:10:00 -0300
+Subject: [PATCH] rendervulkan, WaylandBackend: don't composite into an output
+ image the host still holds
+
+Nested gamescope commits on its own vblank timer, not on the host's
+frame callbacks. When the host compositor stops releasing buffers for a
+while, 0003 swapped in spares (at most 4). Once all 7 images were held,
+it logged "all output images are still in use, reusing one" once and
+then, silently, wrote every frame into a buffer the host still held,
+possibly the one it scans out. With explicit sync (0004) this happens in
+a hidden kwin_wayland --virtual too: KWin held every buffer for about
+250 ms around a screenshot, and in one 4-minute run under GPU load the
+old code reused a held image about 400 times. Release points were also
+collected only in Present(), one composite after the image was picked.
+
+- IBackend::WaitForBufferRelease( timeout ): collects host releases,
+  and with a timeout waits for any pending explicit-sync release point
+  (drmSyncobjTimelineWait, WAIT_FOR_SUBMIT). Implemented by the Wayland
+  backend, forwarded by the deferred backend, no-op elsewhere.
+- vulkan_avoid_busy_output_image() collects releases first, then uses a
+  free image or spare, then adds a spare (up to 4 as before). When all
+  are held on a nested backend, it waits up to
+  refrakt_output_release_wait_ms (default 8) for a release, then drops
+  the frame: vulkan_composite() returns nullopt,
+  vulkan_composite_dropped_busy() is true, and the Wayland connector's
+  Present() returns -EBUSY without an error log. The host isn't showing
+  new frames meanwhile anyway. refrakt_output_busy_drop=0 restores the
+  reuse. Session backends (DRM) keep the stock reuse.
+- Waits, drops and reuses are logged (the 1st and every 100th) with each
+  image's gamescope and host reference counts.
+
+Env: gamescope_refrakt_output_release_wait_ms=N,
+gamescope_refrakt_output_busy_drop=0|1.
+---
+diff --git a/src/Backends/DeferredBackend.h b/src/Backends/DeferredBackend.h
+--- a/src/Backends/DeferredBackend.h
++++ b/src/Backends/DeferredBackend.h
+@@ -417,6 +417,12 @@
+             }
+         }
+ 
++        bool WaitForBufferRelease( uint64_t ulTimeoutNs ) override
++        {
++            std::shared_lock lock{ m_mutInit };
++            return m_bInittedChild && m_pChild->WaitForBufferRelease( ulTimeoutNs );
++        }
++
+ 	protected:
+ 
+ 		virtual void OnBackendBlobDestroyed( BackendBlob *pBlob ) override
+diff --git a/src/Backends/WaylandBackend.cpp b/src/Backends/WaylandBackend.cpp
+--- a/src/Backends/WaylandBackend.cpp
++++ b/src/Backends/WaylandBackend.cpp
+@@ -514,6 +514,8 @@
+         bool SetReleasePoint( wp_linux_drm_syncobj_surface_v1 *pSyncobjSurface );
+         // True (and released) once that release point has signalled.
+         bool PollReleasePoint();
++        uint32_t GetReleaseSyncobj() const { return m_uReleaseSyncobj; }
++        uint64_t GetReleasePoint() const { return m_ulReleasePoint; }
+ 
+     private:
+         CWaylandBackend *m_pBackend = nullptr;
+@@ -767,6 +769,7 @@
+         bool SetAcquirePoint( wp_linux_drm_syncobj_surface_v1 *pSyncobjSurface );
+         void AddPendingRelease( CWaylandFb *pFb ) { m_PendingReleaseFbs.push_back( pFb ); }
+         void PollPendingReleases();
++        virtual bool WaitForBufferRelease( uint64_t ulTimeoutNs ) override;
+         frog_color_management_factory_v1 *GetFrogColorManagementFactory() const { return m_pFrogColorMgmtFactory; }
+         wp_color_manager_v1 *GetWPColorManager() const { return m_pWPColorManager; }
+         wp_image_description_v1 *GetWPImageDescription( GamescopeAppTextureColorspace eColorspace ) const { return m_pWPImageDescriptions[ (uint32_t)eColorspace ]; }
+@@ -1233,6 +1236,9 @@
+ 
+                 if ( !oCompositeResult )
+                 {
++                    // Dropped on purpose: the host still holds every output image (logged there).
++                    if ( vulkan_composite_dropped_busy() )
++                        return -EBUSY;
+                     xdg_log.errorf( "vulkan_composite failed" );
+                     return -EINVAL;
+                 }
+@@ -2388,6 +2394,30 @@
+         std::erase_if( m_PendingReleaseFbs, []( CWaylandFb *pFb ) { return pFb->PollReleasePoint(); } );
+     }
+ 
++    bool CWaylandBackend::WaitForBufferRelease( uint64_t ulTimeoutNs )
++    {
++        const size_t zBefore = m_PendingReleaseFbs.size();
++        PollPendingReleases();
++        if ( m_PendingReleaseFbs.size() < zBefore || ulTimeoutNs == 0 || m_PendingReleaseFbs.empty() )
++            return m_PendingReleaseFbs.size() < zBefore;
++
++        std::vector<uint32_t> handles;
++        std::vector<uint64_t> points;
++        for ( CWaylandFb *pFb : m_PendingReleaseFbs )
++        {
++            handles.push_back( pFb->GetReleaseSyncobj() );
++            points.push_back( pFb->GetReleasePoint() );
++        }
++        timespec now;
++        clock_gettime( CLOCK_MONOTONIC, &now );
++        const int64_t nDeadline = int64_t( now.tv_sec ) * 1'000'000'000ll + now.tv_nsec + int64_t( ulTimeoutNs );
++        // WAIT_FOR_SUBMIT: the host may not have attached a fence to the point yet.
++        drmSyncobjTimelineWait( g_device.drmRenderFd(), handles.data(), points.data(), uint32_t( handles.size() ),
++            nDeadline, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, nullptr );
++        PollPendingReleases();
++        return m_PendingReleaseFbs.size() < zBefore;
++    }
++
+     bool CWaylandBackend::PollState()
+     {
+         wl_display_flush( m_pDisplay );
+diff --git a/src/backend.h b/src/backend.h
+--- a/src/backend.h
++++ b/src/backend.h
+@@ -425,6 +425,11 @@
+ 
+         virtual void OnEndFrame() = 0;
+ 
++        // refrakt: buffers the host compositor still holds (explicit-sync release
++        // points). Collects the ones released by now and, with ulTimeoutNs > 0, waits
++        // up to that long for any other. True if any buffer was released.
++        virtual bool WaitForBufferRelease( uint64_t ulTimeoutNs ) { return false; }
++
+         static IBackend *Get();
+         template <typename T>
+         static bool Set();
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -134,6 +134,8 @@
+ gamescope::ConVar<int> cv_refrakt_output_linear{ "refrakt_output_linear", -1, "Output images with the LINEAR modifier: 0 = no (backend's modifiers), 1 = yes, -1 = auto (yes for nested backends on NVIDIA)." };
+ gamescope::ConVar<int> cv_refrakt_output_clear{ "refrakt_output_clear", 1, "Clear output images: 0 = never, 1 = once when created, 2 = before every composite (debug)." };
+ gamescope::ConVar<int> cv_refrakt_output_gbm{ "refrakt_output_gbm", 0, "Allocate output images with GBM (SCANOUT) and import them into Vulkan, so a parent compositor can scan them out (NVIDIA: physically contiguous memory). 0 = no, 1 = yes, -1 = auto (nested backends on NVIDIA)." };
++gamescope::ConVar<int> cv_refrakt_output_release_wait_ms{ "refrakt_output_release_wait_ms", 8, "When every output image is still held by the host compositor, wait up to this long (ms) for one to be released." };
++gamescope::ConVar<int> cv_refrakt_output_busy_drop{ "refrakt_output_busy_drop", 1, "When every output image is still held after refrakt_output_release_wait_ms: 1 = drop this frame, 0 = reuse one (stock behaviour; may overwrite a buffer the host scans out)." };
+ gamescope::ConVar<int> cv_refrakt_output_8bit{ "refrakt_output_8bit", 0, "Nested backends: 1 = 8-bit output images (XRGB8888) instead of 10-bit." };
+ 
+ static std::map< VkFormat, std::map< uint64_t, VkDrmFormatModifierPropertiesEXT > > DRMModifierProps = {};
+@@ -3760,36 +3762,113 @@
+ // Swap a free spare into that slot instead (wl_buffer.release returns them).
+ static constexpr size_t k_nMaxSpareOutputImages = 4;
+ 
+-static void vulkan_avoid_busy_output_image()
++// Output images (and spares) by reference: tex = gamescope refs, fb = held by the host.
++static std::string vulkan_output_image_refs()
++{
++	std::string str;
++	auto add = [&]( const char *pszTag, gamescope::OwningRc<CVulkanTexture> &p )
++	{
++		if ( !p )
++			return;
++		char buf[48];
++		snprintf( buf, sizeof( buf ), " %s(tex %u fb %u)", pszTag, p->GetRefCount(), p->GetBackendFb() ? p->GetBackendFb()->GetRefCount() : 0u );
++		str += buf;
++	};
++	for ( auto &p : g_output.outputImages )
++		add( "o", p );
++	for ( auto &p : g_output.outputImagesSpare )
++		add( "s", p );
++	return str;
++}
++
++// Makes the slot's image a free one: the slot itself, or a free spare swapped in.
++static bool vulkan_take_free_output_image( gamescope::OwningRc<CVulkanTexture> &pSlot )
++{
++	if ( !pSlot->IsInUse() )
++		return true;
++	for ( gamescope::OwningRc<CVulkanTexture> &pSpare : g_output.outputImagesSpare )
++	{
++		if ( pSpare && !pSpare->IsInUse() )
++		{
++			std::swap( pSlot, pSpare );
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool s_bCompositeDroppedBusy = false;
++
++// True if the last vulkan_composite() failed only because every output image was
++// still held by the host (the frame was dropped on purpose; not an error).
++bool vulkan_composite_dropped_busy()
++{
++	return s_bCompositeDroppedBusy;
++}
++
++// False: no free output image, drop the frame.
++static bool vulkan_avoid_busy_output_image()
+ {
+ 	VulkanOutput_t *pOutput = &g_output;
+ 	gamescope::OwningRc<CVulkanTexture> &pSlot = pOutput->outputImages[ pOutput->nOutImage ];
+ 	if ( !pSlot || !pSlot->IsInUse() || pOutput->outputImagesPartialOverlay[ pOutput->nOutImage ] )
+-		return;
++		return true;
++
++	// The backend only collects host releases at Present, one composite late: collect them now.
++	GetBackend()->WaitForBufferRelease( 0 );
++	if ( vulkan_take_free_output_image( pSlot ) )
++		return true;
+ 
+-	for ( gamescope::OwningRc<CVulkanTexture> &pSpare : pOutput->outputImagesSpare )
++	if ( pOutput->outputImagesSpare.size() < k_nMaxSpareOutputImages )
+ 	{
+-		if ( pSpare && !pSpare->IsInUse() )
++		gamescope::OwningRc<CVulkanTexture> pNew;
++		if ( vulkan_init_output_image( pNew, pSlot->width(), pSlot->height(), pSlot->drmFormat(), vulkan_output_image_flags() ) )
+ 		{
+-			std::swap( pSlot, pSpare );
+-			return;
++			vk_log.infof( "output image %u still in use, adding spare %zu:%s", pOutput->nOutImage, pOutput->outputImagesSpare.size() + 1, vulkan_output_image_refs().c_str() );
++			pOutput->outputImagesSpare.push_back( std::move( pSlot ) );
++			pSlot = std::move( pNew );
++			return true;
+ 		}
+ 	}
+ 
+-	if ( pOutput->outputImagesSpare.size() >= k_nMaxSpareOutputImages )
++	// Every image is held: the host stopped releasing for a while (seen in KWin
++	// for ~250 ms around a screenshot, longer under GPU load) while we kept
++	// committing on our own vblank timer. Wait a little for a release; then drop
++	// this frame rather than write into a buffer the host may be scanning out
++	// (the host isn't showing new frames meanwhile anyway).
++	// Session backends (DRM) track KMS holds without release points: keep the stock reuse there.
++	const bool bNested = !GetBackend()->IsSessionBased();
++	const uint64_t ulStart = get_time_in_nanos();
++	const int nBudgetMs = bNested ? int( cv_refrakt_output_release_wait_ms ) : 0;
++	const uint64_t ulBudget = uint64_t( std::max( nBudgetMs, 0 ) ) * 1'000'000ull;
++	bool bFree = false;
++	for ( ;; )
+ 	{
+-		static bool s_bWarned = false;
+-		if ( !std::exchange( s_bWarned, true ) )
+-			vk_log.errorf( "all output images are still in use, reusing one" );
+-		return;
++		const uint64_t ulWaited = get_time_in_nanos() - ulStart;
++		if ( ulWaited >= ulBudget )
++			break;
++		GetBackend()->WaitForBufferRelease( ulBudget - ulWaited );
++		if ( ( bFree = vulkan_take_free_output_image( pSlot ) ) )
++			break;
+ 	}
++	const double flWaitedMs = ( get_time_in_nanos() - ulStart ) / 1'000'000.0;
+ 
+-	gamescope::OwningRc<CVulkanTexture> pNew;
+-	if ( !vulkan_init_output_image( pNew, pSlot->width(), pSlot->height(), pSlot->drmFormat(), vulkan_output_image_flags() ) )
+-		return;
+-	vk_log.infof( "output image %u still in use, adding spare %zu", pOutput->nOutImage, pOutput->outputImagesSpare.size() + 1 );
+-	pOutput->outputImagesSpare.push_back( std::move( pSlot ) );
+-	pSlot = std::move( pNew );
++	static uint32_t s_uWaits = 0, s_uDrops = 0, s_uReuses = 0;
++	if ( bFree )
++	{
++		if ( ( ++s_uWaits % 100 ) == 1 )
++			vk_log.infof( "all output images were held, waited %.1f ms for a release (%u times so far)", flWaitedMs, s_uWaits );
++		return true;
++	}
++	if ( bNested && cv_refrakt_output_busy_drop != 0 )
++	{
++		if ( ( ++s_uDrops % 100 ) == 1 )
++			vk_log.infof( "all output images held by the host after %.1f ms, dropping the frame (%u so far):%s", flWaitedMs, s_uDrops, vulkan_output_image_refs().c_str() );
++		return false;
++	}
++	if ( ( ++s_uReuses % 100 ) == 1 )
++		vk_log.errorf( "all output images are still in use after %.1f ms, reusing one (%u times so far):%s", flWaitedMs, s_uReuses, vulkan_output_image_refs().c_str() );
++	return true;
+ }
+ 
+ bool vulkan_remake_output_images()
+@@ -4726,8 +4805,12 @@
+ 	if ( !pOutputOverride && !vulkan_ensure_output_images() )
+ 		return std::nullopt;
+ 
+-	if ( !pOutputOverride && !partial && !GetBackend()->UsesVulkanSwapchain() )
+-		vulkan_avoid_busy_output_image();
++	s_bCompositeDroppedBusy = false;
++	if ( !pOutputOverride && !partial && !GetBackend()->UsesVulkanSwapchain() && !vulkan_avoid_busy_output_image() )
++	{
++		s_bCompositeDroppedBusy = true;
++		return std::nullopt;
++	}
+ 
+ 	gamescope::Rc<CVulkanTexture> compositeImage;
+ 	if ( pOutputOverride )
+diff --git a/src/rendervulkan.hpp b/src/rendervulkan.hpp
+--- a/src/rendervulkan.hpp
++++ b/src/rendervulkan.hpp
+@@ -477,6 +477,8 @@
+ gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_bits( uint32_t width, uint32_t height, uint32_t contentWidth, uint32_t contentHeight, uint32_t drmFormat, CVulkanTexture::createFlags texCreateFlags, void *bits );
+ gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( struct wlr_buffer *buf, gamescope::OwningRc<gamescope::IBackendFb> pBackendFb );
+ 
++// refrakt: the last vulkan_composite() dropped its frame because the host held every output image.
++bool vulkan_composite_dropped_busy();
+ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pScreenshotTexture, bool partial, gamescope::Rc<CVulkanTexture> pOutputOverride = nullptr, bool increment = true, std::unique_ptr<CVulkanCmdBuffer> pInCommandBuffer = nullptr );
+ void vulkan_wait( uint64_t ulSeqNo, bool bReset );
+ gamescope::Rc<CVulkanTexture> vulkan_get_last_output_image( bool partial, bool defer );
+-- 
+2.47.0
+

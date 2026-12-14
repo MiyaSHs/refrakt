@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT-0
+[Desktop Entry]
+Type=Application
+Name=refrakt
+GenericName=Game post-processing
+Comment=Pick a game, choose a look, play
+Exec=refrakt-panel
+Icon=preferences-desktop-display
+Terminal=false
+NoDisplay=true
+Categories=Settings;Game;
+X-KDE-Shortcuts=Home
+Actions=window;
+
+[Desktop Action window]
+Name=Open as a window
+Exec=refrakt-panel --window

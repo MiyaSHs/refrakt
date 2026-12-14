@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: MIT-0
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "include/refrakt_common.glsl"
+#include "include/refrakt_debug.glsl"
+
+// Debug view of the depth provider (uDepth.r, inverse depth 1 near .. 0 far).
+// p0 layout (0 fullscreen, 1 PiP), p1 PiP size, p2 PiP corner,
+// p3 colormap (0 grey, 1 colour ramp), p4 gamma, p5 sky cutoff (inverse depth
+// below this is tinted magenta; 0 = off).
+void main()
+{
+    ivec2 px; vec2 uv;
+    if (!rfx_coords(px, uv)) return;
+    vec2 suv; bool border;
+    if (!rfx_debug_place(px, uv, suv, border)) return;
+    vec4 src = imageLoad(uColor, px);
+    if (border) { imageStore(uColor, px, vec4(vec3(1.0), src.a)); return; }
+    float d = texture(uDepth, suv).r;
+    float t = pow(clamp(d, 0.0, 1.0), 1.0 / max(pc.p[4], 0.05));
+    vec3 c = pc.p[3] > 0.5 ? rfx_ramp(t) : vec3(t);
+    if (pc.p[5] > 0.0 && d < pc.p[5]) c = mix(c, vec3(0.8, 0.0, 0.8), 0.6);
+    imageStore(uColor, px, vec4(c, src.a));
+}

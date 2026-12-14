@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: MIT-0
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "include/refrakt_common.glsl"
+
+// Does nothing visible: load/store round trip (chain/timing test).
+void main()
+{
+    ivec2 px; vec2 uv;
+    if (!rfx_coords(px, uv)) return;
+    imageStore(uColor, px, imageLoad(uColor, px));
+}

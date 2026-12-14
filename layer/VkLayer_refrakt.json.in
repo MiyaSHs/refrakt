@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT-0
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_REFRAKT_post",
+    "type": "GLOBAL",
+    "library_path": "@LIB_PATH@",
+    "api_version": "1.4.0",
+    "implementation_version": "1",
+    "description": "refrakt post-processing (Linux ReShade-like) layer",
+    "functions": {
+      "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
+    },
+    "enable_environment": { "REFRAKT": "1" },
+    "disable_environment": { "REFRAKT_DISABLE": "1" }
+  }
+}

@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: refrakt <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 00:10:00 -0300
+Subject: [PATCH] main: skip static destructors at exit with the refrakt hook
+
+Once NVIDIA optical flow has run in the refrakt hook, the driver registers its
+own exit handlers at run time; they run before gamescope's static destructors
+and tear the Vulkan driver down, so ~CVulkanDevice, ~VulkanOutput_t and the
+hook's output textures crash (SIGSEGV on 5 of 6 exits). With the hook active,
+end with _exit(0) after the normal shutdown (children waited for, wlserver
+shut down) instead of returning from main().
+---
+diff --git a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1125,6 +1125,17 @@
+ 
+ 	gamescope::Process::KillAllChildren( getpid(), SIGTERM );
+ 	gamescope::Process::WaitForAllChildren();
++
++	// refrakt hook: once NVIDIA optical flow has run, the driver's own exit handlers
++	// (registered at run time, so they run before gamescope's static destructors)
++	// tear the Vulkan driver down; ~CVulkanDevice / ~VulkanOutput_t / the hook's
++	// output textures then call into it and crash on most exits. Everything that
++	// matters is shut down above: leave without the static destructors.
++	if ( vulkan_refrakt_hook_active() )
++	{
++		fflush( nullptr );
++		_exit( 0 );
++	}
+ }
+ 
+ static void steamCompMgrThreadRun(int argc, char **argv)
+diff --git a/src/refrakt_gshook.h b/src/refrakt_gshook.h
+--- a/src/refrakt_gshook.h
++++ b/src/refrakt_gshook.h
+@@ -210,6 +210,12 @@
+ 		s.bPending = true;
+ 	}
+ 
++	// The hook is loaded (main(): skip static destructors at exit, see vulkan_refrakt_hook_active()).
++	static bool Active()
++	{
++		return s.pfnProcess != nullptr;
++	}
++
+ 	// vulkan_composite(), after submit.
+ 	static void Submitted( uint64_t ulSeq )
+ 	{
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -4095,6 +4095,11 @@
+ 
+ #include "refrakt_gshook.h"
+ 
++bool vulkan_refrakt_hook_active()
++{
++	return refrakt_gs::Active();
++}
++
+ bool vulkan_init( VkInstance instance, VkSurfaceKHR surface )
+ {
+ 	static bool s_bInitted = false;
+diff --git a/src/rendervulkan.hpp b/src/rendervulkan.hpp
+--- a/src/rendervulkan.hpp
++++ b/src/rendervulkan.hpp
+@@ -470,6 +470,7 @@
+ 
+ VkInstance vulkan_get_instance(void);
+ bool vulkan_init(VkInstance instance, VkSurfaceKHR surface);
++bool vulkan_refrakt_hook_active();
+ bool vulkan_init_formats(void);
+ bool vulkan_make_output();
+ 
+-- 
+2.47.0
+

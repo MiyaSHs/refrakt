@@ -1,0 +1,401 @@
+{
+ "jobs": {
+  "main": {
+   "out": "~/.cache/refrakt/train-multi/main-hero",
+   "track": "hold-quality",
+   "init": "~/.cache/refrakt/train-multi/zoo/refrakt-depth-v9.pt",
+   "args": [
+    "--start",
+    "da2s",
+    "--minutes",
+    "100000",
+    "--eval-minutes",
+    "20",
+    "--eval-frames",
+    "120",
+    "--rescan-minutes",
+    "5",
+    "--save-minutes",
+    "10",
+    "--shares",
+    "gmod=ramp,cp2077=0.3,palworld=0.4,tf2=0.3,ggst=0.1!,hero=0.3!,void=0.1!",
+    "--no-teacher",
+    "--w-distill",
+    "0",
+    "--w-log",
+    "0",
+    "--w-sky",
+    "0.03",
+    "--sky-erode",
+    "3",
+    "--workers",
+    "1"
+   ],
+   "capped": {
+    "batch": 4,
+    "cap": 3.5,
+    "workers": 1
+   },
+   "full": {
+    "batch": 4,
+    "cap": 3.5,
+    "lr_scale": 1.2,
+    "workers": 1
+   },
+   "enabled": false,
+   "hold_note": "2026-12-11: paused - main-hero is on the noisy recipe (v9 init + GMod ramp); restart with the ablation winner"
+  },
+  "fast": {
+   "out": "~/.cache/refrakt/train-multi/fast-l8",
+   "track": "hold-gmod-clean",
+   "init": "~/.cache/refrakt/train-tf2/da2s/student.pt",
+   "args": [
+    "--start",
+    "da2s-l8",
+    "--lr-backbone",
+    "2e-5",
+    "--lr-head",
+    "1e-4",
+    "--minutes",
+    "100000",
+    "--eval-minutes",
+    "20",
+    "--eval-frames",
+    "120",
+    "--rescan-minutes",
+    "5",
+    "--save-minutes",
+    "10",
+    "--shares",
+    "gmod=ramp,cp2077=0.3,palworld=0.4,tf2=0.3,ggst=0.1!",
+    "--no-teacher",
+    "--w-distill",
+    "0"
+   ],
+   "capped": {
+    "batch": 4,
+    "cap": 2.5,
+    "workers": 1,
+    "optional": true,
+    "off": true
+   },
+   "full": {
+    "batch": 8,
+    "cap": 3.0,
+    "lr_scale": 1.4,
+    "workers": 1
+   },
+   "track_held": "fast",
+   "enabled": false
+  },
+  "hq": {
+   "module": [
+    "refrakt_ml.hq",
+    "train"
+   ],
+   "out": "~/.cache/refrakt/train-multi/hq",
+   "track": "refiner",
+   "args": [
+    "--crop",
+    "384",
+    "--save-minutes",
+    "10"
+   ],
+   "capped": {
+    "batch": 2,
+    "cap": 1.5,
+    "workers": 1,
+    "optional": true,
+    "off": true
+   },
+   "full": {
+    "batch": 2,
+    "cap": 1.5,
+    "workers": 1
+   },
+   "enabled": false
+  },
+  "da3l": {
+   "out": "~/.cache/refrakt/train-multi/hq-da3l-prior",
+   "track": "hq",
+   "args": [
+    "--start",
+    "da3mono-l",
+    "--minutes",
+    "100000",
+    "--eval-minutes",
+    "20",
+    "--eval-frames",
+    "120",
+    "--rescan-minutes",
+    "5",
+    "--save-minutes",
+    "20",
+    "--shares",
+    "gmod=ramp,cp2077=0.3,palworld=0.4,tf2=0.3,ggst=0.2!,hero=0.3!,void=0.1!",
+    "--no-teacher",
+    "--w-distill",
+    "0",
+    "--w-log",
+    "0",
+    "--w-sky",
+    "0.1",
+    "--sky-erode",
+    "3",
+    "--workers",
+    "0",
+    "--freeze-blocks",
+    "20",
+    "--frozen-bf16",
+    "--grad-ckpt",
+    "--lr-backbone",
+    "1e-6",
+    "--lr-head",
+    "5e-6",
+    "--baseline",
+    "",
+    "--stylized-boost",
+    "5",
+    "--w-edge",
+    "0.6",
+    "--w-flat",
+    "2.5",
+    "--prior",
+    "~/.cache/refrakt/train-multi/prior",
+    "--w-prior",
+    "3.0",
+    "--l2sp",
+    "2e-3",
+    "--eval-fp32",
+    "--art-eval",
+    "--gate-ref"
+   ],
+   "capped": {
+    "batch": 1,
+    "cap": 3.5,
+    "workers": 0,
+    "optional": true
+   },
+   "full": {
+    "batch": 1,
+    "cap": 3.5,
+    "workers": 0,
+    "optional": true
+   },
+   "enabled": false,
+   "gmod_ok": true,
+   "ram_stop_gb": 3.0,
+   "ram_start_gb": 7.5,
+   "hours": [
+    0,
+    1,
+    3,
+    4,
+    6,
+    7,
+    9,
+    10,
+    12,
+    13,
+    15,
+    16,
+    18,
+    19,
+    21,
+    22
+   ],
+   "ram_start_oom_gb": 8.5,
+   "scope": {
+    "MemoryHigh": "4.5G",
+    "MemoryMax": "5G",
+    "MemorySwapMax": "1G",
+    "oom_score_adj": 900
+   }
+  },
+  "fast392": {
+   "out": "~/.cache/refrakt/train-multi/fast-392-c3",
+   "track": "fast",
+   "init": "~/.cache/refrakt/train-multi/clean-ckpt/fast392-c2-best-2025.pt",
+   "args": [
+    "--start",
+    "da2s",
+    "--h",
+    "224",
+    "--w",
+    "392",
+    "--minutes",
+    "100000",
+    "--eval-minutes",
+    "20",
+    "--eval-frames",
+    "120",
+    "--rescan-minutes",
+    "5",
+    "--save-minutes",
+    "10",
+    "--shares",
+    "gmod=ramp,cp2077=0.3,palworld=0.4,tf2=0.3,ggst=0.1!",
+    "--no-teacher",
+    "--w-distill",
+    "0",
+    "--w-log",
+    "0",
+    "--w-sky",
+    "0.03",
+    "--sky-erode",
+    "3",
+    "--workers",
+    "1"
+   ],
+   "capped": {
+    "batch": 4,
+    "cap": 2.6,
+    "workers": 1,
+    "optional": true
+   },
+   "full": {
+    "batch": 8,
+    "cap": 3.0,
+    "lr_scale": 1.2,
+    "workers": 1,
+    "optional": true
+   },
+   "enabled": false,
+   "gmod_ok": true,
+   "ram_stop_gb": 5.0,
+   "ram_start_gb": 8.5,
+   "hours": [
+    2,
+    5,
+    8,
+    11,
+    14,
+    17,
+    20,
+    23
+   ]
+  }
+ },
+ "label": {
+  "enabled": false,
+  "min_invalid": 0.03,
+  "refine": 1,
+  "need_gb": 7.0,
+  "skip": [
+   "tf2",
+   "tf2-lora"
+  ]
+ },
+ "speed_suite": [
+  [
+   "refrakt_ml.trt_bench",
+   "--onnx",
+   "~/.local/share/refrakt/models/refrakt-depth-tf2-v0.onnx",
+   "--int8",
+   "--json",
+   "~/.cache/refrakt/train-multi/bench/speed.jsonl"
+  ],
+  [
+   "refrakt_ml.trt_bench",
+   "--onnx",
+   "~/.local/share/refrakt/models/refrakt-depth-best.onnx",
+   "--int8",
+   "--json",
+   "~/.cache/refrakt/train-multi/bench/speed.jsonl"
+  ],
+  [
+   "refrakt_ml.trt_bench",
+   "--arch",
+   "da2s",
+   "--res",
+   "392x224,322x182",
+   "--int8",
+   "--json",
+   "~/.cache/refrakt/train-multi/bench/speed.jsonl"
+  ],
+  [
+   "refrakt_ml.trt_bench",
+   "--arch",
+   "da2s-l8",
+   "--res",
+   "518x294,392x224",
+   "--int8",
+   "--json",
+   "~/.cache/refrakt/train-multi/bench/speed.jsonl"
+  ],
+  [
+   "refrakt_ml.trt_bench",
+   "--arch",
+   "da2s-l6",
+   "--res",
+   "518x294,392x224",
+   "--json",
+   "~/.cache/refrakt/train-multi/bench/speed.jsonl"
+  ],
+  [
+   "refrakt_ml.trt_bench",
+   "--arch",
+   "cnn-mnv4m",
+   "--res",
+   "518x294",
+   "--int8",
+   "--json",
+   "~/.cache/refrakt/train-multi/bench/speed.jsonl"
+  ],
+  [
+   "refrakt_ml.trt_bench",
+   "--arch",
+   "cnn-effvitb1",
+   "--res",
+   "518x294",
+   "--json",
+   "~/.cache/refrakt/train-multi/bench/speed.jsonl"
+  ],
+  [
+   "refrakt_ml.evaluate_multi",
+   "--trt-engine",
+   "~/.cache/refrakt/train-multi/bench/refrakt-depth-tf2-v0.int8.engine",
+   "--json",
+   "~/.cache/refrakt/train-multi/bench/acc-v0-int8.json"
+  ],
+  [
+   "refrakt_ml.evaluate_multi",
+   "--trt-engine",
+   "~/.cache/refrakt/train-multi/bench/refrakt-depth-tf2-v0.fp16.engine",
+   "--json",
+   "~/.cache/refrakt/train-multi/bench/acc-v0-fp16.json"
+  ],
+  [
+   "refrakt_ml.hq",
+   "eval",
+   "--coarse",
+   "moge3",
+   "--refine",
+   "1",
+   "--max-frames",
+   "60",
+   "--json",
+   "~/.cache/refrakt/train-multi/bench/hq-moge3-ssr1.json"
+  ],
+  [
+   "refrakt_ml.hq",
+   "eval",
+   "--coarse",
+   "student",
+   "--max-frames",
+   "60",
+   "--json",
+   "~/.cache/refrakt/train-multi/bench/hq-student-v0.json"
+  ]
+ ],
+ "final_promote_at": "04:00",
+ "alternate": {
+  "jobs": [
+   "main",
+   "da3l"
+  ],
+  "slot_min": 90,
+  "when_gmod_ge": 2
+ },
+ "hold_note": "all jobs disabled: nothing auto-restarts until re-enabled by hand"
+}

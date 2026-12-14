@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: MIT-0
+// VK_FORMAT_R16G16_SFIXED5_NV (viewed as R16G16_SINT) -> RG16F, in luma px.
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform isampler2D uFwd;
+layout(set = 0, binding = 1) uniform isampler2D uBwd;
+layout(set = 0, binding = 2, rg16f) uniform writeonly image2D uOutFwd;
+layout(set = 0, binding = 3, rg16f) uniform writeonly image2D uOutBwd;
+layout(push_constant) uniform PC { ivec2 grid; } pc;
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(p, pc.grid))) return;
+  imageStore(uOutFwd, p, vec4(vec2(texelFetch(uFwd, p, 0).rg) / 32.0, 0.0, 0.0));
+  imageStore(uOutBwd, p, vec4(vec2(texelFetch(uBwd, p, 0).rg) / 32.0, 0.0, 0.0));
+}

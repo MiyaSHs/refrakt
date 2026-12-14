@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MIT-0
+// refrakt_ssr last pass (full resolution; refrakt's own, after AMD FidelityFX
+// SSSR + its reflections denoiser): depth-aware upsample of the denoised
+// reflection and composite with Schlick Fresnel.
+//   amount = reflectivity (ssr_prep) x F(f0, N.V)            (x (1 - HUD))
+//   out    = mix(colour, reflection, amount)    blend 0 (energy conserving)
+//          = colour + amount x reflection       blend 1 (additive)
+// Misses carry the pixel's own colour (SSSR fallback, refrakt local change), so
+// they fade back to the original picture instead of cutting off.
+// Upsample: 3x3 trace texels around the pixel, tent x relative depth x normal
+// similarity; reflection colour only from reflective texels (classify writes 0
+// on the others), the amount from all of them so mask borders stay soft.
+// Detail: SSSR works on the trace-res colour, and a miss returns that (block
+// mean) colour; adding back lin - colour(trace res, bilinear) makes a miss
+// exactly the source pixel (no softening) and keeps the surface's own fine
+// detail under a reflection.
+// tIn: 0 radiance (denoised, or raw for debug 7), 1 normal, 2 material,
+// 3 trace depth (inverse depth), 4 full-res depth, 5 hud_mask, 6 trace colour.
+// p: 0 f0, 1 blend, 2 debug, 3 respect HUD, 4 sky cutoff.
+// debug: 1 reflection, 2 amount, 3 reflectivity, 4 roughness, 5 normals,
+//        6 hit confidence, 7 raw SSSR (no denoiser).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "ssr_common.glsl"
+
+layout(set = 0, binding = 0) uniform sampler2D tRadiance;
+layout(set = 0, binding = 1) uniform sampler2D tNormal;
+layout(set = 0, binding = 2) uniform sampler2D tMaterial;
+layout(set = 0, binding = 3) uniform sampler2D tTraceDepth;
+layout(set = 0, binding = 4) uniform sampler2D tDepth;
+layout(set = 0, binding = 5) uniform sampler2D tHud;
+layout(set = 0, binding = 6) uniform sampler2D tColorLow;
+layout(set = 0, binding = 10, rgba16f) uniform image2D ioColor;
+
+void main()
+{
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(px, ivec2(pc.full)))) return;
+    vec4 src = imageLoad(ioColor, px);
+    vec2 uv = (vec2(px) + 0.5) * pc.invFull;
+    int dbg = int(pc.p[2] + 0.5);
+    float pw = ssr_flag(SSR_FLAG_HDR) ? SSR_PAPER_WHITE : 1.0;
+
+    float d = texelFetch(tDepth, px, 0).r;
+    if (!(d >= pc.p[4])) {  // sky / invalid: untouched (debug views black)
+        if (dbg != 0) imageStore(ioColor, px, vec4(0.0, 0.0, 0.0, src.a));
+        return;
+    }
+    float z = ssr_view_z(clamp(d, 0.0, 1.0));
+    vec3 V = normalize(ssr_view_pos(uv, clamp(d, 0.0, 1.0)));
+
+    ivec2 lo = ivec2(pc.size);
+    vec2 f = uv * pc.size - 0.5;
+    ivec2 c = clamp(ivec2(floor(f + 0.5)), ivec2(0), lo - 1);
+    vec3 sumR = vec3(0.0);
+    float wR = 0.0, sumA = 0.0, wA = 0.0, bestD = 1e9;
+    vec4 bestM = vec4(0.0);
+    vec3 bestN = vec3(0.0, 0.0, -1.0);
+    for (int j = -1; j <= 1; ++j)
+        for (int i = -1; i <= 1; ++i) {
+            ivec2 q = clamp(c + ivec2(i, j), ivec2(0), lo - 1);
+            float zq = ssr_view_z(texelFetch(tTraceDepth, q, 0).r);
+            float dz = abs(zq - z) / z;
+            float ws = max(0.0, 1.0 - length(vec2(c + ivec2(i, j)) - f) / 1.5);
+            float rr = dz / 0.02;
+            float w = ws * exp(-rr * rr);
+            vec4 m = texelFetch(tMaterial, q, 0);
+            vec3 n = texelFetch(tNormal, q, 0).xyz;
+            if (dz < bestD) { bestD = dz; bestM = m; bestN = n; }
+            sumA += w * m.g;
+            wA += w;
+            if (m.g > 0.0) {
+                vec3 r = texelFetch(tRadiance, q, 0).rgb;
+                if (!(any(isnan(r)) || any(isinf(r)))) {
+                    sumR += w * r;
+                    wR += w;
+                }
+            }
+        }
+    float refl = wA > 1e-4 ? sumA / wA : bestM.g;
+    vec3 R = wR > 1e-4 ? sumR / wR : vec3(0.0);
+    vec3 N = normalize(dot(bestN, bestN) > 0.01 ? bestN : vec3(0.0, 0.0, -1.0));
+
+    float f0 = clamp(pc.p[0], 0.0, 1.0);
+    float nv = clamp(dot(N, -V), 0.0, 1.0);
+    float x = 1.0 - nv;
+    float F = f0 + (1.0 - f0) * x * x * x * x * x;
+    float amount = clamp(refl * F, 0.0, 1.0);
+    if (wR <= 1e-4) amount = 0.0;
+    if (pc.p[3] > 0.5 && ssr_flag(SSR_FLAG_HUD)) amount *= 1.0 - clamp(textureLod(tHud, uv, 0.0).r, 0.0, 1.0);
+
+    vec3 lin = ssr_to_linear(src.rgb);
+    vec3 o;
+    switch (dbg) {
+        case 1: case 7: o = ssr_from_linear(R); break;
+        case 2: o = vec3(amount) * pw; break;
+        case 3: o = vec3(refl) * pw; break;
+        case 4: o = vec3(bestM.r) * pw; break;
+        case 5: o = (N * vec3(0.5, 0.5, -0.5) + 0.5) * pw; break;
+        case 6: o = vec3(bestM.b) * pw; break;
+        default: {
+            if (pc.size.x < pc.full.x) R = max(R + lin - textureLod(tColorLow, uv, 0.0).rgb, vec3(0.0));
+            vec3 m = pc.p[1] > 0.5 ? lin + amount * R : mix(lin, R, amount);
+            o = ssr_saturate(ssr_from_linear(m));
+        }
+    }
+    imageStore(ioColor, px, vec4(o, src.a));
+}

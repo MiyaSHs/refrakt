@@ -1,0 +1,37 @@
+#version 460
+// SPDX-License-Identifier: MIT-0
+// Guided (joint-bilateral) upsample of a low-res effect's delta:
+//   color(p) += sum_q w(p,q) * (lowOut(q) - lowSrc(q)) / sum_q w(p,q)
+//   w = bilinear(p,q) * (exp(-|lowSrc(q) - color(p)|^2 / (2 sigma^2)) + eps)
+// The full-res input is the guide, so the effect's change does not bleed across edges.
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba16f) uniform image2D uColor;
+layout(set = 0, binding = 1) uniform sampler2D uLowSrc;
+layout(set = 0, binding = 2) uniform sampler2D uLowOut;
+#include "lowres_common.glsl"
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(p, ivec2(pc.fullSize)))) return;
+  vec4 g = imageLoad(uColor, p);
+  vec2 lp = (vec2(p) + 0.5) * pc.lowSize / pc.fullSize - 0.5;
+  ivec2 b = ivec2(floor(lp));
+  vec2 f = lp - vec2(b);
+  ivec2 hi = ivec2(pc.lowSize) - 1;
+  vec3 acc = vec3(0.0);
+  float wsum = 0.0;
+  for (int j = 0; j < 2; ++j)
+    for (int i = 0; i < 2; ++i) {
+      ivec2 q = clamp(b + ivec2(i, j), ivec2(0), hi);
+      float ws = (i == 0 ? 1.0 - f.x : f.x) * (j == 0 ? 1.0 - f.y : f.y);
+      vec3 s = texelFetch(uLowSrc, q, 0).rgb;
+      vec3 o = texelFetch(uLowOut, q, 0).rgb;
+      vec3 dc = s - g.rgb;
+      float w = ws * (exp(-dot(dc, dc) * pc.invSigma2) + 1e-4);
+      acc += w * (o - s);
+      wsum += w;
+    }
+  vec3 delta = wsum > 1e-8 ? acc / wsum : vec3(0.0);
+  imageStore(uColor, p, vec4(g.rgb + delta, g.a));
+}

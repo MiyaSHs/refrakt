@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: MIT-0
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "include/refrakt_common.glsl"
+#include "include/refrakt_debug.glsl"
+
+// Debug view of the motion provider (uMotion.rg = px offset to the previous
+// frame) as HSV flow: hue = direction, brightness = speed, black = still.
+// p0 layout (0 fullscreen, 1 PiP), p1 PiP size, p2 PiP corner,
+// p3 speed for full brightness (px), p4 background (0 black, 1 white = still
+// pixels white, saturation = speed).
+void main()
+{
+    ivec2 px; vec2 uv;
+    if (!rfx_coords(px, uv)) return;
+    vec2 suv; bool border;
+    if (!rfx_debug_place(px, uv, suv, border)) return;
+    vec4 src = imageLoad(uColor, px);
+    if (border) { imageStore(uColor, px, vec4(vec3(1.0), src.a)); return; }
+    vec2 mv = texture(uMotion, suv).rg;
+    float mag = length(mv);
+    float hue = atan(mv.y, mv.x) / 6.2831853 + 0.5;
+    float s = clamp(mag / max(pc.p[3], 0.1), 0.0, 1.0);
+    vec3 c = pc.p[4] > 0.5 ? rfx_hsv2rgb(vec3(hue, s, 1.0)) : rfx_hsv2rgb(vec3(hue, 1.0, s));
+    imageStore(uColor, px, vec4(c, src.a));
+}

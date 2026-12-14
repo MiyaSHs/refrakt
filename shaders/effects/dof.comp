@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MIT-0
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "include/refrakt_common.glsl"
+
+// Depth of field, gather-based with scatter-as-gather weighting so sharp
+// foreground does not bleed into blurred background. Reads uInput + uDepth.
+// p0 focus (inverse depth 0..1), p1 autofocus (0/1, focus = centre depth),
+// p2 focus range (inverse-depth band that stays sharp), p3 max blur radius px,
+// p4 taps (8..64), p5 near blur scale, p6 respect HUD mask (0/1),
+// p7 far blur scale, p8 autofocus spread (uv radius of the centre probe).
+// Works directly in inverse depth: the circle of confusion is linear in
+// disparity, so the provider's unknown affine scale only rescales `range`
+// (with the per-frame 0..1 normalisation, range 0.1 = a tenth of the scene's
+// disparity span). Blur reaches max_blur at 2 x range from the focus plane.
+// Estimated depth: uSource is rebound to "depth.2" (R = uncertainty, 0 = reliable;
+// black dummy with engine depth). Where the silhouette is unsure the pixel's CoC
+// leans toward the smallest CoC around it (an in-focus subject keeps its outline
+// instead of being eaten by background blur), and nearer taps whose own depth is
+// unsure count less in the gather (no sharp-foreground bleed into the blur).
+float focus_depth()
+{
+    if (pc.p[1] < 0.5) return pc.p[0];
+    // Weighted towards near samples so a thin foreground object at the
+    // centre wins over the background behind it.
+    // Probes on the far side of a depth edge from the nearest centre sample
+    // are dropped: averaging across the edge (crosshair on a roof ridge
+    // against the sky) put the focus between both and blurred everything.
+    float r = clamp(pc.p[8], 0.0, 0.25);
+    float d[9];
+    float dNear = 0.0;
+    for (int i = 0; i < 9; ++i) {
+        vec2 o = i == 0 ? vec2(0.0) : vec2(cos(float(i) * 0.785398), sin(float(i) * 0.785398)) * r;
+        o.x *= pc.size.y * pc.invSize.x;  // round probe on screen
+        d[i] = texture(uDepth, vec2(0.5) + o).r;
+    }
+    // reference: the centre, or the nearest probe if it is clearly nearer
+    // (thin foreground object just off-centre)
+    for (int i = 1; i < 9; ++i) dNear = max(dNear, d[i]);
+    float ref = dNear > d[0] + 2.0 * max(pc.p[2], 1e-4) ? dNear : d[0];
+    float band = max(pc.p[2], 1e-4);
+    float s = 0.0, w = 0.0;
+    for (int i = 0; i < 9; ++i) {
+        float wi = (i == 0 ? 2.0 : 1.0) * (abs(d[i] - ref) <= band ? 1.0 : 0.0);
+        s += d[i] * wi;
+        w += wi;
+    }
+    return w > 0.0 ? s / w : ref;
+}
+float coc(float invd, float fd)
+{
+    float diff = invd - fd;                         // >0: nearer than focus
+    float range = max(pc.p[2], 1e-4);
+    float c = clamp((abs(diff) - range * 0.5) / range, 0.0, 1.0);
+    c *= diff > 0.0 ? pc.p[5] : pc.p[7];
+    return clamp(c, 0.0, 1.0) * pc.p[3];
+}
+
+void main()
+{
+    ivec2 px; vec2 uv;
+    if (!rfx_coords(px, uv)) return;
+    vec2 sz = vec2(imageSize(uColor));
+    float fd = focus_depth();
+    float d0 = texture(uDepth, uv).r;
+    float c0 = coc(d0, fd);
+    float u0 = clamp(texture(uSource, uv).r, 0.0, 1.0);
+    if (u0 > 0.01) {
+        vec2 r1 = vec2(1.0 / 518.0, 1.0 / 292.0) * 1.5;
+        float cmin = c0;
+        cmin = min(cmin, coc(texture(uDepth, uv + vec2(r1.x, 0.0)).r, fd));
+        cmin = min(cmin, coc(texture(uDepth, uv - vec2(r1.x, 0.0)).r, fd));
+        cmin = min(cmin, coc(texture(uDepth, uv + vec2(0.0, r1.y)).r, fd));
+        cmin = min(cmin, coc(texture(uDepth, uv - vec2(0.0, r1.y)).r, fd));
+        c0 = mix(c0, cmin, u0);
+    }
+    // HUD (respect_hud): HUD pixels stay sharp and are not gathered into the
+    // blur around them. effects.json "optionalNeeds" requests hud_mask while
+    // respect_hud is on, so this works without another effect needing it.
+    // The mask is soft (feathered HUD edges): the CoC shrinks with it instead
+    // of a 0.5 cut, so partly covered edge pixels blend instead of popping.
+    bool hud = pc.p[6] > 0.5;
+    if (hud) c0 *= 1.0 - clamp(texture(uHudMask, uv).r, 0.0, 1.0);
+    vec4 src = imageLoad(uColor, px);
+    if (c0 < 0.5) {
+        imageStore(uColor, px, vec4(texture(uInput, uv).rgb, src.a));
+        return;
+    }
+    int taps = clamp(int(pc.p[4]), 8, 64);
+    float rot = rfx_ign(vec2(px)) * 6.2831853;
+    vec3 acc = rfx_to_linear(texture(uInput, uv).rgb);
+    float wsum = 1.0;
+    for (int i = 0; i < taps; ++i) {
+        float fi = (float(i) + 0.5) / float(taps);
+        float r = sqrt(fi) * c0;
+        float a = float(i) * 2.39996323 + rot;
+        vec2 suv = uv + vec2(cos(a), sin(a)) * r / sz;
+        float sd = texture(uDepth, suv).r;
+        float sc = coc(sd, fd);
+        // A tap contributes if its own blur reaches us, or it lies behind us.
+        float w = (sd <= d0 + 1e-3) ? 1.0 : smoothstep(r - 1.0, r + 1.0, sc);
+        if (sd > d0 + 1e-3) w *= 1.0 - 0.8 * clamp(texture(uSource, suv).r, 0.0, 1.0);
+        if (hud) w *= 1.0 - texture(uHudMask, suv).r;
+        acc += rfx_to_linear(texture(uInput, suv).rgb) * w;
+        wsum += w;
+    }
+    rfx_store(px, rfx_from_linear(acc / wsum), src.a);
+}

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "mode": "injector",
+  "depth_source": "engine",
+  "motion_source": "engine",
+  "enabled": true,
+  "width": 1920, "height": 1080, "presents": 6000, "processed": 6000,
+  "fps": 143.8,
+  "present_interval_ms": {"p50": 6.95, "p99": 8.4},
+  "gpu_ms": {"total": 0.61, "passes": {"provider:depth": 0.05, "provider:motion": 0.06, "fog_depth": 0.21, "taa": 0.19, "sharpen": 0.1}},
+  "chain": ["fog_depth", "taa", "sharpen"],
+  "warnings": ["fog_depth: skipped, needs depth (AI depth off)"]
+}

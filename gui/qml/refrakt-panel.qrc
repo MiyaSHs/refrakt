@@ -1,0 +1,23 @@
+<!-- SPDX-License-Identifier: MIT-0 -->
+<!DOCTYPE RCC>
+<RCC version="1.0">
+<qresource prefix="/refrakt/qml">
+  <file>qmldir</file>
+  <file>Theme.qml</file>
+  <file>Main.qml</file>
+  <file>Card.qml</file>
+  <file>Chip.qml</file>
+  <file>InlineMessage.qml</file>
+  <file>EmptyState.qml</file>
+  <file>GameArt.qml</file>
+  <file>PlayPage.qml</file>
+  <file>GamePage.qml</file>
+  <file>PresetPicker.qml</file>
+  <file>LookPage.qml</file>
+  <file>EffectRow.qml</file>
+  <file>EffectSettings.qml</file>
+  <file>ParamRow.qml</file>
+  <file>SettingsPage.qml</file>
+  <file>StatusStrip.qml</file>
+</qresource>
+</RCC>

@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: MIT-0
+// Grid flow -> working-resolution motion (RG16F, px offset current -> previous)
+// plus forward/backward consistency confidence (R16F, 0..1).
+// Edge-aware upsample: per luma pixel pick, among the 4 nearest grid vectors, the one
+// with the lowest 3x3 luma SAD; else plain bilinear.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "motion_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uFwd;     // grid RG16F, luma px (linear)
+layout(set = 0, binding = 1) uniform sampler2D uBwd;     // grid RG16F, luma px (linear)
+layout(set = 0, binding = 2) uniform sampler2D uCurL;    // luma, linear
+layout(set = 0, binding = 3) uniform sampler2D uPrevL;   // luma, linear
+layout(set = 0, binding = 4, rg16f) uniform writeonly image2D uMotion;
+layout(set = 0, binding = 5, r16f) uniform writeonly image2D uConf;
+layout(set = 0, binding = 6) uniform sampler2D uCellConf;  // cell_conf output (x = fwd), or dummy
+layout(push_constant) uniform PC {
+  ivec2 outSize; ivec2 gridSize; ivec2 lumaSize;
+  float cellPx;      // luma px per grid cell
+  float scale;       // output px per luma px
+  float alpha; float beta;
+  int refine; int valid; int cellConfOut;
+} pc;
+
+vec2 gridUv(vec2 lumaPos) { return lumaPos / (pc.cellPx * vec2(pc.gridSize)); }
+
+// One thread per luma pixel: the edge-aware choice (3x3 SAD over 4 grid vectors
+// + the bilinear vector) is made once at luma resolution, then written to the
+// covered output pixels (bilinear vectors are re-sampled per output pixel).
+void main() {
+  ivec2 lpI = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(lpI, pc.lumaSize))) return;
+  int div = max(int(round(pc.scale)), 1);
+  ivec2 o0 = lpI * div;
+  ivec2 o1 = min(o0 + div, pc.outSize);
+  if (pc.valid == 0) {
+    for (int y = o0.y; y < o1.y; ++y)
+      for (int x = o0.x; x < o1.x; ++x) {
+        imageStore(uMotion, ivec2(x, y), vec4(0.0));
+        imageStore(uConf, ivec2(x, y), vec4(0.0));
+      }
+    return;
+  }
+  vec2 inv = 1.0 / vec2(pc.lumaSize);
+  vec2 lc = vec2(lpI) + 0.5;
+  // Local luma range (3x3): textureless pixels carry no flow information.
+  float lmin = 1e9, lmax = -1e9;
+  for (int k = 0; k < 9; ++k) {
+    float v = textureLod(uCurL, (lc + vec2(k % 3 - 1, k / 3 - 1)) * inv, 0.0).r;
+    lmin = min(lmin, v);
+    lmax = max(lmax, v);
+  }
+  // 1 = keep the vector, 0 = flat (range < 1/64): there a vector is only kept
+  // when forward/backward agree. NVOF returns arbitrary ~10 px vectors with low
+  // confidence on flat areas (black vkcube background, sky); consumers that
+  // ignore confidence would smear them.
+  float textured = smoothstep(1.0 / 64.0, 4.0 / 64.0, lmax - lmin);
+  bool useGrid = false;
+  vec2 gv = vec2(0.0);
+  if (pc.refine != 0) {
+    float cur[9];
+    for (int k = 0; k < 9; ++k)
+      cur[k] = textureLod(uCurL, (lc + vec2(k % 3 - 1, k / 3 - 1)) * inv, 0.0).r;
+    vec2 fb = textureLod(uFwd, gridUv(lc), 0.0).rg;
+    float best = 0.0;
+    for (int k = 0; k < 9; ++k)
+      best += abs(cur[k] - textureLod(uPrevL, (lc + vec2(k % 3 - 1, k / 3 - 1) + fb) * inv, 0.0).r);
+    vec2 gc = lc / pc.cellPx - 0.5;
+    ivec2 g0 = ivec2(floor(gc));
+    for (int j = 0; j < 4; ++j) {
+      ivec2 g = clamp(g0 + ivec2(j & 1, j >> 1), ivec2(0), pc.gridSize - 1);
+      vec2 v = texelFetch(uFwd, g, 0).rg;
+      float s = 0.0;
+      for (int k = 0; k < 9; ++k)
+        s += abs(cur[k] - textureLod(uPrevL, (lc + vec2(k % 3 - 1, k / 3 - 1) + v) * inv, 0.0).r);
+      if (s < best) { best = s; gv = v; useGrid = true; }
+    }
+  }
+  for (int y = o0.y; y < o1.y; ++y)
+    for (int x = o0.x; x < o1.x; ++x) {
+      vec2 lp = (vec2(x, y) + 0.5) / pc.scale;            // luma-space position
+      vec2 f = useGrid ? gv : textureLod(uFwd, gridUv(lp), 0.0).rg;
+      vec2 q = lp + f;
+      float conf = 0.0;
+      if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThan(q, vec2(pc.lumaSize)))) {
+        vec2 bw = textureLod(uBwd, gridUv(q), 0.0).rg;
+        conf = consistencyConfidence(f, bw, pc.alpha, pc.beta);
+        if (pc.cellConfOut != 0) conf *= textureLod(uCellConf, gridUv(lp), 0.0).r;
+      }
+      f *= max(textured, smoothstep(0.2, 0.5, conf));   // gate low-confidence flat vectors
+      imageStore(uMotion, ivec2(x, y), vec4(f * pc.scale, 0.0, 0.0));
+      imageStore(uConf, ivec2(x, y), vec4(conf));
+    }
+}

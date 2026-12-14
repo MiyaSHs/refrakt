@@ -1,0 +1,47 @@
+#version 460
+// SPDX-License-Identifier: MIT-0
+// refrakt "accumulate" input preparation: resamples the providers (which may run
+// at any resolution) to full-res images in the layout the FSR2 passes texelFetch:
+//   motion   RG16F px offset to the previous frame (x motion_scale)
+//   depth    R16F  inverse depth (1 = near), FSR2 "inverted depth"; flat if absent
+//   reactive R8    max(hud_mask * hud_reactive, (1 - confidence) * conf_reactive)
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uMotion;
+layout(set = 0, binding = 1) uniform sampler2D uConfidence;
+layout(set = 0, binding = 2) uniform sampler2D uHudMask;
+layout(set = 0, binding = 3) uniform sampler2D uDepth;
+layout(set = 0, binding = 4, rg16f) uniform writeonly image2D oMotion;
+layout(set = 0, binding = 5, r16f) uniform writeonly image2D oDepth;
+layout(set = 0, binding = 6, r8) uniform writeonly image2D oReactive;
+
+#define F_MOTION 1u
+#define F_CONF   2u
+#define F_HUD    4u
+#define F_DEPTH  8u
+
+layout(push_constant) uniform PC {
+  vec2 size; vec2 invSize; uint flags;
+  float motionScale; float hudReactive; float confReactive; float flatDepth; float maxMotion;
+} pc;
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(p, ivec2(pc.size)))) return;
+  vec2 uv = (vec2(p) + 0.5) * pc.invSize;
+
+  vec2 mv = vec2(0.0);
+  if ((pc.flags & F_MOTION) != 0u) {
+    mv = textureLod(uMotion, uv, 0.0).rg * pc.motionScale;
+    if (any(isnan(mv)) || any(isinf(mv))) mv = vec2(0.0);
+    mv = clamp(mv, vec2(-pc.maxMotion), vec2(pc.maxMotion));
+  }
+  float conf = (pc.flags & F_CONF) != 0u ? clamp(textureLod(uConfidence, uv, 0.0).r, 0.0, 1.0) : 1.0;
+  float hud = (pc.flags & F_HUD) != 0u ? clamp(textureLod(uHudMask, uv, 0.0).r, 0.0, 1.0) : 0.0;
+  float d = (pc.flags & F_DEPTH) != 0u ? clamp(textureLod(uDepth, uv, 0.0).r, 0.0, 1.0) : pc.flatDepth;
+
+  imageStore(oMotion, p, vec4(mv, 0.0, 0.0));
+  imageStore(oDepth, p, vec4(d));
+  imageStore(oReactive, p, vec4(clamp(max(hud * pc.hudReactive, (1.0 - conf) * pc.confReactive), 0.0, 1.0)));
+}

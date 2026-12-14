@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: MIT-0
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "include/refrakt_common.glsl"
+
+// Temporal, luma-weighted film grain.
+// p0 intensity, p1 grain size (px), p2 luma response (0 = flat, 1 = mostly
+// shadows/mids), p3 colour amount (0 = mono), p4 speed (new pattern every N frames).
+float grain_noise(vec2 p, uint seed)
+{
+    // value noise with smooth interpolation on a hashed lattice, gaussian-ish
+    vec2 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = rfx_hash(uvec3(ivec2(i) + ivec2(0, 0) + 65536, seed));
+    float b = rfx_hash(uvec3(ivec2(i) + ivec2(1, 0) + 65536, seed));
+    float c = rfx_hash(uvec3(ivec2(i) + ivec2(0, 1) + 65536, seed));
+    float d = rfx_hash(uvec3(ivec2(i) + ivec2(1, 1) + 65536, seed));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+void main()
+{
+    ivec2 px; vec2 uv;
+    if (!rfx_coords(px, uv)) return;
+    vec4 src = imageLoad(uColor, px);
+    float size = max(pc.p[1], 0.5);
+    uint step = uint(max(pc.p[4], 1.0));
+    uint seed = (pc.frame / step) * 3u;
+    vec2 p = vec2(px) / size;
+    // sum of two octaves -> approx. gaussian, zero mean
+    float g = (grain_noise(p, seed) + grain_noise(p * 1.7 + 13.1, seed + 1u)) - 1.0;
+    vec3 gc = vec3(g);
+    if (pc.p[3] > 0.0) {
+        vec3 col = vec3(grain_noise(p + 3.7, seed + 2u), grain_noise(p + 7.3, seed + 3u),
+                        grain_noise(p + 11.9, seed + 4u)) * 2.0 - 1.0;
+        gc = mix(gc, col, clamp(pc.p[3], 0.0, 1.0));
+    }
+    // Display domain (paper white = 1; HDR highlights > 1 get no extra grain).
+    vec3 d = rfx_to_display(src.rgb);
+    float l = min(rfx_luma(d), 1.0);
+    // grain is most visible in mids and shadows, fades in highlights
+    float wMid = 1.0 - pow(abs(l * 2.0 - 0.8), 2.0);
+    float w = mix(1.0, clamp(max(wMid, 1.0 - l) , 0.0, 1.0), clamp(pc.p[2], 0.0, 1.0));
+    vec3 outc = d + gc * pc.p[0] * 0.15 * w;
+    rfx_store(px, rfx_from_display(outc), src.a);
+}

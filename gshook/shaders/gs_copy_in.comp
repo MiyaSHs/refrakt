@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: MIT-0
+// gamescope game layer (sampled, raw view) -> RGBA16F working image + source copy.
+// HDR layers are converted to linear scRGB (layer/shaders/hdr_transfer.glsl).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(set = 0, binding = 0) uniform sampler2D uLayer;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D uColor;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D uInput;
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "hdr_transfer.glsl"
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(p, imageSize(uColor)))) return;
+  vec4 c = swap_to_working(texelFetch(uLayer, p, 0));
+  imageStore(uColor, p, c);
+  imageStore(uInput, p, c);
+}

@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: MIT-0
+// Temporal filter pass 1 (model resolution, 16x16 groups): weighted sums for
+// the robust affine alignment hist ~ a * cur + b over stable pixels (history
+// present, colour unchanged, flat depth), Cauchy weights from the previous
+// fit. One partial per workgroup -> uParams.v[kPartialBase + 8 * group + k].
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 16, local_size_y = 16) in;
+#include "depth_tcommon.glsl"
+
+shared float sSum[7][256];
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  uint li = gl_LocalInvocationIndex;
+  float v[7] = float[7](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+  if (all(lessThan(p, pc.lowSize)) && pc.reset == 0u) {
+    float cur = texelFetch(uCur, p, 0).r;
+    Reproj r = reproject(p);
+    ivec2 m = pc.lowSize - 1;
+    float gx = abs(texelFetch(uCur, clamp(p + ivec2(1, 0), ivec2(0), m), 0).r -
+                   texelFetch(uCur, clamp(p - ivec2(1, 0), ivec2(0), m), 0).r) * 0.5;
+    float gy = abs(texelFetch(uCur, clamp(p + ivec2(0, 1), ivec2(0), m), 0).r -
+                   texelFetch(uCur, clamp(p - ivec2(0, 1), ivec2(0), m), 0).r) * 0.5;
+    bool flatDepth = max(gx, gy) < pc.gradTol;
+    float res = uParams.v[0] * cur + uParams.v[1] - r.hist;
+    float rw = 1.0 / (1.0 + (res / pc.robust) * (res / pc.robust));
+    float s = (flatDepth && r.count > 0.5) ? r.agreeC * rw : 0.0;
+    v = float[7](s, s * cur, s * r.hist, s * cur * cur, s * cur * r.hist, s > 0.25 ? 1.0 : 0.0, 1.0);
+  }
+  for (int k = 0; k < 7; ++k) sSum[k][li] = v[k];
+  barrier();
+  for (uint st = 128u; st > 0u; st >>= 1) {
+    if (li < st)
+      for (int k = 0; k < 7; ++k) sSum[k][li] += sSum[k][li + st];
+    barrier();
+  }
+  if (li == 0u) {
+    uint g = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    for (int k = 0; k < 7; ++k) uParams.v[kPartialBase + 8u * g + uint(k)] = sSum[k][0];
+  }
+}

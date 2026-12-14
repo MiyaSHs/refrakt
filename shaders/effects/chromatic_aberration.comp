@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: MIT-0
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "include/refrakt_common.glsl"
+
+// Radial lateral chromatic aberration. Reads neighbours -> uses uInput.
+// p0 strength (px shift at the corners for R/B), p1 falloff exponent,
+// p2 green shift fraction (adds a 3rd fringe colour), p3 samples along the
+// shift (1..8, smooths large offsets).
+void main()
+{
+    ivec2 px; vec2 uv;
+    if (!rfx_coords(px, uv)) return;
+    vec2 sz = vec2(imageSize(uColor));
+    vec2 d = uv - 0.5;
+    float r = length(d * vec2(sz.x / sz.y, 1.0)) / length(vec2(0.5 * sz.x / sz.y, 0.5));
+    float amt = pow(clamp(r, 0.0, 1.0), max(pc.p[1], 0.1));
+    vec2 dir = (length(d) > 1e-6) ? normalize(d) : vec2(0.0);
+    vec2 shift = dir * amt * pc.p[0] / sz;   // uv units
+    int n = clamp(int(pc.p[3]), 1, 8);
+    vec3 acc = vec3(0.0);
+    for (int i = 0; i < n; ++i) {
+        float t = (float(i) + 0.5) / float(n);
+        acc.r += texture(uInput, uv + shift * t).r;
+        acc.g += texture(uInput, uv + shift * t * pc.p[2]).g;
+        acc.b += texture(uInput, uv - shift * t).b;
+    }
+    vec4 src = imageLoad(uColor, px);
+    imageStore(uColor, px, vec4(acc / float(n), src.a));  // channel resampling: valid in any space
+}

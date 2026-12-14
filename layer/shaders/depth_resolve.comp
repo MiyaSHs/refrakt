@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: MIT-0
+// Injector mode: the copied engine depth (single-sample or MSAA, depth aspect)
+// -> raw z (R32F, for the recorder/probe) + inverse depth (R16F, 0..1 affine,
+// 1 = near) for the "depth" provider. The render area (dynamic resolution) is
+// stretched to the full output.
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+#ifdef MS
+layout(set = 0, binding = 0) uniform sampler2DMS uSrc;
+#else
+layout(set = 0, binding = 0) uniform sampler2D uSrc;
+#endif
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D uRaw;
+layout(set = 0, binding = 2, r16f) uniform writeonly image2D uInv;
+layout(push_constant) uniform PC {
+  ivec2 outSize;
+  ivec2 areaOffset;
+  ivec2 areaSize;
+  int samples;
+  int reversed;
+  float scale;  // disparity -> 0..1
+  int flipY;    // 1: the source is bottom-up (OpenGL framebuffer object on Zink)
+} pc;
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(p, pc.outSize))) return;
+  ivec2 a = min(ivec2((vec2(p) + 0.5) * vec2(pc.areaSize) / vec2(pc.outSize)), pc.areaSize - 1);
+  if (pc.flipY != 0) a.y = pc.areaSize.y - 1 - a.y;
+  ivec2 s = pc.areaOffset + a;
+#ifdef MS
+  // nearest sample: min z (standard) / max z (reversed)
+  float z = texelFetch(uSrc, s, 0).r;
+  for (int i = 1; i < pc.samples; ++i) {
+    float v = texelFetch(uSrc, s, i).r;
+    z = pc.reversed != 0 ? max(z, v) : min(z, v);
+  }
+#else
+  float z = texelFetch(uSrc, s, 0).r;
+#endif
+  float disp = pc.reversed != 0 ? z : 1.0 - z;
+  imageStore(uRaw, p, vec4(z));
+  imageStore(uInv, p, vec4(clamp(disp * pc.scale, 0.0, 1.0)));
+}

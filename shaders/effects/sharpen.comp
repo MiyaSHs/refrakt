@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: MIT-0
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "include/refrakt_common.glsl"
+
+// Own contrast-adaptive sharpen: unsharp mask against a 3x3 binomial blur whose
+// gain falls off as local contrast rises, result clamped to the local range
+// (slightly widened) to avoid halos.
+// p0 = strength, p1 = contrast limit (gain fades out above this luma range),
+// p2 = halo (allowed overshoot past local min/max), p3 = luma only (0/1),
+// p4 = silhouette guard (0..1): with depth live (another effect uses it, or p5
+// start_depth = optionalNeeds; the black dummy otherwise = no effect), gain falls where the depth says the edge is
+// a silhouette (inverse-depth step across a +-2 px footprint) or, around depth
+// variation, where it is unsure (uSource rebound to "depth.2" = uncertainty):
+// texture gets sharpened, object outlines do not get halos.
+// p6 = respect HUD (0/1, optionalNeeds requests hud_mask): HUD pixels keep their
+// value (weighted by the soft mask) and HUD neighbours of a scene pixel are read
+// as the pixel itself, so neither side of a HUD edge gets a sharpening ring.
+vec3 tapH(vec2 uv, vec3 c, bool hud)
+{
+    vec3 v = rfx_to_display(texture(uInput, uv).rgb);
+    return hud ? mix(v, c, clamp(texture(uHudMask, uv).r, 0.0, 1.0)) : v;
+}
+void main()
+{
+    ivec2 px; vec2 uv;
+    if (!rfx_coords(px, uv)) return;
+    vec2 t = 1.0 / vec2(imageSize(uColor));
+    vec3 c  = rfx_to_display(texture(uInput, uv).rgb);
+    bool hud = pc.p[6] > 0.5;
+    vec3 n  = tapH(uv + vec2(0, -t.y), c, hud);
+    vec3 s  = tapH(uv + vec2(0,  t.y), c, hud);
+    vec3 w  = tapH(uv + vec2(-t.x, 0), c, hud);
+    vec3 e  = tapH(uv + vec2( t.x, 0), c, hud);
+    vec3 nw = tapH(uv + vec2(-t.x, -t.y), c, hud);
+    vec3 ne = tapH(uv + vec2( t.x, -t.y), c, hud);
+    vec3 sw = tapH(uv + vec2(-t.x,  t.y), c, hud);
+    vec3 se = tapH(uv + vec2( t.x,  t.y), c, hud);
+
+    vec3 blur = (4.0 * c + 2.0 * (n + s + w + e) + (nw + ne + sw + se)) / 16.0;
+    vec3 mn = min(c, min(min(min(n, s), min(w, e)), min(min(nw, ne), min(sw, se))));
+    vec3 mx = max(c, max(max(max(n, s), max(w, e)), max(max(nw, ne), max(sw, se))));
+
+    float range = rfx_luma(mx) - rfx_luma(mn);
+    float limit = max(pc.p[1], 1e-3);
+    // Low contrast areas get full gain, edges that are already strong get less.
+    float adapt = 1.0 - smoothstep(0.0, limit, range);
+    float gain = pc.p[0] * mix(0.35, 1.0, adapt) * 1.5;
+    if (pc.p[4] > 0.0) {
+        vec2 t2 = 2.0 * t;
+        float d0 = texture(uDepth, uv).r;
+        float dmn = d0, dmx = d0;
+        for (int k = 0; k < 8; ++k) {
+            vec2 o = vec2(cos(float(k) * 0.785398), sin(float(k) * 0.785398)) * t2;
+            float dk = texture(uDepth, uv + o).r;
+            dmn = min(dmn, dk);
+            dmx = max(dmx, dk);
+        }
+        float dd = dmx - dmn;
+        float sil = smoothstep(0.015, 0.05, dd);
+        float u = clamp(texture(uSource, uv).r, 0.0, 1.0);
+        sil = clamp(sil + 0.5 * u * smoothstep(0.004, 0.015, dd), 0.0, 1.0);
+        gain *= 1.0 - clamp(pc.p[4], 0.0, 1.0) * sil;
+    }
+
+    vec3 outc;
+    if (pc.p[3] > 0.5) {
+        float d = rfx_luma(c) - rfx_luma(blur);
+        outc = c + d * gain;
+    } else {
+        outc = c + (c - blur) * gain;
+    }
+    float halo = pc.p[2];
+    vec3 widen = (mx - mn) * halo;
+    outc = clamp(outc, mn - widen, mx + widen);
+    if (hud) outc = mix(outc, c, clamp(texture(uHudMask, uv).r, 0.0, 1.0));
+    vec4 orig = imageLoad(uColor, px);
+    rfx_store(px, rfx_from_display(outc), orig.a);
+}

@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MIT-0
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define COLOR_QUALIFIER rgb10_a2
+#include "luma_body.glsl"

@@ -1,0 +1,52 @@
+{
+ "_about": "Games known to ship NVIDIA runtime files, used by `refrakt nvidia-files` to tell the user where a file can come from. refrakt never ships or downloads these files; it only copies them locally from the user's own installed games. anti_cheat: null = none known, otherwise the name, or \"unverified\". single_player: the game can be played offline/alone. file_seen: how the file was confirmed (press report, NVIDIA news, or a local check). Games with anti-cheat are listed for completeness: copying a file out of their install folder is fine (refrakt never launches or injects into them), but they are only suggested when no game without anti-cheat is known.",
+ "_checked": "2026-12-14",
+ "_min_recommended": "Per component: copies older than this get an outdated warning (scan/get/status). Only set where a verified reason exists; components without an entry are warned only when a newer copy was found elsewhere.",
+ "min_recommended": {
+  "dlssnr": {"version": "310.9.16.0",
+   "reason": "are about 2x faster (NVIDIA's October 2026 DLSS 5 model, Preset B, default; ~20% less VRAM at 4K)",
+   "sources": [
+    "NVIDIA GeForce news, October 2026: the October 2026 DLSS 5 model is 2x faster, 24% smaller (~118M parameters), 20% less VRAM at 4K; debuts in NBA 2K27 on October 16 and ships by default in Hogwarts Legacy, War Thunder and Where Winds Meet (https://www.nvidia.com/en-us/geforce/news/dlss-5-faster-ai-model-hogwarts-legacy-rtx-spark-laptops/)",
+    "Wccftech 2026-10-16: NBA 2K27 update ships nvngx_dlssnr.dll 310.9.16.0 with the faster model (Preset B default, Preset A = previous model), replacing 310.8.x (https://wccftech.com/nvidias-faster-dlss-5-neural-rendering-model-already-modded-into-unsupported-games-delivers-up-to-40-higher-fps/)",
+    "TechSpot, DLSS 5 performance v2: the new model measured 83% faster at 4K, 94% at 1440p (https://www.techspot.com/article/3190-dlss-5-performance-v2/)"
+   ],
+   "note": "310.9.16.0 is the first build reported with the faster model; NVIDIA's own announcement gives no DLL version. Builds between 310.8.x and 310.9.16 were not reported."}
+ },
+ "components": {
+  "latewarp": [
+   {"name": "THE FINALS", "steam_appid": 2073850, "single_player": false, "anti_cheat": "Easy Anti-Cheat",
+    "free": true,
+    "file_seen": "local check 2026-12-14: nvngx_latewarp.dll 310.7.0.0 under Engine/Plugins/Runtime/Nvidia/StreamlineCore/Binaries/ThirdParty/Win64; NVIDIA: first and only Reflex 2 Frame Warp game (December 2026)"}
+  ],
+  "dlssnr": [
+   {"name": "Hogwarts Legacy", "steam_appid": 990080, "single_player": true, "anti_cheat": null,
+    "file_seen": "NVIDIA news 2026-11-05: DLSS 5 (Neural Rendering option) available now, launched with the October 2026 model; file name not checked locally"},
+   {"name": "NBA 2K27", "steam_appid": 4356430, "single_player": false, "anti_cheat": "unverified",
+    "file_seen": "press 2026-08: nvngx_dlssnr.dll 310.8.0.0 (\"NVIDIA DLSSNR\", ~158 MB) in the game folder; later updates 310.9.x; NVIDIA: DLSS 5 available"},
+   {"name": "Where Winds Meet", "steam_appid": 3564740, "single_player": false, "anti_cheat": "unverified",
+    "free": true,
+    "file_seen": "NVIDIA news: DLSS 5 out now (November 2026); file name not checked locally"},
+   {"name": "War Thunder", "steam_appid": 236390, "single_player": false, "anti_cheat": "Easy Anti-Cheat",
+    "free": true,
+    "file_seen": "NVIDIA news (November 2026): DLSS 5 available now in War Thunder, with the October 2026 model; file name not checked locally"}
+  ],
+  "dlss": [
+   {"name": "Cyberpunk 2077", "steam_appid": 1091500, "single_player": true, "anti_cheat": null,
+    "file_seen": "ships DLSS Super Resolution, Ray Reconstruction and Frame Generation via Streamline"},
+   {"name": "Hogwarts Legacy", "steam_appid": 990080, "single_player": true, "anti_cheat": null,
+    "file_seen": "DLSS game (NVIDIA)"}
+  ],
+  "dlssd": [
+   {"name": "Cyberpunk 2077", "steam_appid": 1091500, "single_player": true, "anti_cheat": null,
+    "file_seen": "DLSS Ray Reconstruction game (NVIDIA)"}
+  ],
+  "dlssg": [
+   {"name": "Cyberpunk 2077", "steam_appid": 1091500, "single_player": true, "anti_cheat": null,
+    "file_seen": "DLSS Frame Generation game (NVIDIA)"}
+  ],
+  "streamline": [
+   {"name": "Cyberpunk 2077", "steam_appid": 1091500, "single_player": true, "anti_cheat": null,
+    "file_seen": "Streamline game (sl.interposer.dll and plugins)"}
+  ]
+ }
+}

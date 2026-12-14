@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MIT-0
+// refrakt_gtao last pass (full resolution): depth-guided upsample of the AO
+// buffer and composite into the frame in linear light, GTAO multi-bounce
+// approximation (Jimenez et al. 2016, albedo = the pixel colour), HUD bypass.
+// out0 = ctx.color (rgba16f). tIn0 = AO (r = visibility; nearest), tIn1 = atlas
+// (nearest; MIP 0 = AO-res view z), tIn2 = depth provider (linear), tIn3 =
+// hud_mask (linear), tIn4 = depth uncertainty (depth.2, estimated depth only; 0 = reliable).
+// p: 0 intensity, 1 far, 2 multi-bounce (0/1), 3 debug (0 off, 1 AO, 2 AO raw
+//    nearest), 4 max depth (0..1 of scene), 5 sky cutoff, 6 respect HUD,
+//    7 AO-res scale (AO extent / full extent), 8 confidence fade (0..1),
+//    9 confidence bound (0/1), 10 depth.2 blur offset (px), 20/21 AO extent.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "ss_common.glsl"
+
+layout(set = 0, binding = 0, rgba16f) uniform image2D oColor;
+
+vec3 multi_bounce(float v, vec3 albedo)
+{
+    vec3 a = 2.0404 * albedo - 0.3324;
+    vec3 b = -4.7951 * albedo + 0.6417;
+    vec3 c = 2.7552 * albedo + 0.6903;
+    return max(vec3(v), ((v * a + b) * v + c) * v);
+}
+
+// Joint bilateral upsample (half res): the 3x3 AO texels around the nearest
+// one, a tent of radius 1.5 AO texels times a view-z similarity weight, so AO
+// never bleeds across silhouettes. The z tolerance follows the local slope of
+// the AO-res z (a steep floor legitimately changes z from texel to texel;
+// a fixed tolerance rejected those taps and fell back to one texel: blocks).
+float upsample_ao(vec2 uv, float z)
+{
+    vec2 lo = vec2(pc.p[20], pc.p[21]);
+    ivec2 hi = ivec2(lo) - 1;
+    vec2 f = uv * lo - 0.5;
+    ivec2 c = clamp(ivec2(floor(f + 0.5)), ivec2(0), hi);
+    float zc = texelFetch(tIn1, c, 0).r;
+    float zx = abs(texelFetch(tIn1, clamp(c + ivec2(1, 0), ivec2(0), hi), 0).r -
+                   texelFetch(tIn1, clamp(c - ivec2(1, 0), ivec2(0), hi), 0).r);
+    float zy = abs(texelFetch(tIn1, clamp(c + ivec2(0, 1), ivec2(0), hi), 0).r -
+                   texelFetch(tIn1, clamp(c - ivec2(0, 1), ivec2(0), hi), 0).r);
+    // relative z change per AO texel on this surface (capped: a silhouette is not a slope)
+    float slope = min(0.5 * max(zx, zy) / max(zc, 1e-3), 0.05);
+    float tol = 0.012 + 1.5 * slope;
+    float sum = 0.0, wsum = 0.0, best = 1.0, bestD = 1e9;
+    for (int j = -1; j <= 1; ++j)
+        for (int i = -1; i <= 1; ++i) {
+            ivec2 q = clamp(c + ivec2(i, j), ivec2(0), hi);
+            float zq = texelFetch(tIn1, q, 0).r;
+            float ao = texelFetch(tIn0, q, 0).r;
+            float d = abs(zq - z) / z;
+            vec2 o = vec2(c + ivec2(i, j)) - f;
+            float ws = max(0.0, 1.0 - length(o) / 1.5);
+            float r = d / tol;
+            float w = ws * exp(-r * r) + 1e-6 * ws;
+            sum += ao * w;
+            wsum += w;
+            if (d < bestD) { bestD = d; best = ao; }
+        }
+    return wsum > 1e-4 ? sum / wsum : best;
+}
+
+void main()
+{
+    ivec2 px;
+    if (!ss_coords(px)) return;
+    vec4 src = imageLoad(oColor, px);
+    vec2 uv = (vec2(px) + 0.5) * pc.invSize;
+    float invd = textureLod(tIn2, uv, 0.0).r;
+    int dbg = int(pc.p[3] + 0.5);
+    bool sky = invd < max(pc.p[5], 1e-4);
+    float far = pc.p[1];
+    float z = ss_view_z(invd, far);
+    float vis = 1.0;
+    if (!sky) {
+        if ((pc.flags & SS_FLAG_HALF) != 0u) vis = upsample_ao(uv, z);
+        else vis = texelFetch(tIn0, clamp(px, ivec2(0), ivec2(pc.p[20], pc.p[21]) - 1), 0).r;
+    }
+    vis = clamp(vis, 0.0, 1.0);
+    float d01 = (z - 1.0) / max(far - 1.0, 1e-3);
+    float k = clamp(pc.p[0], 0.0, 2.0) * (1.0 - smoothstep(pc.p[4] * 0.7, pc.p[4], d01));
+    if (pc.p[6] > 0.5 && (pc.flags & SS_FLAG_HUD) != 0u) k *= 1.0 - clamp(textureLod(tIn3, uv, 0.0).r, 0.0, 1.0);
+    // estimated depth: fade AO where the depth provider is unsure (ambiguous
+    // silhouettes, thin geometry) instead of drawing halos there
+    // depth.2 comes in model-res cells: 5 taps ~1.25 cells apart (p10 = offset px),
+    // half mean (no cell blocks printed into the AO) and half max (the fade still
+    // reaches the background band next to silhouettes: no halo from the blur)
+    if (pc.p[9] > 0.5) {
+        vec2 o = pc.p[10] * pc.invSize;
+        float u0 = textureLod(tIn4, uv, 0.0).r, u1 = textureLod(tIn4, uv + vec2(o.x, o.y), 0.0).r;
+        float u2 = textureLod(tIn4, uv + vec2(-o.x, o.y), 0.0).r, u3 = textureLod(tIn4, uv + vec2(o.x, -o.y), 0.0).r;
+        float u4 = textureLod(tIn4, uv - o, 0.0).r;
+        float u = mix(0.2 * (u0 + u1 + u2 + u3 + u4), max(max(max(u0, u1), max(u2, u3)), u4), 0.5);
+        k *= 1.0 - clamp(u, 0.0, 1.0) * clamp(pc.p[8], 0.0, 1.0);
+    }
+    // intensity > 1 deepens the curve (pow) instead of overshooting
+    float v = k <= 1.0 ? mix(1.0, vis, k) : pow(vis, k);
+
+    vec3 lin = ss_to_linear(src.rgb);
+    if (dbg == 1) {
+        // raw visibility as grey (display-referred, paper white in HDR)
+        imageStore(oColor, px, vec4(vec3(v) * (ss_hdr() ? SS_PAPER_WHITE : 1.0), src.a));
+        return;
+    }
+    vec3 m = pc.p[2] > 0.5 ? multi_bounce(v, clamp(lin, 0.0, 1.0)) : vec3(v);
+    imageStore(oColor, px, vec4(ss_saturate(ss_from_linear(lin * m)), src.a));
+}

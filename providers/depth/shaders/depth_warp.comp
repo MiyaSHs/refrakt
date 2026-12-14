@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: MIT-0
+// Adaptive-rate AI depth (`[depth] rate_hz`), model resolution, on frames without
+// a new refraktd result: bring the last filtered depth (the "keyframe": temporal
+// filter history, RG16F depth + sample count) to this frame with the motion
+// provider, together with the keyframe's colour (the upsample guide).
+// The keyframe is sampled ONCE per frame through an accumulated offset field
+// (off_t(p) = mv_t(p) + off_t-1(p + mv_t(p)), bilinear on the smooth offsets),
+// so depth edges do not blur or drift over repeated warps.
+// Disocclusion: this frame's colour disagrees with the keyframe colour at the
+// warped position, motion confidence is low, or the source is off screen. Such
+// pixels get sample count 0 (the upsample turns that into high uncertainty in
+// depth.2, the next temporal filter pass treats it as "no history") and, across
+// a depth edge (spread > edgeTol), a background-biased fill: the farthest
+// keyframe depth nearby (revealed areas are behind the occluder).
+// Statistics for the refresh triggers (depth_rate_logic.h), per frame:
+// v[base+0] disoccluded pixels (holes off screen, or across a depth edge at a motion
+// discontinuity; colour
+// mismatches on a surface are marked uncertain but do not count), +1 sum of motion confidence x 255, +2 sum |mv| x 16
+// (working-res px), +3 pixel count.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uKey;      // RG16F keyframe depth, sample count
+layout(set = 0, binding = 1) uniform sampler2D uKeyGuide; // RGBA8 colour of the keyframe
+layout(set = 0, binding = 2, rgba16f) uniform readonly image2D uColor;  // this frame, working res
+layout(set = 0, binding = 3) uniform sampler2D uMotion;   // RG px offset to the previous frame (working res)
+layout(set = 0, binding = 4) uniform sampler2D uConf;     // R motion confidence
+layout(set = 0, binding = 5, rg16f) uniform writeonly image2D uOut;
+layout(set = 0, binding = 6, rgba8) uniform writeonly image2D uGuideOut;
+layout(std430, set = 0, binding = 7) buffer Stats { uint v[]; } uStats;
+layout(set = 0, binding = 8) uniform sampler2D uOffPrev;  // RG32F offset to the keyframe (model px)
+layout(set = 0, binding = 9, rg32f) uniform writeonly image2D uOffOut;
+
+layout(push_constant) uniform PC {
+  ivec2 lowSize;
+  ivec2 fullSize;
+  float colorTol;
+  float edgeTol;    // inverse-depth spread around a hole that counts as a depth edge
+  uint hasConf;
+  uint statsBase;
+  uint first;       // first warp after a keyframe: previous offset = 0
+} pc;
+
+#include "depth_box.glsl"
+
+shared uint sHoles, sConf, sMv, sN;
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (gl_LocalInvocationIndex == 0u) {
+    sHoles = 0u; sConf = 0u; sMv = 0u; sN = 0u;
+  }
+  barrier();
+  if (all(lessThan(p, pc.lowSize))) {
+    vec2 inv = 1.0 / vec2(pc.lowSize);
+    ivec2 f = clamp(ivec2((vec2(p) + 0.5) * vec2(pc.fullSize) * inv), ivec2(0), pc.fullSize - 1);
+    vec2 mvFull = texelFetch(uMotion, f, 0).rg;
+    float conf = pc.hasConf != 0u ? clamp(texelFetch(uConf, f, 0).r, 0.0, 1.0) : 1.0;
+    vec2 mv = mvFull * vec2(pc.lowSize) / vec2(pc.fullSize);
+    vec2 off = mv;
+    if (pc.first == 0u) off += textureLod(uOffPrev, (vec2(p) + mv + 0.5) * inv, 0.0).rg;
+    vec2 q = vec2(p) + off;  // keyframe pixel (index space)
+    bool inside = all(greaterThanEqual(q, vec2(-0.5))) && all(lessThanEqual(q, vec2(pc.lowSize) - 0.5));
+    vec2 uv = (q + 0.5) * inv;
+    vec2 h = textureLod(uKey, uv, 0.0).rg;
+    vec4 g = boxColor(p, pc.fullSize, pc.lowSize);
+    vec4 kg = textureLod(uKeyGuide, uv, 0.0);
+    vec3 dc = abs(g.rgb - kg.rgb);
+    float agree = inside ? clamp(2.0 - max(dc.r, max(dc.g, dc.b)) / pc.colorTol, 0.0, 1.0) * conf : 0.0;
+    float d = h.r, count = h.g;
+    bool disocc = false;  // revealed (off screen or across a depth edge): the refresh trigger
+    if (agree < 0.5) {
+      // background-biased fill: farthest (smallest inverse depth) keyframe depth nearby
+      vec2 c = clamp(q, vec2(0.0), vec2(pc.lowSize) - 1.0);
+      float far = 1e9, near = -1e9;
+      for (int r = 1; r <= 3; ++r) {
+        for (int k = 0; k < 8; ++k) {
+          float a = float(k) * 0.785398 + float(r) * 0.4;
+          vec2 hs = textureLod(uKey, (c + 2.0 * float(r) * vec2(cos(a), sin(a)) + 0.5) * inv, 0.0).rg;
+          if (hs.g >= 0.5) far = min(far, hs.r), near = max(near, hs.r);
+        }
+      }
+      // only across a depth edge (a revealed background); elsewhere (colour change on a
+      // surface, weak motion) keep the warped depth, just mark it uncertain
+      if (!inside) d = textureLod(uKey, (c + 0.5) * inv, 0.0).r;
+      if (far < 1e8 && near - far > pc.edgeTol) {
+        d = far;
+        // counts as disoccluded only at a motion discontinuity (parallax): a uniform pan
+        // or a texture mismatch across a depth edge reveals nothing
+        ivec2 st = max(ivec2(2.0 * vec2(pc.fullSize) * inv), ivec2(1));
+        float dm = 0.0;
+        for (int k = 0; k < 4; ++k) {
+          ivec2 o = k == 0 ? ivec2(st.x, 0) : k == 1 ? ivec2(-st.x, 0) : k == 2 ? ivec2(0, st.y) : ivec2(0, -st.y);
+          vec2 mn = texelFetch(uMotion, clamp(f + o, ivec2(0), pc.fullSize - 1), 0).rg;
+          dm = max(dm, length(mn - mvFull));
+        }
+        disocc = dm * float(pc.lowSize.x) / float(pc.fullSize.x) > 0.5;
+      }
+      disocc = disocc || !inside;
+      count = 0.0;
+    }
+    imageStore(uOut, p, vec4(d, count, 0.0, 0.0));
+    // guide = the keyframe colour warped like its depth (the upsample snaps edges to it;
+    // this frame's colour would disagree with the depth's content by the result latency)
+    imageStore(uGuideOut, p, (inside && agree >= 0.5) ? kg : g);
+    imageStore(uOffOut, p, vec4(off, 0.0, 0.0));
+    atomicAdd(sHoles, disocc ? 1u : 0u);
+    atomicAdd(sConf, uint(conf * 255.0 + 0.5));
+    atomicAdd(sMv, uint(min(length(mvFull), 256.0) * 16.0 + 0.5));
+    atomicAdd(sN, 1u);
+  }
+  barrier();
+  if (gl_LocalInvocationIndex == 0u && sN > 0u) {
+    atomicAdd(uStats.v[pc.statsBase + 0u], sHoles);
+    atomicAdd(uStats.v[pc.statsBase + 1u], sConf);
+    atomicAdd(uStats.v[pc.statsBase + 2u], sMv);
+    atomicAdd(uStats.v[pc.statsBase + 3u], sN);
+  }
+}

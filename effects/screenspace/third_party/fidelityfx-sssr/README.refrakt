@@ -1,0 +1,55 @@
+AMD FidelityFX Stochastic Screen Space Reflections (SSSR 1.5) + FidelityFX
+reflections denoiser, GLSL, vendored with local changes (below).
+
+Source:  GPUOpen-LibrariesAndSDKs/FidelityFX-SDK, tag v1.1.4
+         (commit c6efa6bf7f2027b3ec94f28578bb5965eabb9e55)
+         sdk/include/FidelityFX/gpu/sssr/*.h            -> gpu/sssr/
+         sdk/include/FidelityFX/gpu/denoiser/ffx_denoiser_reflections_*.h,
+           ffx_denoiser_resources.h                      -> gpu/denoiser/
+         sdk/include/FidelityFX/gpu/spd/ffx_spd.h        -> gpu/spd/ (the depth
+           downsample includes ../spd/ffx_spd.h)
+         sdk/src/backends/vk/shaders/sssr/*_pass.glsl and
+           denoiser/ffx_denoiser_*_reflections_pass.glsl -> shaders/
+         sdk/src/components/sssr/samplerBlueNoiseErrorDistribution_128x128_
+           OptimizedFor_2d2d2d2d_1spp.cpp                -> src/ (Sobol + scrambling
+           tables, included by refrakt's host code and uploaded as R32_UINT images)
+Licence: MIT (LICENSE = the SDK's LICENSE.txt; every file here carries the MIT
+         header, which is kept).
+
+The FidelityFX core headers (ffx_core*.h, ffx_common_types.h) are not copied a
+second time: the build includes effects/accum/third_party/fidelityfx/gpu (the
+same v1.1.4 files, unmodified). The CPU-side component (ffx_sssr.cpp,
+ffx_denoiser.cpp) is not vendored; refrakt's host code is its own
+(effects/screenspace/src/ssr_effect.cpp + ssr_logic.h, MIT-0) and mirrors the
+component's dispatch order, resource ping-pong and constant buffers. The pass
+files are compiled to SPIR-V at build time; no SPIR-V is committed.
+
+Local changes (each marked "refrakt local change" in the source):
+1. gpu/sssr/ffx_sssr_callbacks_glsl.h: storage formats rw_radiance rgba32f ->
+   rgba16f and rw_variance r32f -> r16f, matching the images (the SDK declares
+   wider formats than its own resource table creates).
+2. gpu/sssr/ffx_sssr_callbacks_glsl.h IsReflectiveSurface: under
+   FFX_SSSR_OPTION_PIXEL_FALLBACK, a pixel whose material G (refrakt's
+   reflectivity mask) is 0 shoots no ray.
+3. gpu/sssr/ffx_sssr_callbacks_glsl.h: new callbacks FFX_SSSR_SampleFallback
+   (returns the pixel's own colour; post-processing has no environment map, so a
+   miss / rough surface keeps the picture) and FFX_SSSR_HitConfidence (material
+   B of the hit texel: refrakt's HUD mask and AI-depth silhouette guard);
+   ffx_sssr_classify_tiles.h and ffx_sssr_intersect.h call SampleFallback
+   instead of SampleEnvironmentMap under FFX_SSSR_OPTION_PIXEL_FALLBACK.
+4. gpu/sssr/ffx_sssr_intersect.h ValidateHit: under
+   FFX_SSSR_OPTION_HIT_CONFIDENCE, confidence *= FFX_SSSR_HitConfidence(hit).
+5. gpu/denoiser/ffx_denoiser_reflections_common.h WorldSpaceToScreenSpacePrevious:
+   under FFX_DNSR_REFLECTIONS_OPTION_CUSTOM_PREVIOUS_PROJECTION (and a motion
+   vector binding) calls FFX_DNSR_Reflections_CustomWorldSpaceToScreenSpacePrevious
+   (gpu/denoiser/ffx_denoiser_reflections_callbacks_glsl.h): project with
+   PrevViewProjection and add the motion vector at that uv. refrakt has no
+   camera matrices, so the previous position comes from the motion provider.
+6. shaders/ffx_sssr_classify_tiles_pass.glsl binds the fallback colour at 2
+   instead of the environment map; shaders/ffx_sssr_intersect_pass.glsl binds
+   the material texture at 2 instead of the environment map.
+
+Build defines: FFX_GPU FFX_GLSL FFX_WAVE FFX_SSSR_OPTION_INVERTED_DEPTH
+FFX_SSSR_OPTION_PIXEL_FALLBACK FFX_SSSR_OPTION_HIT_CONFIDENCE
+FFX_DNSR_REFLECTIONS_OPTION_CUSTOM_PREVIOUS_PROJECTION, target Vulkan 1.1
+(subgroup ops); see effects/screenspace/meson.build.

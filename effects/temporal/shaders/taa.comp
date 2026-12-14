@@ -1,0 +1,108 @@
+#version 460
+// SPDX-License-Identifier: MIT-0
+// refrakt "taa": motion-reprojected history, YCoCg variance clipping,
+// confidence-weighted luma-weighted blend, HUD bypass, scene-cut reset.
+// Writes only uHistoryOut; the resolve pass copies (and optionally sharpens)
+// it into the frame. p[0] history weight, p[1] clamp gamma, p[2] confidence
+// power, p[3] motion scale, p[4] velocity falloff (px/frame at which the history
+// weight halves, 0 = off), p[5] motion-edge threshold (px of motion disagreement
+// in the 3x3 motion neighbourhood that marks a silhouette / disocclusion: history
+// weight cut and clip tightened there, 0 = off), p[6] alignment rejection (with
+// motion_refine: history weight fades out when even the best-aligned history
+// differs from the current 3x3 by more than p[6] x the local luma contrast, i.e.
+// the motion is wrong there; keeps taa from adding shimmer, 0 = off).
+#extension GL_GOOGLE_include_directive : require
+#include "temporal_common.glsl"
+
+void main() {
+  loadTile();
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(p, ivec2(pc.size)))) return;
+  ivec2 l = ivec2(gl_LocalInvocationID.xy) + 1;
+
+  vec3 cur = sTile[l.y][l.x];
+  vec3 m1 = vec3(0.0), m2 = vec3(0.0);
+  for (int y = -1; y <= 1; ++y)
+    for (int x = -1; x <= 1; ++x) {
+      vec3 s = sTile[l.y + y][l.x + x];
+      m1 += s; m2 += s * s;
+    }
+  vec3 mean = m1 / 9.0;
+  vec3 sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3(0.0)));
+  vec3 ext = max(pc.p[1] * sigma, vec3(1.0 / 1024.0));
+
+  vec2 mv;
+  vec2 uv = (vec2(p) + 0.5) * pc.invSize;
+  vec2 prevUv = reprojectUv(p, pc.p[3], mv);
+  float conf = hasFlag(FLAG_HAS_CONF) ? clamp(textureLod(uConfidence, uv, 0.0).r, 0.0, 1.0) : 1.0;
+  float hud = hudAt(uv);
+
+  float w = pc.p[0] * pow(conf, pc.p[2]);
+  // fast motion: every reprojection resamples (softens) the history, trust it less
+  if (pc.p[4] > 0.0) w *= pc.p[4] / (pc.p[4] + length(mv));
+  // motion discontinuity (fg/bg boundary, disocclusion): the reprojected history
+  // is likely another surface; no depth-of-previous-frame needed
+  float edge = 0.0;
+  if (pc.p[5] > 0.0 && hasFlag(FLAG_HAS_MOTION)) {
+    vec2 mst = 1.0 / vec2(textureSize(uMotion, 0));
+    float dev = 0.0;
+    for (int y = -1; y <= 1; ++y)
+      for (int x = -1; x <= 1; ++x)
+        dev = max(dev, length(textureLod(uMotion, uv + vec2(x, y) * mst, 0.0).rg * pc.p[3] - mv));
+    edge = smoothstep(0.5 * pc.p[5], pc.p[5], dev);
+    w *= 1.0 - 0.75 * edge;
+    ext *= 1.0 - 0.5 * edge;
+  }
+  if (hasFlag(FLAG_RESET) || offscreen(prevUv)) w = 0.0;
+  if (hasFlag(FLAG_HUD_BYPASS)) w *= 1.0 - hud;
+
+  // Motion refinement: the provider's vectors come from 1/4-res block matching (or
+  // an 4x4-grid NVOF); a +-1 px search of the history around the reprojection
+  // against the current 3x3 luma removes the residual misalignment that makes
+  // the history crawl (flicker) and smear (blur). The centre wins ties.
+  float align = 1.0;
+  if (hasFlag(FLAG_REFINE) && w > 0.0) {
+    float best = 1e9;
+    vec2 bestUv = prevUv;
+    for (int dy = -1; dy <= 1; ++dy)
+      for (int dx = -1; dx <= 1; ++dx) {
+        vec2 c = prevUv + vec2(dx, dy) * pc.invSize;
+        float cost = 0.0;
+        for (int y = -1; y <= 1; ++y)
+          for (int x = -1; x <= 1; ++x) {
+            float hl = dot(textureLod(uHistory, c + vec2(x, y) * pc.invSize, 0.0).rgb, vec3(0.25, 0.5, 0.25));
+            cost += abs(hl - sTile[l.y + y][l.x + x].x);
+          }
+        if (dx != 0 || dy != 0) cost = cost * 1.1 + 1e-3;
+        if (cost < best) { best = cost; bestUv = c; }
+      }
+    prevUv = bestUv;
+    if (pc.p[6] > 0.0) {
+      // mean residual vs the local contrast (luma sigma of the 3x3, floor for flat areas)
+      float rel = (best / 9.0) / (sigma.x + 0.01);
+      align = 1.0 - smoothstep(0.5 * pc.p[6], pc.p[6], rel);
+      w *= align;
+    }
+  }
+
+  vec3 res = cur;
+  if (w > 0.0) {
+    vec3 h = rgbToYCoCg(sampleHistoryCatmullRom(prevUv));
+    // clip toward the neighbourhood mean so it lies inside mean +- ext
+    vec3 r = h - mean;
+    float m = max(max(abs(r.x) / ext.x, abs(r.y) / ext.y), abs(r.z) / ext.z);
+    if (m > 1.0) h = mean + r / m;
+    float wc = (1.0 - w) / (1.0 + max(cur.x, 0.0));
+    float wh = w / (1.0 + max(h.x, 0.0));
+    res = (cur * wc + h * wh) / max(wc + wh, 1e-6);
+  }
+
+  vec3 outRgb = max(yCoCgToRgb(res), vec3(0.0));
+  uint dv = debugView();
+  if (dv == 1u) outRgb = vec3(conf);
+  else if (dv == 2u) outRgb = vec3(w / max(pc.p[0], 1e-3), edge, align);
+  else if (dv == 3u) outRgb = vec3(abs(mv) / 16.0, hud);
+  // alpha = history weight used (the resolve scales its sharpen by it and
+  // restores the frame alpha from the frame)
+  imageStore(uHistoryOut, p, vec4(outRgb, clamp(w / max(pc.p[0], 1e-3), 0.0, 1.0)));
+}

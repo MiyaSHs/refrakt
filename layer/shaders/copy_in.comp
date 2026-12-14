@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: MIT-0
+// Swapchain image -> RGBA16F working image + history/source copy
+// (HDR swapchains: converted to linear scRGB, see hdr_transfer.glsl).
+// Built with -DFMT=<qualifier> or -DNOFMT (no format qualifier).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#ifdef NOFMT
+#extension GL_EXT_shader_image_load_formatted : require
+layout(set = 0, binding = 0) uniform readonly image2D uSwap;
+#else
+layout(set = 0, binding = 0, FMT) uniform readonly image2D uSwap;
+#endif
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D uColor;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D uInput;
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "hdr_transfer.glsl"
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(p, imageSize(uColor)))) return;
+  vec4 c = swap_to_working(imageLoad(uSwap, p));
+  imageStore(uColor, p, c);
+  imageStore(uInput, p, c);
+}

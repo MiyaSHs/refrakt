@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: MIT-0
+// refrakt_gtao pass 2: XeGTAO main pass at the AO resolution (full or half).
+// Normals are generated in place from the fp32 atlas (XeGTAO's
+// XE_GTAO_GENERATE_NORMALS_INPLACE path, edge-aware best-of-4).
+// tIn0 = atlas (nearest). out0 = RG16F (visibility, packed edges).
+// p: 0 vfov deg, 1 radius, 2 falloff range, 3 radius mul, 4 final power,
+//    5 sample distribution power, 6 thin occluder comp, 7 MIP sampling offset,
+//    8 slices, 9 steps per slice, 10 noise index, 11 min screen radius px,
+//    12 silhouette guard (0..1), 13 silhouette relative gap, 14 depth noise
+//    (inverse-depth units, estimated depth), 15 depth ratio, 20/21 size.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "ss_common.glsl"
+#include "gtao_atlas.glsl"
+#include "xegtao.glsl"
+#include "ss_normals.glsl"
+
+layout(set = 0, binding = 0, rg16f) uniform writeonly image2D oAO;
+
+ivec2 gMipSize[5];
+ivec2 gMipOrigin[5];
+
+float xe_sample_z(vec2 uv, float mip)
+{
+    int k = clamp(int(mip + 0.5), 0, 4);
+    ivec2 t = clamp(ivec2(floor(uv * vec2(gMipSize[k]))), ivec2(0), gMipSize[k] - 1);
+    return texelFetch(tIn0, gMipOrigin[k] + t, 0).r;
+}
+vec2 xe_load_ao_edges(ivec2 px) { return vec2(0.0); }
+
+float z_at(ivec2 p)
+{
+    p = clamp(p, ivec2(0), gMipSize[0] - 1);
+    return texelFetch(tIn0, p, 0).r;
+}
+
+void main()
+{
+    ivec2 px;
+    if (!ss_coords(px)) return;
+    for (int k = 0; k < 5; ++k) {
+        gMipSize[k] = atlas_mip_size(k);
+        gMipOrigin[k] = atlas_mip_origin(k);
+    }
+    SsCam cam = ss_cam(pc.p[0], pc.size.x / pc.size.y);
+    XeGtaoConsts c;
+    c.viewportPixelSize = pc.invSize;
+    c.ndcToViewMul = cam.mul;
+    c.ndcToViewAdd = cam.add;
+    c.ndcToViewMulXPixelSize = cam.mul * pc.invSize;
+    c.finalValuePower = pc.p[4];
+    c.sampleDistributionPower = pc.p[5];
+    c.thinOccluderCompensation = pc.p[6];
+    c.depthMipSamplingOffset = pc.p[7];
+    c.effectFalloffRange = pc.p[2];
+    c.radiusMultiplier = pc.p[3];
+
+    vec2 uv = (vec2(px) + 0.5) * pc.invSize;
+    float zc = z_at(px);
+    float zl = z_at(px + ivec2(-1, 0));
+    float zr = z_at(px + ivec2(1, 0));
+    float zt = z_at(px + ivec2(0, -1));
+    float zb = z_at(px + ivec2(0, 1));
+    vec4 edges;
+    vec3 N = ss_normal_from_z(uv, pc.invSize, zc, zl, zr, zt, zb, c, edges);
+
+    // Radius: viewspace units, but never below `min screen radius` px (our
+    // depth has unknown scale; far geometry would otherwise get no AO at all).
+    float pxSize = zc * abs(c.ndcToViewMulXPixelSize.x);
+    c.effectRadius = max(pc.p[1], pc.p[11] * pxSize / max(c.radiusMultiplier, 1e-3));
+
+    vec2 noise = XeGTAO_SpatioTemporalNoise(uvec2(px), uint(pc.p[10]));
+    // push the center slightly towards the camera (fp16-sourced depth)
+    c.silhouetteGuard = clamp(pc.p[12], 0.0, 1.0);
+    c.silhouetteRelGap = pc.p[13];
+    // Centre bias. XeGTAO pushes the centre 0.08 % towards the camera (fp16
+    // depth). Estimated depth is affine inverse depth with a roughly constant
+    // error in inverse-depth units, so the bias is a constant step in inverse
+    // depth (p14, of the 0..1 range): a few % of z near the camera, tens of %
+    // far away, where z = 1 / disparity magnifies the same error. Without it
+    // every bump of model noise on far, flat ground becomes a steep wall
+    // (speckled AO, dark rings around silhouettes).
+    float zCen = zc * 0.9992;
+    if (pc.p[14] > 0.0) {
+        float f = max(pc.p[15], 1.001);
+        zCen = min(zCen, 1.0 / (1.0 / zc + pc.p[14] * (1.0 - 1.0 / f)));
+    }
+    float vis = XeGTAO_MainPass(uv, pc.p[8], pc.p[9], noise, N, zCen, c);
+    imageStore(oAO, px, vec4(vis, XeGTAO_PackEdges(edges), 0.0, 0.0));
+}

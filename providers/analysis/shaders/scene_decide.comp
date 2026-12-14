@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: MIT-0
+// Scene-cut decision. Mirrors src/scene_cut_logic.h exactly (keep in sync).
+// distance = 0.5 * L1(normalised hist, running baseline hist) in [0,1].
+// cut if distance > absThresh && distance > relK * meanDist && sinceCut >= minGap.
+#version 460
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Hist { uint bins[64]; uint total; } hist;
+layout(set = 0, binding = 1, std430) buffer State {
+  float baseline[64]; float meanDist; float sinceCut; uint initialized; float lastDist;
+} st;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D uOut;  // 1x1: r = cut, written same frame
+struct Readback { float cut; float dist; uint frameLo; uint valid; };
+layout(set = 0, binding = 3, std430) buffer RB { Readback slot[]; } rb;
+layout(push_constant) uniform PC {
+  float alpha; float absThresh; float relK; float meanRate;
+  float minGap; float initMean; uint frameLo; uint slot;
+} pc;
+
+shared float sDiff[64];
+shared float sCut;
+
+void main() {
+  uint i = gl_LocalInvocationIndex;
+  float tot = float(max(hist.total, 1u));
+  float p = float(hist.bins[i]) / tot;
+  bool init = st.initialized != 0u;
+  float b = init ? st.baseline[i] : p;
+  sDiff[i] = abs(p - b);
+  barrier();
+  for (uint s = 32u; s > 0u; s >>= 1u) {
+    if (i < s) sDiff[i] += sDiff[i + s];
+    barrier();
+  }
+  if (i == 0u) {
+    float d = 0.5 * sDiff[0];
+    float cut = 0.0;
+    if (!init) {
+      st.meanDist = pc.initMean;
+      st.sinceCut = pc.minGap;
+      st.initialized = 1u;
+      d = 0.0;
+    } else if (d > pc.absThresh && d > pc.relK * st.meanDist && st.sinceCut >= pc.minGap) {
+      cut = 1.0;
+      st.sinceCut = 0.0;
+    } else {
+      st.meanDist = mix(st.meanDist, d, pc.meanRate);
+      st.sinceCut = min(st.sinceCut + 1.0, 1.0e6);
+    }
+    st.lastDist = d;
+    sCut = cut;
+    imageStore(uOut, ivec2(0), vec4(cut, d, 0.0, 1.0));
+    rb.slot[pc.slot].cut = cut;
+    rb.slot[pc.slot].dist = d;
+    rb.slot[pc.slot].frameLo = pc.frameLo;
+    rb.slot[pc.slot].valid = 1u;
+  }
+  barrier();
+  st.baseline[i] = (sCut > 0.5 || !init) ? p : mix(b, p, pc.alpha);
+}

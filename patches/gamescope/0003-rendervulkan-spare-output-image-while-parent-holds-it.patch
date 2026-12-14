@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: refrakt <refrakt@localhost>
+Date: Wed, 9 Dec 2026 12:43:32 -0300
+Subject: [PATCH] rendervulkan: don't composite into an output image the parent
+ still holds
+
+Without a Vulkan swapchain (Wayland, DRM, headless backends) composited
+frames go into a fixed ring of 3 output images and nothing checks whether
+the previous user is done with the next one. A parent Wayland compositor
+that scans our fullscreen buffer out directly (KWin, no tearing) keeps it
+until the next flip has replaced it and can hold a third one as pending
+surface state. If gamescope commits faster than the parent flips, all
+three are held and the next composite writes into the buffer being
+scanned out: the part of the screen below the scanout position shows a
+half-written frame (lower-half corruption/tearing, only while gamescope
+is fullscreen with nothing on top of it).
+
+Before compositing, if output image nOutImage is still in use (its
+backend fb is held by the parent compositor or anyone holds a reference),
+swap a free spare image into that slot; allocate a spare if none is free,
+at most 4. Slot indexing (vulkan_get_last_output_image) is unchanged and
+nothing waits, so latency is unchanged. Skipped when partial-composition
+overlay images alias the slot (partial composition is disabled anyway).
+---
+ src/rendervulkan.cpp | 54 +++++++++++++++++++++++++++++++++++++++++++-
+ src/rendervulkan.hpp |  2 ++
+ 2 files changed, 55 insertions(+), 1 deletion(-)
+
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+index db5898f..c879b57 100644
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -3433,6 +3433,7 @@ bool vulkan_remake_swapchain( void )
+ 	g_device.vk.QueueWaitIdle( g_device.queue() );
+ 
+ 	pOutput->outputImages.clear();
++	pOutput->outputImagesSpare.clear();
+ 
+ 	g_device.vk.DestroySwapchainKHR( g_device.device(), pOutput->swapChain, nullptr );
+ 
+@@ -3447,7 +3448,7 @@ bool vulkan_remake_swapchain( void )
+ 	return bRet;
+ }
+ 
+-static bool vulkan_make_output_images( VulkanOutput_t *pOutput )
++static CVulkanTexture::createFlags vulkan_output_image_flags()
+ {
+ 	CVulkanTexture::createFlags outputImageflags;
+ 	outputImageflags.bFlippable = true;
+@@ -3455,6 +3456,13 @@ static bool vulkan_make_output_images( VulkanOutput_t *pOutput )
+ 	outputImageflags.bTransferSrc = true; // for screenshots
+ 	outputImageflags.bSampled = true; // for pipewire blits
+ 	outputImageflags.bOutputImage = true;
++	return outputImageflags;
++}
++
++static bool vulkan_make_output_images( VulkanOutput_t *pOutput )
++{
++	const CVulkanTexture::createFlags outputImageflags = vulkan_output_image_flags();
++	pOutput->outputImagesSpare.clear();
+ 
+ 	pOutput->outputImages.resize(3); // extra image for partial composition.
+ 	pOutput->outputImagesPartialOverlay.resize(3);
+@@ -3554,10 +3562,50 @@ static bool vulkan_ensure_output_images()
+ 
+ 	// A half-made set would pass the check above, so the next use tries again from nothing.
+ 	pOutput->outputImages.clear();
++	pOutput->outputImagesSpare.clear();
+ 	pOutput->outputImagesPartialOverlay.clear();
+ 	return false;
+ }
+ 
++// A parent Wayland compositor that scans out our buffer directly keeps it until
++// the next flip and can hold a third one as its pending state, so all three
++// output images can still be in use when we composite again. Writing into the
++// one being scanned out tears/corrupts the screen below the scanout position.
++// Swap a free spare into that slot instead (wl_buffer.release returns them).
++static constexpr size_t k_nMaxSpareOutputImages = 4;
++
++static void vulkan_avoid_busy_output_image()
++{
++	VulkanOutput_t *pOutput = &g_output;
++	gamescope::OwningRc<CVulkanTexture> &pSlot = pOutput->outputImages[ pOutput->nOutImage ];
++	if ( !pSlot || !pSlot->IsInUse() || pOutput->outputImagesPartialOverlay[ pOutput->nOutImage ] )
++		return;
++
++	for ( gamescope::OwningRc<CVulkanTexture> &pSpare : pOutput->outputImagesSpare )
++	{
++		if ( pSpare && !pSpare->IsInUse() )
++		{
++			std::swap( pSlot, pSpare );
++			return;
++		}
++	}
++
++	if ( pOutput->outputImagesSpare.size() >= k_nMaxSpareOutputImages )
++	{
++		static bool s_bWarned = false;
++		if ( !std::exchange( s_bWarned, true ) )
++			vk_log.errorf( "all output images are still in use, reusing one" );
++		return;
++	}
++
++	gamescope::OwningRc<CVulkanTexture> pNew = new CVulkanTexture();
++	if ( !pNew->BInit( pSlot->width(), pSlot->height(), 1u, pSlot->drmFormat(), vulkan_output_image_flags() ) )
++		return;
++	vk_log.infof( "output image %u still in use, adding spare %zu", pOutput->nOutImage, pOutput->outputImagesSpare.size() + 1 );
++	pOutput->outputImagesSpare.push_back( std::move( pSlot ) );
++	pSlot = std::move( pNew );
++}
++
+ bool vulkan_remake_output_images()
+ {
+ 	VulkanOutput_t *pOutput = &g_output;
+@@ -3574,6 +3622,7 @@ bool vulkan_remake_output_images()
+ 	if ( vulkan_defer_output_images() )
+ 	{
+ 		pOutput->outputImages.clear();
++		pOutput->outputImagesSpare.clear();
+ 		pOutput->outputImagesPartialOverlay.clear();
+ 		pOutput->temporaryHackyBlankImage = vulkan_create_debug_blank_texture();
+ 		return true;
+@@ -4487,6 +4536,9 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
+ 	if ( !pOutputOverride && !vulkan_ensure_output_images() )
+ 		return std::nullopt;
+ 
++	if ( !pOutputOverride && !partial && !GetBackend()->UsesVulkanSwapchain() )
++		vulkan_avoid_busy_output_image();
++
+ 	gamescope::Rc<CVulkanTexture> compositeImage;
+ 	if ( pOutputOverride )
+ 		compositeImage = pOutputOverride;
+diff --git a/src/rendervulkan.hpp b/src/rendervulkan.hpp
+index 13df0dc..0d3a8cf 100644
+--- a/src/rendervulkan.hpp
++++ b/src/rendervulkan.hpp
+@@ -602,6 +602,8 @@ struct VulkanOutput_t
+ 	uint32_t nOutImage; // swapchain index in nested mode, or ping/pong between two RTs
+ 	std::vector<gamescope::OwningRc<CVulkanTexture>> outputImages;
+ 	std::vector<gamescope::OwningRc<CVulkanTexture>> outputImagesPartialOverlay;
++	// Swapped into outputImages when the next one is still held (e.g. scanned out by a parent compositor).
++	std::vector<gamescope::OwningRc<CVulkanTexture>> outputImagesSpare;
+ 	gamescope::OwningRc<CVulkanTexture> temporaryHackyBlankImage;
+ 
+ 	uint32_t uOutputFormat = DRM_FORMAT_INVALID;

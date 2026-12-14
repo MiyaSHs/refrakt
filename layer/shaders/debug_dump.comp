@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: MIT-0
+// REFRAKT_DUMP readback: one image (any float format, any size) -> packed RGBA16F in a host buffer.
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uImg;
+layout(set = 0, binding = 1, std430) writeonly buffer Out { uvec2 data[]; };
+layout(push_constant) uniform PC { uint w, h; } pc;
+void main() {
+  uvec2 p = gl_GlobalInvocationID.xy;
+  if (p.x >= pc.w || p.y >= pc.h) return;
+  vec4 v = texelFetch(uImg, ivec2(p), 0);
+  data[p.y * pc.w + p.x] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+}

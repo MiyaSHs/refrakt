@@ -1,0 +1,42 @@
+#version 460
+// SPDX-License-Identifier: MIT-0
+// Copies the temporal result into the frame, optionally with a light
+// contrast-adaptive sharpen (own implementation) to undo history softening.
+// Flag 64 (taa): the history alpha carries the history weight actually used
+// (0..1 of history_weight); sharpening scales with it, so pixels that kept no
+// history (wrong motion, disocclusion) stay exactly the input (no added
+// flicker), and the frame alpha is taken from the frame itself.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform image2D uColor;
+layout(set = 0, binding = 1) uniform sampler2D uSrc;
+
+layout(push_constant) uniform PC {
+  vec2 size; vec2 invSize; float sharpen; uint flags;
+} pc;
+
+vec4 fetch(ivec2 c) { return texelFetch(uSrc, clamp(c, ivec2(0), ivec2(pc.size) - 1), 0); }
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(p, ivec2(pc.size)))) return;
+  vec4 c = fetch(p);
+  float sharpen = pc.sharpen;
+  if ((pc.flags & 64u) != 0u) {
+    sharpen *= clamp(c.a, 0.0, 1.0);
+    c.a = imageLoad(uColor, p).a;
+  }
+  if ((pc.flags & 32u) != 0u && sharpen > 0.0) {
+    vec3 n = fetch(p + ivec2(0, -1)).rgb, s = fetch(p + ivec2(0, 1)).rgb;
+    vec3 e = fetch(p + ivec2(1, 0)).rgb, w = fetch(p + ivec2(-1, 0)).rgb;
+    vec3 lo = min(min(min(n, s), min(e, w)), c.rgb);
+    vec3 hi = max(max(max(n, s), max(e, w)), c.rgb);
+    // less sharpening where local contrast is already high (avoids ringing)
+    vec3 headroom = min(lo, 1.0 - hi) / max(hi, vec3(1e-4));
+    vec3 amt = sqrt(clamp(headroom, 0.0, 1.0)) * sharpen;
+    vec3 blur = (n + s + e + w) * 0.25;
+    c.rgb = clamp(c.rgb + (c.rgb - blur) * amt, lo, hi);
+    c.rgb = max(c.rgb, vec3(0.0));
+  }
+  imageStore(uColor, p, c);
+}

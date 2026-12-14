@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: MIT-0
+// refrakt_ssgi last pass (full resolution): joint bilateral upsample (depth +
+// colour guided) and composite in linear light (docs/ssgi.md section 10):
+//   vis   = pow(ao, power); mb = multibounce ? Jimenez(vis, albedo) : vis
+//   aoT   = mix(1, mb, intensity * fade)
+//   giAdd = gi_strength * fade * albedo * GI, capped at gi_max x the pixel's luma
+//   out   = lin * aoT + giAdd
+// Albedo (GI): retinex-style ratio of the pixel to its local mean (catlas level 2).
+// out0 = ctx.color (rgba16f). tIn0 = final (gi.rgb, ao; or raw / meta for debug
+// views 3, 4, 7), tIn1 = zatlas (nearest), tIn2 = depth (linear), tIn3 = hud_mask,
+// tIn4 = depth.2 (linear), tIn5 = catlas (linear, GI), tIn6 = ngu (nearest),
+// tIn7 = state[prev]. out1 = state[cur] (1x1): invocation (0,0) writes the
+// smoothed far/near ratio for the next frame (r) and the ratio used this frame (g).
+// p[13] = state reset (first frame / scene cut).
+// p: 0 intensity, 1 power, 2 multibounce, 3 debug, 4 max depth, 5 sky cutoff,
+//    6 respect HUD, 7 confidence, 8 gi strength, 9 gi albedo, 10 gi max,
+//    11 edge fade (AO on AI depth and GI), 12 history cap (debug 7), 18/19 ratio, 20/21 internal size.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "ss_common.glsl"
+#include "gtao_atlas.glsl"
+#include "ssgi_bitmask.glsl"
+
+layout(set = 0, binding = 0, rgba16f) uniform image2D oColor;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D oState;
+
+vec3 multi_bounce(float v, vec3 albedo)
+{
+    vec3 a = 2.0404 * albedo - 0.3324;
+    vec3 b = -4.7951 * albedo + 0.6417;
+    vec3 c = 2.7552 * albedo + 0.6903;
+    return max(vec3(v), ((v * a + b) * v + c) * v);
+}
+
+vec4 catlas_bilinear(vec2 uv, int k)
+{
+    vec2 ext = vec2(textureSize(tIn5, 0));
+    vec2 ms = vec2(atlas_mip_size(k));
+    vec2 t = clamp(uv * ms, vec2(0.5), ms - 0.5);
+    return textureLod(tIn5, (vec2(atlas_mip_origin(k)) + t) / ext, 0.0);
+}
+
+// Joint bilateral upsample (as refrakt_gtao's): the 3x3 internal texels around
+// the nearest one, tent of radius 1.5 texels x relative depth x (GI) colour
+// similarity; the depth tolerance follows the local z slope (steep surfaces
+// kept rejecting their own neighbours: blocks); nearest-z tap if all vanish.
+vec4 upsample(vec2 uv, float z, float ySqrt, bool gi)
+{
+    vec2 lo = vec2(pc.p[20], pc.p[21]);
+    ivec2 hi = ivec2(lo) - 1;
+    vec2 f = uv * lo - 0.5;
+    ivec2 c = clamp(ivec2(floor(f + 0.5)), ivec2(0), hi);
+    float zc = texelFetch(tIn1, c, 0).r;
+    float zx = abs(texelFetch(tIn1, clamp(c + ivec2(1, 0), ivec2(0), hi), 0).r -
+                   texelFetch(tIn1, clamp(c - ivec2(1, 0), ivec2(0), hi), 0).r);
+    float zy = abs(texelFetch(tIn1, clamp(c + ivec2(0, 1), ivec2(0), hi), 0).r -
+                   texelFetch(tIn1, clamp(c - ivec2(0, 1), ivec2(0), hi), 0).r);
+    float slope = min(0.5 * max(zx, zy) / max(zc, 1e-3), 0.05);
+    float tol = 0.012 + 1.5 * slope;
+    vec4 sum = vec4(0.0), best = ssgi_empty();
+    float wsum = 0.0, bestD = 1e9;
+    for (int j = -1; j <= 1; ++j)
+        for (int i = -1; i <= 1; ++i) {
+            ivec2 q = clamp(c + ivec2(i, j), ivec2(0), hi);
+            float zq = texelFetch(tIn1, q, 0).r;
+            vec4 v = texelFetch(tIn0, q, 0);
+            float d = abs(zq - z) / z;
+            float ws = max(0.0, 1.0 - length(vec2(c + ivec2(i, j)) - f) / 1.5);
+            float r = d / tol;
+            float w = ws * exp(-r * r);
+            if (gi) w *= exp(-abs(sqrt(max(texelFetch(tIn5, q, 0).a, 0.0)) - ySqrt) * 8.0);
+            sum += v * w;
+            wsum += w;
+            if (d < bestD) { bestD = d; best = v; }
+        }
+    return wsum > 1e-3 ? sum / wsum : best;
+}
+
+void main()
+{
+    ivec2 px;
+    if (!ss_coords(px)) return;
+    if (px == ivec2(0)) {
+        // scene depth ratio: depth.2 G = 1 / refraktd's far/near estimate (~2x
+        // high, halved like fog_depth), smoothed with the provider's alpha 0.1
+        vec2 rr = ssgi_ratios(tIn7);
+        float g = ssgi_flag(SSGI_FLAG_DEPTHCONF) ? textureLod(tIn4, vec2(0.5), 0.0).g : 0.0;
+        float target = g > 0.0 ? clamp(0.5 / g, 8.0, 60.0) : 40.0;
+        float prev = texelFetch(tIn7, ivec2(0), 0).r;
+        float next = (pc.p[13] > 0.5 || !(prev >= 2.0)) ? target : prev + (target - prev) * 0.1;
+        imageStore(oState, ivec2(0), vec4(next, rr.x, 0.0, 0.0));
+    }
+    vec4 src = imageLoad(oColor, px);
+    vec2 uv = (vec2(px) + 0.5) * pc.invSize;
+    const bool gi = ssgi_flag(SSGI_FLAG_GI);
+    const bool engine = ssgi_flag(SSGI_FLAG_ENGINE);
+    int dbg = int(pc.p[3] + 0.5);
+    float pw = ss_hdr() ? SS_PAPER_WHITE : 1.0;
+    float far = ssgi_ratios(tIn7).x;
+    float invd = textureLod(tIn2, uv, 0.0).r;
+    bool sky = invd < max(pc.p[5], 1e-4);
+    float z = ss_view_z(invd, far);
+    vec3 lin = ss_to_linear(src.rgb);
+    ivec2 lo = ivec2(pc.p[20], pc.p[21]);
+    ivec2 ip = clamp(ivec2(uv * vec2(lo)), ivec2(0), lo - 1);
+
+    vec4 r = ssgi_empty();
+    if (!sky) r = (pc.flags & SS_FLAG_HALF) != 0u ? upsample(uv, z, sqrt(ss_luma(lin)), gi) : texelFetch(tIn0, ip, 0);
+    if (ssgi_bad(r)) r = ssgi_empty();
+    float ao = clamp(ssgi_ao(r), 0.0, 1.0);
+    vec3 giv = gi ? max(r.rgb, vec3(0.0)) : vec3(0.0);
+
+    // fades
+    vec4 g = texelFetch(tIn6, ip, 0);
+    float u = ssgi_flag(SSGI_FLAG_DEPTHCONF) ? clamp(textureLod(tIn4, uv, 0.0).r, 0.0, 1.0) : 0.0;
+    float ueff = engine ? u : max(u, 0.5 * g.w);
+    float fade = 1.0 - clamp(pc.p[7], 0.0, 1.0) * smoothstep(0.1, 0.5, ueff);
+    float d01 = (z - 1.0) / max(far - 1.0, 1e-3);
+    float k = (1.0 - smoothstep(pc.p[4] * 0.7, pc.p[4], d01));
+    if (pc.p[6] > 0.5 && (pc.flags & SS_FLAG_HUD) != 0u) k *= 1.0 - clamp(textureLod(tIn3, uv, 0.0).r, 0.0, 1.0);
+    if (sky) k = 0.0;
+
+    vec3 albedo = clamp(lin, 0.0, 1.0);
+    if (gi) {
+        float loc = ss_luma(catlas_bilinear(uv, 2).rgb);
+        vec3 a = clamp(lin / max(loc, 1e-3) * 0.5, vec3(0.02), vec3(0.9));
+        albedo = mix(vec3(0.5), a, clamp(pc.p[9], 0.0, 1.0));
+    }
+    float vis = pow(ao, max(pc.p[1], 0.01));
+    vec3 mb = pc.p[2] > 0.5 ? multi_bounce(vis, albedo) : vec3(vis);
+    // screen-edge fade (edge_fade): AI depth runs dark along the borders
+    float ef = pc.p[11] > 0.0 ? smoothstep(0.0, pc.p[11], min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y))) : 1.0;
+    float ki = clamp(pc.p[0], 0.0, 2.0) * k * fade * (engine ? 1.0 : ef);
+    vec3 aoT = ki <= 1.0 ? mix(vec3(1.0), mb, ki) : pow(mb, vec3(ki));
+    vec3 giAdd = vec3(0.0);
+    if (gi) {
+        giAdd = max(pc.p[8], 0.0) * fade * k * ef * albedo * giv;
+        float lg = ss_luma(giAdd);
+        giAdd *= min(1.0, pc.p[10] * (ss_luma(lin) + 0.05) / max(lg, 1e-4));
+    }
+
+    vec3 o;
+    switch (dbg) {
+        case 1: o = aoT * pw; break;                                   // final AO
+        case 2: o = ss_from_linear(giAdd); break;                      // GI added light
+        case 3: o = vec3(ao) * pw; break;                              // raw AO (C++ binds raw)
+        case 4: o = ss_from_linear(giv); break;                        // raw GI
+        case 5: o = vec3(ssgi_oct_decode(g.xy) * vec3(0.5, -0.5, -0.5) + 0.5) * pw; break;  // normals
+        case 6: o = vec3(1.0 - fade, 1.0 - g.w, 1.0 - g.w) * fade * pw + vec3(1.0 - fade, 0.0, 0.0) * pw; break;
+        case 7: {                                                      // history length (C++ binds meta)
+            float n = texelFetch(tIn0, ip, 0).g;
+            o = (n <= 1.0 ? vec3(1.0, 0.0, 0.0) : vec3(n / max(pc.p[12], 1.0))) * pw;
+            break;
+        }
+        case 8: o = ss_from_linear(albedo); break;
+        case 9: o = vec3(sky ? 1.0 : vis) * pw; break;                 // upsampled AO, no fades
+        case 10: o = ss_from_linear(giv); break;                       // upsampled GI, no fades
+        default: o = ss_saturate(ss_from_linear(lin * aoT + giAdd)); break;
+    }
+    imageStore(oColor, px, vec4(o, src.a));
+}

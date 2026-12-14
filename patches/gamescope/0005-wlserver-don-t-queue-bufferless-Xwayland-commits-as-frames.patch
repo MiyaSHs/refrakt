@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: refrakt <refrakt@localhost>
+Date: Wed, 9 Dec 2026 13:40:00 -0300
+Subject: [PATCH] wlserver: don't queue bufferless Xwayland commits as frames
+
+While an X11 client has the pointer locked (relative mouse in games),
+Xwayland commits the window's wl_surface without a buffer for every
+motion event, to apply the zwp_locked_pointer_v1 cursor position hint.
+xwayland_surface_commit() queued each of them as a new frame of the
+current buffer: with a 1000 Hz mouse, ~1000 extra commits/s reach
+steamcompmgr, which drops them as "got the same buffer committed twice".
+Each one also carries the surface's last linux-drm-syncobj release point
+(the points are not cleared per commit), and dropping the entry signals
+that release point although the buffer is still queued or on screen, so
+the client may reuse a buffer gamescope (or the parent compositor, with
+nested passthrough) is still reading.
+
+Skip commits on Xwayland surfaces that attach no buffer and carry no
+frame callbacks, presentation feedback or present timing; just apply the
+pointer constraint as PrepareCommit() would. Commits with frame callbacks
+still go through, so the forward-progress behaviour is unchanged.
+
+Measured nested (--backend wayland in a headless KWin, Vulkan X11 client
+in SDL relative mouse mode, 1000 Hz injected motion): duplicate commits
+1000/s -> 0, signalled stale release points 1000/s -> 0, client frame
+rate during motion 219-269 -> ~295 fps (same as without motion).
+Likely related: ValveSoftware/gamescope#1626 (NVIDIA, explicit sync,
+mouse motion stalls, "same buffer committed twice" spam).
+---
+ src/wlserver.cpp | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/src/wlserver.cpp b/src/wlserver.cpp
+--- a/src/wlserver.cpp
++++ b/src/wlserver.cpp
+@@ -227,6 +227,7 @@
+ }
+
+ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
++	const uint32_t uCommitted = wlr_surface->current.committed;
+ 	wlr_surface->current.committed = 0;
+
+ 	wlserver_x11_surface_info *wlserver_x11_surface_info = get_wl_surface_info(wlr_surface)->x11_surface;
+@@ -263,6 +264,23 @@
+ 		return;
+ 	}
+
++	// While the pointer is locked, Xwayland commits the window surface without a
++	// buffer for every motion event, to apply the locked pointer's cursor position
++	// hint. Queueing these as frames floods steamcompmgr with duplicates of the
++	// current buffer (dropped as "same buffer committed twice"), and each carries the
++	// surface's last explicit sync release point, which is then signalled although
++	// that buffer is still queued or on screen. Only apply the pointer constraint.
++	wlserver_wl_surface_info *pWlInfo = get_wl_surface_info( wlr_surface );
++	if ( wlserver_x11_surface_info &&
++		 !( uCommitted & ( WLR_SURFACE_STATE_BUFFER | WLR_SURFACE_STATE_FRAME_CALLBACK_LIST ) ) &&
++		 pWlInfo->pending_presentation_feedbacks.empty() && !pWlInfo->present_timing.serial )
++	{
++		struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
++		if ( pConstraint && pConstraint->surface == wlserver_surface_to_main_surface( wlr_surface ) )
++			wlserver_update_cursor_constraint();
++		return;
++	}
++
+ 	struct wlr_buffer *buf = wlr_buffer_lock( tex->buf );
+
+ 	gpuvis_trace_printf( "xwayland_surface_commit wlr_surface %p", wlr_surface );
+--
+2.47.0
+

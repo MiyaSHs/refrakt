@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: MIT-0
+# Daily: do refrakt's gamescope patches (patches/gamescope) still apply to
+# upstream master and to the newest release tag? No build, just git am --3way.
+name: gamescope-patches
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+  push:
+    paths:
+      - "patches/gamescope/**"
+      - "tools/gamescope-softfork/**"
+
+jobs:
+  apply:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [master, latest-tag]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve ref
+        id: ref
+        run: |
+          if [ "${{ matrix.ref }}" = latest-tag ]; then
+            ref=$(python3 -c 'import sys; sys.path.insert(0, "tools/gamescope-softfork"); import softfork; print(softfork.remote_tags()[0])')
+          else
+            ref=${{ matrix.ref }}
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Apply patches
+        run: |
+          python3 tools/gamescope-softfork/softfork.py gamescope check-patches \
+            --ref "${{ steps.ref.outputs.ref }}" --src "$RUNNER_TEMP/gamescope"

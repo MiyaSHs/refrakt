@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: MIT-0
+// SGSR 1 as gamescope's cs_sgsr.comp runs it (gamescope's sgsr1.h), refrakt-upscale-eval bindings.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "ue_common.h"
+layout(local_size_x = 16, local_size_y = 16) in;
+#include "sgsr1.h"
+void main()
+{
+    uvec2 pos = gl_GlobalInvocationID.xy;
+    uvec2 o = uvec2(imageSize(dst));
+    if (any(greaterThanEqual(pos, o))) return;
+    vec4 c = sampleSgsr1(s_in, (vec2(pos) + 0.5) / vec2(o));
+    imageStore(dst, ivec2(pos), vec4(c.rgb, 1));
+}

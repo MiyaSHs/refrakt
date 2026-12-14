@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: MIT-0
+// gamescope's default `-F linear`: bilinear in linear light (composite.h sampleBilinear on an
+// sRGB layer), encoded back to sRGB.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "ue_common.h"
+layout(local_size_x = 8, local_size_y = 8) in;
+vec3 lin(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045))); }
+vec3 enc(vec3 c) { return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308))); }
+void main()
+{
+    ivec2 o = imageSize(dst), p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, o))) return;
+    vec2 isz = vec2(textureSize(s_in, 0));
+    vec2 c = (vec2(p) + 0.5) * isz / vec2(o) - 0.5;
+    ivec2 b = ivec2(floor(c));
+    vec2 f = c - vec2(b);
+    ivec2 mx = ivec2(isz) - 1;
+    vec3 a00 = lin(texelFetch(s_in, clamp(b, ivec2(0), mx), 0).rgb);
+    vec3 a10 = lin(texelFetch(s_in, clamp(b + ivec2(1, 0), ivec2(0), mx), 0).rgb);
+    vec3 a01 = lin(texelFetch(s_in, clamp(b + ivec2(0, 1), ivec2(0), mx), 0).rgb);
+    vec3 a11 = lin(texelFetch(s_in, clamp(b + ivec2(1, 1), ivec2(0), mx), 0).rgb);
+    vec3 r = mix(mix(a00, a10, f.x), mix(a01, a11, f.x), f.y);
+    imageStore(dst, p, vec4(enc(r), 1));
+}

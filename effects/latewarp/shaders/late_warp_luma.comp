@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: MIT-0
+// late_warp auto calibration: box-filtered, tone-compressed luma of the frame at
+// low resolution (~192 px wide), written to a host-visible buffer. The CPU
+// matches consecutive frames to measure how far the image moved.
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D uColor;
+layout(set = 0, binding = 1, std430) writeonly buffer Out { float luma[]; };
+layout(push_constant) uniform PC {
+    ivec2 srcSize;
+    ivec2 dstSize;
+    uint offset;  // in floats
+} pc;
+
+void main()
+{
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(o, pc.dstSize))) return;
+    vec2 cell = vec2(pc.srcSize) / vec2(pc.dstSize);
+    float s = 0.0;
+    for (int j = 0; j < 8; ++j)
+        for (int i = 0; i < 8; ++i) {
+            ivec2 p = ivec2((vec2(o) + (vec2(i, j) + 0.5) / 8.0) * cell);
+            vec3 c = imageLoad(uColor, min(p, pc.srcSize - 1)).rgb;
+            float l = max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+            s += l / (1.0 + l);  // HDR safe
+        }
+    luma[pc.offset + uint(o.y * pc.dstSize.x + o.x)] = s / 64.0;
+}

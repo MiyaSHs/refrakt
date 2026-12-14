@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: refrakt <refrakt@localhost>
+Date: Wed, 9 Dec 2026 13:35:16 -0300
+Subject: [PATCH 5/6] rendervulkan: LINEAR output images for nested gamescope
+ on NVIDIA, clear new ones
+
+With 0003 + 0004, refrakt's forced composition under KWin direct scanout
+(fullscreen nested gamescope, NVIDIA, 4K) no longer tears, but static
+purple blocks stay in fixed screen positions while the rest of the image
+is right. When KWin composites the same buffers (panel on top, window
+unfocused) they are fine, so the pixels in memory are right as the GPU
+samples them; only the display engine reads them wrong. The output
+images are allocated by NVIDIA's Vulkan driver with a block-linear
+modifier (0x300000000606014) and written by compute storage writes; it
+has no idea they will be scanned out, unlike KWin's GBM scanout buffers
+with the same modifier.
+
+- refrakt_output_linear (int, default -1 = auto): output images use the
+  LINEAR modifier when the backend is nested (not session based, no
+  Vulkan swapchain, with modifiers) and the GPU is NVIDIA. 1 = always,
+  0 = never (the backend's modifiers, as before). If LINEAR cannot be
+  exported, the backend's modifiers are used. KWin imports them (and
+  composites or scans them out). Each new output image logs its modifier.
+- refrakt_output_clear (int, default 1): clear every new output image
+  (including 0003's spares) once before its first composite, so memory
+  that was never written can't be scanned out; 2 = clear before every
+  composite (debug), 0 = never. Output images get TRANSFER_DST for this
+  (dropped again if no modifier allows it).
+- refrakt_hook_process (int, default 1): 0 skips the refrakt effect chain
+  while composition stays forced (debug).
+
+All three can be set from the environment (gamescope_<name>=N).
+---
+ src/refrakt_gshook.h |  3 ++-
+ src/rendervulkan.cpp | 50 ++++++++++++++++++++++++++++++++++++++++++++
+ src/rendervulkan.hpp |  4 ++++
+ 3 files changed, 56 insertions(+), 1 deletion(-)
+
+diff --git a/src/refrakt_gshook.h b/src/refrakt_gshook.h
+index 56c0238..e887358 100644
+--- a/src/refrakt_gshook.h
++++ b/src/refrakt_gshook.h
+@@ -11,6 +11,7 @@
+ #include <dlfcn.h>
+ 
+ extern gamescope::ConVar<bool> cv_composite_force;
++gamescope::ConVar<int> cv_refrakt_hook_process{ "refrakt_hook_process", 1, "refrakt hook: 1 = run the effect chain on layer 0, 0 = skip it (composition stays forced; debug)." };
+ 
+ namespace refrakt_gs
+ {
+@@ -78,7 +79,7 @@ namespace refrakt_gs
+ 	// vulkan_composite(), before anything is recorded: replaces layer 0 with the processed copy.
+ 	static void Process( FrameInfo_t *pFrameInfo, CVulkanCmdBuffer *pCmd, bool bOverride )
+ 	{
+-		if ( !s.pfnProcess || bOverride || pFrameInfo->layers.count() < 1 )
++		if ( !s.pfnProcess || bOverride || pFrameInfo->layers.count() < 1 || cv_refrakt_hook_process == 0 )
+ 			return;
+ 		FrameInfo_t::Layer_t &layer = pFrameInfo->layers.get( 0 );
+ 		if ( !layer.tex || layer.isYcbcr() )
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+index c879b57..9692878 100644
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -128,6 +128,8 @@ VulkanOutput_t g_output;
+ 
+ uint32_t g_uCompositeDebug = 0u;
+ gamescope::ConVar<uint32_t> cv_composite_debug{ "composite_debug", 0, "Debug composition flags" };
++gamescope::ConVar<int> cv_refrakt_output_linear{ "refrakt_output_linear", -1, "Output images with the LINEAR modifier: 0 = no (backend's modifiers), 1 = yes, -1 = auto (yes for nested backends on NVIDIA)." };
++gamescope::ConVar<int> cv_refrakt_output_clear{ "refrakt_output_clear", 1, "Clear output images: 0 = never, 1 = once when created, 2 = before every composite (debug)." };
+ 
+ static std::map< VkFormat, std::map< uint64_t, VkDrmFormatModifierPropertiesEXT > > DRMModifierProps = {};
+ static std::unordered_map<uint32_t, std::vector<uint64_t>> s_SampledModifierFormats = {};
+@@ -2319,6 +2321,23 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
+ 			if ( !CollectModifiers() )
+ 				return false;
+ 		}
++		// Output images: transfer dst is only for refrakt_output_clear, LINEAR only preferred.
++		if ( modifiers.empty() && flags.bOutputImage && flags.bTransferDst )
++		{
++			flags.bTransferDst = false;
++			imageInfo.usage &= ~VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++			if ( !CollectModifiers() )
++				return false;
++		}
++		if ( modifiers.empty() && flags.bOutputImage && flags.bLinear )
++		{
++			vk_log.errorf( "LINEAR output image not supported for export, using the backend's modifiers" );
++			std::span<const uint64_t> backendModifiers = GetBackend()->GetSupportedModifiers( drmFormat );
++			possibleModifiers = backendModifiers.data();
++			numPossibleModifiers = backendModifiers.size();
++			if ( !CollectModifiers() )
++				return false;
++		}
+ 
+ 		assert( modifiers.size() > 0 );
+ 
+@@ -2351,6 +2370,7 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
+ 	}
+ 
+ 	m_bTransferSrc = flags.bTransferSrc;
++	m_bTransferDst = flags.bTransferDst;
+ 
+ 	if ( flags.bFlippable == true && tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT )
+ 	{
+@@ -3448,6 +3468,21 @@ bool vulkan_remake_swapchain( void )
+ 	return bRet;
+ }
+ 
++// A parent compositor (KWin) that scans our block-linear output images out
++// directly on NVIDIA shows static corrupted blocks, while its own composite of
++// the same buffers is correct. LINEAR output images avoid it (the parent
++// composites them, or scans them out if it can).
++static bool vulkan_output_images_linear()
++{
++	if ( cv_refrakt_output_linear >= 0 )
++		return cv_refrakt_output_linear != 0;
++	if ( GetBackend()->IsSessionBased() || GetBackend()->UsesVulkanSwapchain() || !GetBackend()->UsesModifiers() )
++		return false;
++	VkPhysicalDeviceProperties props = {};
++	g_device.vk.GetPhysicalDeviceProperties( g_device.physDev(), &props );
++	return props.vendorID == 0x10de;
++}
++
+ static CVulkanTexture::createFlags vulkan_output_image_flags()
+ {
+ 	CVulkanTexture::createFlags outputImageflags;
+@@ -3456,6 +3491,8 @@ static CVulkanTexture::createFlags vulkan_output_image_flags()
+ 	outputImageflags.bTransferSrc = true; // for screenshots
+ 	outputImageflags.bSampled = true; // for pipewire blits
+ 	outputImageflags.bOutputImage = true;
++	outputImageflags.bTransferDst = cv_refrakt_output_clear != 0; // clears
++	outputImageflags.bLinear = vulkan_output_images_linear();
+ 	return outputImageflags;
+ }
+ 
+@@ -4561,6 +4598,19 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
+ 			cmdBuffer->AddDependency( layer.acquirePoint->GetTimeline()->ToVkSemaphore(), layer.acquirePoint->GetPoint() );
+ 	}
+ 
++	// refrakt: new output images start as whatever the memory held; clear them once
++	// (or every frame, refrakt_output_clear=2) so nothing unwritten can be scanned out.
++	if ( !pOutputOverride && !partial )
++	{
++		const bool bNew = std::exchange( compositeImage->bNeedsInitialClear, false );
++		const bool bClear = compositeImage->transferDst() && ( cv_refrakt_output_clear >= 2 || ( cv_refrakt_output_clear == 1 && bNew ) );
++		if ( bNew )
++			vk_log.infof( "new output image %ux%u format 0x%" PRIX32 " modifier 0x%" PRIX64 "%s", compositeImage->width(), compositeImage->height(),
++				compositeImage->drmFormat(), compositeImage->dmabuf().modifier, bClear ? " (cleared)" : "" );
++		if ( bClear )
++			cmdBuffer->clearImage( compositeImage, VkClearColorValue{ .float32 = { 0.0f, 0.0f, 0.0f, 1.0f } } );
++	}
++
+ 	refrakt_gs::Process( frameInfo, cmdBuffer.get(), pOutputOverride != nullptr );
+ 
+ 	const std::optional<uint32_t> oTimingSlot = CompositeTimingBegin( cmdBuffer.get() );
+diff --git a/src/rendervulkan.hpp b/src/rendervulkan.hpp
+index 0d3a8cf..20c2e85 100644
+--- a/src/rendervulkan.hpp
++++ b/src/rendervulkan.hpp
+@@ -186,6 +186,7 @@ public:
+ 	inline uint8_t *mappedData() { return m_pMappedData; }
+ 	inline VkFormat format() const { return m_format; }
+ 	inline bool transferSrc() const { return m_bTransferSrc; }
++	inline bool transferDst() const { return m_bTransferDst; }
+ 	inline const struct wlr_dmabuf_attributes& dmabuf() { return m_dmabuf; }
+ 	inline VkImage vkImage() { return m_vkImage; }
+ 	inline bool outputImage() { return m_bOutputImage; }
+@@ -212,11 +213,14 @@ public:
+ 	~CVulkanTexture( void );
+ 
+ 	uint32_t queueFamily = VK_QUEUE_FAMILY_IGNORED;
++	// Output images: not yet cleared since creation (refrakt_output_clear).
++	bool bNeedsInitialClear = true;
+ 
+ private:
+ 	bool m_bInitialized = false;
+ 	bool m_bExternal = false;
+ 	bool m_bTransferSrc = false;
++	bool m_bTransferDst = false;
+ 	bool m_bOutputImage = false;
+ 
+ 	uint32_t m_drmFormat = DRM_FORMAT_INVALID;

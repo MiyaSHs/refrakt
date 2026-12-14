@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: MIT-0
+// Global motion: argmin over the SAD table + parabola refinement. Updates
+// gm.center for the next finer level and gm.gmL0 (vector in level-0 luma px).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "motion_common.glsl"
+layout(local_size_x = 1) in;
+layout(std430, set = 0, binding = 2) buffer GM { ivec2 center; vec2 gmL0; float sad[GM_MAX_CANDS]; } gm;
+layout(push_constant) uniform PC { int radius; int level; int last; int pad; } pc;
+
+int idx(int dx, int dy) { return (dy + pc.radius) * (2 * pc.radius + 1) + dx + pc.radius; }
+
+void main() {
+  int n = 2 * pc.radius + 1;
+  int best = 0;
+  for (int i = 1; i < n * n; ++i)
+    if (gm.sad[i] < gm.sad[best]) best = i;
+  int bx = best % n - pc.radius, by = best / n - pc.radius;
+  vec2 sub = vec2(0.0);
+  if (bx > -pc.radius && bx < pc.radius)
+    sub.x = parabolaOffset(gm.sad[idx(bx - 1, by)], gm.sad[best], gm.sad[idx(bx + 1, by)]);
+  if (by > -pc.radius && by < pc.radius)
+    sub.y = parabolaOffset(gm.sad[idx(bx, by - 1)], gm.sad[best], gm.sad[idx(bx, by + 1)]);
+  if (gm.sad[best] >= 1e8) { bx = 0; by = 0; sub = vec2(0.0); }
+  ivec2 c = gm.center + ivec2(bx, by);
+  gm.gmL0 = (vec2(c) + sub) * float(1 << pc.level);
+  gm.center = pc.last != 0 ? c : c * 2;
+}

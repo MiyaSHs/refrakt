@@ -1,0 +1,576 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT-0
+# refrakt installer for Arch Linux and derivatives (CachyOS, EndeavourOS, Manjaro, ...).
+#
+#   curl -fsSL https://raw.githubusercontent.com/MiyaSHs/refrakt/main/install.sh | bash
+#   ./install.sh [options]          (from a clone: builds that clone)
+#
+# Re-running updates (git pull, rebuild, reinstall). Everything goes into your
+# home (~/.local, ~/.config/systemd/user); the only system change is installing
+# distro packages with pacman, after one prompt (or --yes). An existing
+# ~/.config/refrakt/refrakt.ini is never touched.
+#
+# Options:
+#   -y, --yes          no questions: install packages, TensorRT runtime, etc.
+#   -n, --dry-run      print what would be done, change nothing
+#   --uninstall        remove refrakt (keeps models, config edits, packages; see --purge)
+#   --purge            with --uninstall: also models, the source clone, gamescope build cache
+#                      and ~/.config/refrakt (refrakt.ini + your presets)
+#   --no-gamescope     do not build the patched gamescope (installs stock gamescope instead)
+#   --rebuild-gamescope  rebuild the patched gamescope even if it is up to date
+#   --no-model         do not download the default depth model
+#   --no-trt           no TensorRT runtime: refraktd uses ONNX Runtime's CUDA provider
+#   --no-deps          do not install packages (you installed them yourself; also the
+#                      way to try this script on a non-Arch distro)
+#   --no-service       do not enable/start the refraktd user service
+#   --no-shortcut      do not bind the Home key to refrakt-panel (KDE)
+#   --src DIR          source checkout (default ~/.local/src/refrakt, or this clone)
+#   --repo URL         git URL to clone (default https://github.com/MiyaSHs/refrakt.git)
+#   --branch NAME      branch to clone/track (default main)
+#   -j, --jobs N       build jobs (default: by CPU count and free memory)
+#   -h, --help
+#
+# Environment: REFRAKT_REPO, REFRAKT_BRANCH, REFRAKT_SRC (same as the options).
+
+# Everything is inside main(), called on the last line, so a truncated
+# `curl | bash` download runs nothing.
+main() {
+set -euo pipefail
+
+# ---------------------------------------------------------------- settings
+local REPO="${REFRAKT_REPO:-https://github.com/MiyaSHs/refrakt.git}"
+local BRANCH="${REFRAKT_BRANCH:-main}"
+local SRC="${REFRAKT_SRC:-}"
+local YES=0 DRY=0 UNINSTALL=0 PURGE=0 NO_GS=0 REBUILD_GS=0 NO_MODEL=0 NO_TRT=0
+local NO_DEPS=0 NO_SERVICE=0 NO_SHORTCUT=0 JOBS=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -y|--yes) YES=1 ;;
+    -n|--dry-run) DRY=1 ;;
+    --uninstall) UNINSTALL=1 ;;
+    --purge) PURGE=1 ;;
+    --no-gamescope) NO_GS=1 ;;
+    --rebuild-gamescope) REBUILD_GS=1 ;;
+    --no-model) NO_MODEL=1 ;;
+    --no-trt) NO_TRT=1 ;;
+    --no-deps) NO_DEPS=1 ;;
+    --no-service) NO_SERVICE=1 ;;
+    --no-shortcut) NO_SHORTCUT=1 ;;
+    --src) SRC="$2"; shift ;;
+    --src=*) SRC="${1#*=}" ;;
+    --repo) REPO="$2"; shift ;;
+    --repo=*) REPO="${1#*=}" ;;
+    --branch) BRANCH="$2"; shift ;;
+    --branch=*) BRANCH="${1#*=}" ;;
+    -j|--jobs) JOBS="$2"; shift ;;
+    -j*) JOBS="${1#-j}" ;;
+    --jobs=*) JOBS="${1#*=}" ;;
+    -h|--help) usage; return 0 ;;
+    *) err "unknown option: $1 (see --help)"; return 2 ;;
+  esac
+  shift
+done
+
+local XDG_DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+local XDG_CONF="${XDG_CONFIG_HOME:-$HOME/.config}"
+local XDG_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}"
+local BIN="$HOME/.local/bin"
+local LIBDIR="$HOME/.local/lib/refrakt"
+local SHARE="$XDG_DATA/refrakt"
+local VENV="$SHARE/venv"                 # pip ONNX Runtime + TensorRT (refraktd looks here)
+local GS_PREFIX="$LIBDIR/gamescope"
+local GS_SHA_FILE="$GS_PREFIX/.installer-patches.sha256"
+
+if [ "$(id -u)" = 0 ]; then
+  err "run this as your normal user, not root (it installs into your home and uses sudo only for pacman)"
+  return 1
+fi
+
+# Where the script lives: a clone is used as the source unless --src is given.
+local SELF_DIR=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+  SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
+local FROM_CLONE=0
+if [ -z "$SRC" ] && [ -n "$SELF_DIR" ] && [ -f "$SELF_DIR/meson.build" ] && [ -f "$SELF_DIR/cli/refrakt.py" ]; then
+  SRC="$SELF_DIR"
+  FROM_CLONE=1
+fi
+[ -n "$SRC" ] || SRC="$HOME/.local/src/refrakt"
+local BUILD="$SRC/build-install"
+
+[ "$DRY" = 1 ] && say "dry run: nothing is changed"
+
+if [ "$UNINSTALL" = 1 ]; then
+  do_uninstall
+  return
+fi
+
+# ---------------------------------------------------------------- 1. system checks
+step "System"
+local DISTRO_OK=0 DISTRO_NAME="unknown"
+if [ -r /etc/os-release ]; then
+  # shellcheck disable=SC1091
+  local ID="" ID_LIKE="" PRETTY_NAME=""
+  eval "$(grep -E '^(ID|ID_LIKE|PRETTY_NAME)=' /etc/os-release)"
+  DISTRO_NAME="${PRETTY_NAME:-$ID}"
+  case " $ID $ID_LIKE " in
+    *" arch "*|*" archlinux "*|*" cachyos "*|*" endeavouros "*|*" manjaro "*|*" garuda "*|*" artix "*) DISTRO_OK=1 ;;
+  esac
+fi
+command -v pacman >/dev/null 2>&1 || DISTRO_OK=0
+if [ "$DISTRO_OK" = 1 ]; then
+  ok "distro: $DISTRO_NAME (Arch family)"
+elif [ "$NO_DEPS" = 1 ]; then
+  warn "distro: $DISTRO_NAME is not supported yet; continuing because of --no-deps"
+else
+  unsupported_distro "$DISTRO_NAME"
+  return 1
+fi
+
+local KREL
+KREL="$(uname -r)"
+ok "kernel: $KREL"
+case "$KREL" in
+  [0-5].*|6.[0-5].*) warn "kernel older than 6.6: untested; gamescope and the NVIDIA driver may need a newer one" ;;
+esac
+
+# NVIDIA GPU (PCI vendor 0x10de, display class 0x03xxxx) + driver
+local NVIDIA=0 DRIVER="" DRIVER_MAJOR=0 GPU_NAME=""
+local d
+for d in /sys/bus/pci/devices/*; do
+  [ -r "$d/vendor" ] || continue
+  if [ "$(cat "$d/vendor")" = 0x10de ] && case "$(cat "$d/class" 2>/dev/null)" in 0x03*) true ;; *) false ;; esac; then
+    NVIDIA=1
+  fi
+done
+if [ "$NVIDIA" = 1 ]; then
+  if [ -r /proc/driver/nvidia/version ]; then
+    # "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  620.85.02  Release Build ..."
+    DRIVER="$(head -1 /proc/driver/nvidia/version | grep -oE '\b[0-9]{3,}\.[0-9]+(\.[0-9]+)?\b' | head -1 || true)"
+  fi
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 || true)"
+    [ -n "$DRIVER" ] || DRIVER="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1 || true)"
+  fi
+  DRIVER_MAJOR="${DRIVER%%.*}"; [[ "$DRIVER_MAJOR" =~ ^[0-9]+$ ]] || DRIVER_MAJOR=0
+  if [ -n "$DRIVER" ] && [ ! -e /dev/nvidiactl ]; then
+    # /sys and /proc show the host's GPU inside containers; the device nodes tell if it is usable
+    warn "NVIDIA GPU visible but /dev/nvidiactl is missing (container without GPU access?): GPU parts are skipped"
+    NVIDIA=0
+  elif [ -z "$DRIVER" ]; then
+    warn "NVIDIA GPU found but the NVIDIA driver is not loaded (nouveau?). Install nvidia-open (or your distro's NVIDIA driver), reboot, re-run. Depth (refraktd) needs it."
+    NVIDIA=0
+  else
+    ok "GPU: ${GPU_NAME:-NVIDIA} (driver $DRIVER)"
+    if [ "$DRIVER_MAJOR" -lt 580 ]; then
+      warn "NVIDIA driver $DRIVER is older than 580: CUDA 13 (depth) needs >= 580. Update the driver for depth effects."
+    fi
+  fi
+else
+  warn "no NVIDIA GPU found: the layer, effects, panel and gamescope still install;"
+  warn "depth (refraktd, CUDA/TensorRT) and its service are skipped (NVIDIA only for now)"
+fi
+
+# Vulkan ICDs (no Vulkan instance is created here)
+local icds
+icds="$(ls /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json 2>/dev/null | xargs -r -n1 basename | tr '\n' ' ' || true)"
+if [ -n "$icds" ]; then ok "Vulkan drivers: $icds"; else warn "no Vulkan driver (ICD) found; refrakt needs one at run time (nvidia-utils, vulkan-radeon, vulkan-intel)"; fi
+
+local NJOBS="$JOBS"
+if [ -z "$NJOBS" ]; then
+  local ncpu memk
+  ncpu="$(nproc 2>/dev/null || echo 2)"
+  memk="$(awk '/MemAvailable/ {print $2}' /proc/meminfo 2>/dev/null || echo 4000000)"
+  NJOBS=$(( memk / 1500000 ))            # ~1.5 GB per C++ job
+  [ "$NJOBS" -gt "$ncpu" ] && NJOBS="$ncpu"
+  [ "$NJOBS" -lt 1 ] && NJOBS=1
+fi
+
+# ---------------------------------------------------------------- 2. depth runtime choice
+# refraktd dlopen()s ONNX Runtime. TensorRT needs an ONNX Runtime built with
+# the TensorRT provider plus TensorRT itself (libnvinfer 10).
+local ORT_LIB="" TRT_OK=0 DEPTH_RT="none"
+if [ "$NVIDIA" = 1 ]; then
+  ORT_LIB="$(find_ort)"
+  if [ -n "$ORT_LIB" ] && [ -e "$(dirname "$ORT_LIB")/libonnxruntime_providers_tensorrt.so" ] && have_trt_libs "$ORT_LIB"; then
+    TRT_OK=1
+  fi
+  if [ "$TRT_OK" = 1 ]; then
+    ok "TensorRT: found (ONNX Runtime $ORT_LIB)"
+    DEPTH_RT="present"
+  elif [ "$NO_TRT" = 1 ]; then
+    say "TensorRT: skipped (--no-trt); refraktd uses the CUDA provider of ONNX Runtime"
+    DEPTH_RT="cuda"
+  else
+    say "TensorRT: not found; offering the pip runtime (onnxruntime-gpu + tensorrt-cu13-libs, ~3.5 GB) in $VENV"
+    say "  (Arch's onnxruntime-cuda has no TensorRT provider, and the AUR TensorRT provider package"
+    say "   does not match the AUR tensorrt version, so an AUR helper cannot provide a working one yet)"
+    DEPTH_RT="trt"
+  fi
+fi
+
+# ---------------------------------------------------------------- 3. packages
+local PKGS=(base-devel git meson ninja python pkgconf curl glslang shaderc vulkan-headers
+            vulkan-icd-loader libpng zlib qt6-base qt6-declarative layer-shell-qt gamescope)
+# gamescope soft fork build (tools/gamescope-softfork/softfork.py REQUIRED_PKGS + Arch makedepends)
+[ "$NO_GS" = 1 ] || PKGS+=(cmake glm benchmark wayland wayland-protocols libx11 libxcb libxdamage
+            libxcomposite libxcursor libxrender libxext libxfixes libxxf86vm libxtst libxres libxmu
+            libxi libxkbcommon libdrm libcap sdl2 pixman systemd-libs libinput seatd hwdata libei
+            libdisplay-info libliftoff mesa xorg-xwayland libdecor luajit lcms2 libavif libpipewire
+            xcb-util-wm xcb-util-errors xcb-util-renderutil)
+case "$DEPTH_RT" in
+  trt) PKGS+=(uv) ;;
+  cuda) PKGS+=(onnxruntime-cuda) ;;   # pulls cuda + cudnn
+esac
+
+local MISSING=()
+if [ "$NO_DEPS" = 0 ]; then
+  step "Packages"
+  local m
+  # pacman -T prints the dependencies that are not satisfied (virtual names count: sdl2 <- sdl2-compat)
+  while IFS= read -r m; do
+    [ -n "$m" ] || continue
+    case "$m" in sdl2) m=sdl2-compat ;; esac
+    MISSING+=("$m")
+  done < <(pacman -T "${PKGS[@]}" 2>/dev/null || true)
+fi
+
+local PIP_PLAN=0
+if [ "$DEPTH_RT" = trt ]; then PIP_PLAN=1; fi
+
+if [ "$NO_DEPS" = 0 ]; then
+  if [ "${#MISSING[@]}" = 0 ]; then ok "all packages present"; fi
+fi
+if [ "${#MISSING[@]}" -gt 0 ] || [ "$PIP_PLAN" = 1 ]; then
+  echo
+  if [ "${#MISSING[@]}" -gt 0 ]; then
+    say "These packages will be installed with: sudo pacman -S --needed"
+    echo "${MISSING[*]}" | fold -s -w 86 | sed 's/^/      /'
+  fi
+  if [ "$PIP_PLAN" = 1 ]; then
+    say "TensorRT runtime (user-local, no sudo): onnxruntime-gpu[cuda,cudnn] + tensorrt-cu13-libs into $VENV"
+  fi
+  if ! confirm "Continue?"; then
+    if [ "$PIP_PLAN" = 1 ] && [ "${#MISSING[@]}" -gt 0 ]; then
+      err "nothing installed. Re-run with --no-deps if you install the packages yourself, or --no-trt to skip TensorRT."
+    else
+      err "aborted"
+    fi
+    return 1
+  fi
+  if [ "${#MISSING[@]}" -gt 0 ]; then
+    local pflags=(--needed)
+    [ "$YES" = 1 ] && pflags+=(--noconfirm)
+    if ! pac_install "${pflags[@]}" "${MISSING[@]}"; then
+      err "pacman failed. If it could not find a package or a mirror returned 404, update first:"
+      err "  sudo pacman -Syu     (Arch does not support partial upgrades)  then re-run this script"
+      return 1
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------- 4. source
+step "Source"
+if [ "$FROM_CLONE" = 1 ]; then
+  ok "using this clone: $SRC (not pulled; it is your working tree)"
+elif [ -d "$SRC/.git" ]; then
+  if [ -n "$(git -C "$SRC" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    warn "$SRC has local changes: not updating it, building it as it is"
+  else
+    run git -C "$SRC" fetch --quiet origin "$BRANCH" || { err "git fetch failed (offline? private repo: run 'gh auth login' or pass --repo git@github.com:MiyaSHs/refrakt.git)"; return 1; }
+    run git -C "$SRC" checkout --quiet "$BRANCH"
+    run git -C "$SRC" merge --quiet --ff-only "origin/$BRANCH" || { err "$SRC has diverged from origin/$BRANCH; fix it or remove it and re-run"; return 1; }
+    ok "updated $SRC ($(git -C "$SRC" rev-parse --short HEAD 2>/dev/null || echo ?))"
+  fi
+elif [ -e "$SRC" ] && [ -n "$(ls -A "$SRC" 2>/dev/null)" ]; then
+  err "$SRC exists and is not a git checkout; move it away or pass --src"
+  return 1
+else
+  run mkdir -p "$(dirname "$SRC")"
+  run git clone --branch "$BRANCH" "$REPO" "$SRC" || {
+    err "git clone failed. If the repository is private: 'gh auth login' (HTTPS) or --repo git@github.com:MiyaSHs/refrakt.git"
+    return 1
+  }
+fi
+
+# ---------------------------------------------------------------- 5. build
+step "Build ($NJOBS jobs)"
+if [ -f "$BUILD/build.ninja" ]; then
+  say "build dir exists ($BUILD): incremental build"
+else
+  run meson setup "$BUILD" "$SRC" -Dtests=false -Dml=disabled -Dmotion_eval=disabled
+fi
+run nice -n 10 meson compile -C "$BUILD" -j "$NJOBS" || { err "build failed (see above). Report it with the output of: meson setup --reconfigure $BUILD"; return 1; }
+
+# ---------------------------------------------------------------- 6. install
+step "Install into ~/.local"
+local iargs=(install --build-dir "$BUILD")
+[ "$NO_SHORTCUT" = 1 ] && iargs+=(--no-shortcut)
+# refrakt install writes refrakt.ini only when none exists
+if [ "$DRY" = 1 ]; then
+  say "+ python3 $SRC/cli/refrakt.py ${iargs[*]}   (its plan, from refrakt install --dry-run:)"
+  python3 "$SRC/cli/refrakt.py" "${iargs[@]}" --dry-run 2>&1 | sed 's/^/      /' || true
+else
+  run python3 "$SRC/cli/refrakt.py" "${iargs[@]}"
+fi
+local REFRAKT="$BIN/refrakt"
+[ "$DRY" = 1 ] && [ ! -x "$REFRAKT" ] && REFRAKT="python3 $SRC/cli/refrakt.py"
+
+# ---------------------------------------------------------------- 7. TensorRT runtime (pip)
+if [ "$DEPTH_RT" = trt ]; then
+  step "TensorRT runtime"
+  if install_trt_venv; then
+    ok "ONNX Runtime + TensorRT in $VENV (engine cache: ~/.cache/refrakt/trt, first start builds it: ~1 min)"
+  else
+    warn "TensorRT runtime install failed; falling back to the CUDA path (onnxruntime-cuda via pacman)"
+    DEPTH_RT="cuda"
+    if [ "$NO_DEPS" = 0 ] && ! pacman -T onnxruntime-cuda >/dev/null 2>&1; then
+      if confirm "Install onnxruntime-cuda (+ cuda, cudnn) with sudo pacman?"; then
+        local pflags=(--needed); [ "$YES" = 1 ] && pflags+=(--noconfirm)
+        pac_install "${pflags[@]}" onnxruntime-cuda || warn "pacman failed; depth stays off until ONNX Runtime is installed"
+      fi
+    fi
+  fi
+fi
+[ "$DEPTH_RT" = cuda ] && say "refraktd will use ONNX Runtime's CUDA provider (no TensorRT; depth is slower but works)"
+
+# ---------------------------------------------------------------- 8. patched gamescope
+if [ "$NO_GS" = 1 ]; then
+  say "patched gamescope: skipped (--no-gamescope); refrakt run uses /usr/bin/gamescope"
+else
+  step "Patched gamescope (soft fork)"
+  if [ "$REBUILD_GS" = 0 ] && gamescope_up_to_date; then
+    ok "patched gamescope is up to date ($GS_PREFIX)"
+  else
+    say "building the newest gamescope release + refrakt's patches (a few minutes)"
+    local gsrc=0
+    run nice -n 10 $REFRAKT gamescope update -j "$NJOBS" || gsrc=$?
+    if [ "$gsrc" = 0 ]; then
+      [ "$DRY" = 1 ] || patches_sha > "$GS_SHA_FILE" 2>/dev/null || true
+      [ "$DRY" = 1 ] || ok "patched gamescope installed"
+    else
+      warn "patched gamescope not built (exit $gsrc); refrakt run uses the stock gamescope. Retry: refrakt gamescope update"
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------- 9. depth model
+if [ "$NO_MODEL" = 1 ]; then
+  say "depth model: skipped (--no-model); later: refrakt-fetch-model"
+else
+  step "Depth model"
+  run "$BIN/refrakt-fetch-model" || warn "model download failed; retry later: refrakt-fetch-model"
+fi
+
+# ---------------------------------------------------------------- 10. refraktd service
+if [ "$NVIDIA" = 0 ]; then
+  say "refraktd service: skipped (no NVIDIA GPU with a loaded driver)"
+elif [ "$NO_SERVICE" = 1 ]; then
+  say "refraktd service: skipped (--no-service); later: systemctl --user enable --now refraktd"
+elif ! systemctl --user show-environment >/dev/null 2>&1; then
+  say "refraktd service: skipped (no systemd user session here); later: systemctl --user enable --now refraktd"
+elif [ "$DRY" = 0 ] && [ -z "$(find_ort)" ]; then
+  warn "refraktd service: not enabled, no ONNX Runtime found (install onnxruntime-cuda or re-run without --no-trt)"
+else
+  step "refraktd (systemd user service)"
+  run systemctl --user daemon-reload
+  if systemctl --user is-active --quiet refraktd 2>/dev/null; then
+    run systemctl --user restart refraktd   # pick up the new binary
+  else
+    run systemctl --user enable --now refraktd
+  fi
+fi
+
+# ---------------------------------------------------------------- 11. next steps
+step "Done"
+cat <<EOF
+refrakt is installed. Next steps:
+
+  Steam: game Properties -> Launch Options:
+      refrakt run -- %command%
+
+  Any other game or app:
+      refrakt run -- <command>          e.g. refrakt run -- flatpak run org.vinegarhq.Sober
+
+  Quick settings panel: press Home (KDE shortcut set by the installer),
+  or run 'refrakt-panel' (bind it to a key in your desktop's shortcut settings).
+
+  Useful: refrakt status · refrakt effects · refrakt preset · refrakt depth-model
+  Update: re-run this installer.   Remove: install.sh --uninstall
+EOF
+case ":$PATH:" in
+  *":$BIN:"*) ;;
+  *) echo; warn "$BIN is not in your PATH; add it (fish: fish_add_path ~/.local/bin; bash/zsh: export PATH=\"\$HOME/.local/bin:\$PATH\")" ;;
+esac
+}
+
+# ==================================================================== helpers
+# (they read main's locals through bash dynamic scoping)
+
+usage() { sed -n '3,/^$/{s/^# \{0,1\}//;p}' "${BASH_SOURCE[0]}" 2>/dev/null || echo "see https://github.com/MiyaSHs/refrakt#install-arch"; }
+
+if [ -t 1 ]; then _B=$'\e[1m'; _G=$'\e[32m'; _Y=$'\e[33m'; _R=$'\e[31m'; _N=$'\e[0m'; else _B=; _G=; _Y=; _R=; _N=; fi
+step() { printf '\n%s==> %s%s\n' "$_B" "$1" "$_N"; }
+say()  { printf '    %s\n' "$*"; }
+ok()   { printf '  %sok%s  %s\n' "$_G" "$_N" "$*"; }
+warn() { printf '  %s!!%s  %s\n' "$_Y" "$_N" "$*" >&2; }
+err()  { printf '%srefrakt install: %s%s\n' "$_R" "$*" "$_N" >&2; }
+
+# run CMD...: print it; execute unless --dry-run
+run() {
+  printf '    %s+ %s%s\n' "$_B" "$*" "$_N"
+  [ "${DRY:-0}" = 1 ] && return 0
+  "$@"
+}
+
+# pac_install ARGS...: sudo pacman -S ARGS. Without --yes pacman's own questions
+# (conflicts, provider choice) go to the terminal: under `curl | bash` stdin is the script.
+pac_install() {
+  if [ "${YES:-0}" = 0 ] && [ "${DRY:-0}" = 0 ] && { : </dev/tty; } 2>/dev/null; then
+    printf '    %s+ sudo pacman -S %s%s\n' "$_B" "$*" "$_N"
+    sudo pacman -S "$@" </dev/tty
+  else
+    run sudo pacman -S "$@"
+  fi
+}
+
+# confirm QUESTION: yes with --yes, else ask on the terminal (works under curl | bash)
+confirm() {
+  [ "${YES:-0}" = 1 ] && return 0
+  [ "${DRY:-0}" = 1 ] && { say "$1 [dry run: assuming yes]"; return 0; }
+  local a
+  if ! { exec 3</dev/tty; } 2>/dev/null; then
+    err "no terminal to ask '$1': re-run with --yes"
+    return 1
+  fi
+  printf '%s [Y/n] ' "$1" >/dev/tty
+  read -r a <&3 || a=n
+  exec 3<&-
+  case "$a" in ""|y|Y|yes|Yes) return 0 ;; *) return 1 ;; esac
+}
+
+unsupported_distro() {
+  err "$1 is not supported by this installer yet (Arch Linux family only)."
+  cat >&2 <<'EOF'
+
+Manual install (any distro):
+  1. Install: git, meson (>= 1.1), ninja, a C++20 compiler, pkg-config, python3,
+     glslang (glslangValidator) or shaderc (glslc), Vulkan headers + loader,
+     Qt 6 (base + declarative), libpng; for depth: NVIDIA driver >= 580 and
+     ONNX Runtime with CUDA (or pip onnxruntime-gpu in ~/.local/share/refrakt/venv);
+     for the patched gamescope: gamescope's own build dependencies.
+  2. git clone https://github.com/MiyaSHs/refrakt.git && cd refrakt
+     meson setup build && meson compile -C build
+     python3 cli/refrakt.py install --build-dir build
+  3. refrakt gamescope update            (optional: patched gamescope)
+     refrakt-fetch-model                 (depth model)
+     systemctl --user enable --now refraktd
+  Or, once the dependencies are installed: ./install.sh --no-deps
+EOF
+}
+
+# ONNX Runtime refraktd would load (same search order as daemon/src/engine.cpp ortLibCandidates)
+find_ort() {
+  local f
+  for f in "${REFRAKT_ORT_LIB:-}" \
+           "$XDG_DATA"/refrakt/ort/libonnxruntime.so* "$XDG_DATA"/refrakt/ort/lib/libonnxruntime.so* \
+           "$HOME"/.local/share/refrakt/venv/lib/python3*/site-packages/onnxruntime/capi/libonnxruntime.so* \
+           "$HOME"/.local/share/dlssnr/depthenv/lib/python3*/site-packages/onnxruntime/capi/libonnxruntime.so*; do
+    [ -n "$f" ] && [ -e "$f" ] && { echo "$f"; return; }
+  done
+  f="$(ldconfig -p 2>/dev/null | awk '/libonnxruntime\.so\.1 / {print $NF; exit}')"
+  [ -n "$f" ] && echo "$f"
+  return 0
+}
+
+# have_trt_libs ORT_LIB: libnvinfer 10 where refraktd looks (engine.cpp preloadCudaLibs)
+have_trt_libs() {
+  local site f
+  site="$(dirname "$(dirname "$(dirname "$1")")")"
+  for f in "${REFRAKT_TRT_LIBS:-/nonexistent}"/libnvinfer.so.10* "$site"/tensorrt_libs/libnvinfer.so.10* \
+           "$HOME"/.cache/refrakt/trt-venv/lib/python3*/site-packages/tensorrt_libs/libnvinfer.so.10*; do
+    [ -e "$f" ] && return 0
+  done
+  ldconfig -p 2>/dev/null | grep -q 'libnvinfer\.so\.10 '
+}
+
+install_trt_venv() {
+  command -v uv >/dev/null 2>&1 || [ "$DRY" = 1 ] || { warn "uv not found"; return 1; }
+  # Python 3.12 (uv-managed): the CUDA 13 / TensorRT 10 wheels refraktd is tested with
+  [ -x "$VENV/bin/python" ] || run uv venv -q -p 3.12 "$VENV" || return 1
+  # ONNX Runtime's TensorRT provider links libnvinfer.so.10: stay on TensorRT 10.
+  run uv pip install -q -p "$VENV/bin/python" "onnxruntime-gpu[cuda,cudnn]>=1.23" nvidia-cublas \
+      "tensorrt-cu13-libs>=10,<11" || return 1
+  [ "$DRY" = 1 ] || touch "$VENV/.refrakt-installer"
+}
+
+patches_sha() {
+  cat "$SRC"/patches/gamescope/*.patch 2>/dev/null | sha256sum | cut -d' ' -f1
+}
+
+# True when the installed patched build is the newest upstream tag with the current patch set.
+gamescope_up_to_date() {
+  [ -x "$GS_PREFIX/bin/gamescope" ] && [ -f "$GS_SHA_FILE" ] || return 1
+  [ "$(cat "$GS_SHA_FILE")" = "$(patches_sha)" ] || return 1
+  local state newest
+  state="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("tag",""))' "$GS_PREFIX/refrakt-softfork.json" 2>/dev/null)" || return 1
+  newest="$(git ls-remote --tags --refs https://github.com/ValveSoftware/gamescope.git 2>/dev/null \
+            | sed -n 's#.*refs/tags/##p' | grep -E '^[0-9]+\.[0-9]+(\.[0-9]+)?$' | sort -V | tail -1)"
+  [ -n "$newest" ] && [ "$state" = "$newest" ]
+}
+
+do_uninstall() {
+  step "Uninstall"
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1 \
+     && [ -f "$XDG_CONF/systemd/user/refraktd.service" ]; then
+    run systemctl --user disable --now refraktd || true
+  fi
+  local cli=""
+  if [ -x "$BIN/refrakt" ]; then cli="$BIN/refrakt"
+  elif [ -f "$SRC/cli/refrakt.py" ]; then cli="python3 $SRC/cli/refrakt.py"; fi
+  if [ -f "$SHARE/installed.txt" ] && [ -n "$cli" ]; then
+    local uargs=(uninstall)
+    [ "$PURGE" = 1 ] && uargs+=(--purge)
+    [ "$DRY" = 1 ] && uargs+=(--dry-run)
+    printf '    %s+ %s %s%s\n' "$_B" "$cli" "${uargs[*]}" "$_N"
+    $cli "${uargs[@]}"
+  else
+    say "no refrakt install manifest ($SHARE/installed.txt); nothing for 'refrakt uninstall' to remove"
+  fi
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+    run systemctl --user daemon-reload || true
+  fi
+  # installer-owned extras that refrakt uninstall does not track
+  [ -d "$GS_PREFIX" ] && run rm -rf "$GS_PREFIX"
+  [ -f "$VENV/.refrakt-installer" ] && run rm -rf "$VENV"
+  # upstream shader packs fetched by `refrakt install` (refrakt shaders update) carry a
+  # .refrakt-source.json; your own .fx files in the same tree are kept
+  local srcjson
+  while IFS= read -r srcjson; do
+    run rm -rf "$(dirname "$srcjson")"
+  done < <(find "$SHARE/shaders" -name .refrakt-source.json 2>/dev/null)
+  [ -d "$SHARE/shaders" ] && [ "$DRY" = 0 ] && find "$SHARE/shaders" -depth -type d -empty -delete 2>/dev/null || true
+  if [ "$PURGE" = 1 ]; then
+    [ -d "$XDG_CONF/refrakt" ] && run rm -rf "$XDG_CONF/refrakt"   # refrakt.ini + your presets
+    [ -d "$SHARE/models" ] && run rm -rf "$SHARE/models"
+    [ -d "$XDG_CACHE/refrakt/gamescope-src" ] && run rm -rf "$XDG_CACHE/refrakt/gamescope-src"
+    [ -d "$XDG_CACHE/refrakt/gamescope-build" ] && run rm -rf "$XDG_CACHE/refrakt/gamescope-build"
+    [ -d "$XDG_CACHE/refrakt/trt" ] && run rm -rf "$XDG_CACHE/refrakt/trt"
+    if [ "$FROM_CLONE" = 0 ] && [ "$SRC" = "$HOME/.local/src/refrakt" ] && [ -d "$SRC/.git" ]; then
+      run rm -rf "$SRC"
+    fi
+  else
+    [ -d "$SHARE/models" ] && say "kept depth models: $SHARE/models (--purge removes them)"
+    [ "$FROM_CLONE" = 0 ] && [ -d "$SRC/.git" ] && say "kept source: $SRC (--purge removes it)"
+  fi
+  local dd
+  for dd in "$LIBDIR/python" "$LIBDIR" "$SHARE" "$XDG_CACHE/refrakt" "$HOME/.local/src"; do
+    [ -d "$dd" ] && [ "$DRY" = 0 ] && rmdir "$dd" 2>/dev/null || true
+  done
+  say "packages installed with pacman are kept (they may be used by other programs)"
+  ok "refrakt removed"
+}
+
+main "$@"

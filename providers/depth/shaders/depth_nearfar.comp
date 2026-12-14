@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: MIT-0
+// Depth refine, wide near/far search ([depth] edge_radius, docs/contracts.md): per model-res
+// texel the max (near) and min (far) inverse depth over a (2r+1)^2 window. The model blurs a
+// silhouette over 2-3 low-res texels, wider than the upsample's 4x4 footprint, so the
+// footprint's own extremes sit mid-ramp; depth_upsample.comp takes the layer depths from
+// here instead (capped), and the snapped edge lands on the plateaus, not on mid depth.
+// NumPy reference: tools/depth-flicker/refine_ref.py near_far() (keep in sync).
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uDepthLow;           // R, model res
+layout(set = 0, binding = 1, rg16f) uniform writeonly image2D uNF;  // R = near (max), G = far (min)
+
+layout(push_constant) uniform PC {
+  ivec2 lowSize;
+  int radius;
+  int pad;
+} pc;
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (p.x >= pc.lowSize.x || p.y >= pc.lowSize.y) return;
+  float mx = -1e9, mn = 1e9;
+  for (int j = -pc.radius; j <= pc.radius; ++j) {
+    for (int i = -pc.radius; i <= pc.radius; ++i) {
+      float d = texelFetch(uDepthLow, clamp(p + ivec2(i, j), ivec2(0), pc.lowSize - 1), 0).r;
+      mx = max(mx, d);
+      mn = min(mn, d);
+    }
+  }
+  imageStore(uNF, p, vec4(mx, mn, 0.0, 0.0));
+}
