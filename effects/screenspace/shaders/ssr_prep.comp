@@ -93,9 +93,10 @@ void main()
     float tol = max(pc.p[8], 0.01) * (engine ? 0.5 : 1.0);
     float planar = 1.0 - smoothstep(0.004 * tol, 0.03 * tol, curv);
     float edge = smoothstep(0.03, 0.08, curv);
-    if (ssr_flag(SSR_FLAG_NORMALS)) {
-        vec3 n = textureLod(tNormals, uv, 0.0).xyz * 2.0 - 1.0;
-        if (dot(n, n) > 0.25) {
+    if (ssr_flag(SSR_FLAG_NORMALS)) {  // "normals" provider: xyz = n * 0.5 + 0.5, a = valid
+        vec4 nt = textureLod(tNormals, uv, 0.0);
+        vec3 n = nt.xyz * 2.0 - 1.0;
+        if (nt.a > 0.5 && dot(n, n) > 0.25) {
             N = normalize(n);
             planar = 1.0;
         }
@@ -108,11 +109,13 @@ void main()
     float wall = pc.p[2] * gloss * gloss * (1.0 - down);
     float refl = pc.p[0] * mix(wall, pc.p[1], up) * planar * mix(0.3, 1.0, gloss);
     float rough = mix(pc.p[11], pc.p[10], gloss * planar) + pc.p[3];
-    if (ssr_flag(SSR_FLAG_MATERIAL)) {
+    float f0px = 0.0;  // per-pixel F0 from the material (0 = use the f0 parameter)
+    if (ssr_flag(SSR_FLAG_MATERIAL)) {  // "material" provider: r roughness, g reflectivity, b F0, a valid
         vec4 m = textureLod(tMaterial, uv, 0.0);
         if (m.a > 0.5) {
-            rough = m.r;
+            rough = m.r + pc.p[3];
             refl = pc.p[0] * m.g;
+            f0px = max(m.b, 1.0 / 255.0);
         }
     }
     float far = max(pc.p[12], 1.01);
@@ -140,7 +143,7 @@ void main()
 
     imageStore(oDepth, p, vec4(d));
     imageStore(oNormal, p, vec4(N, 0.0));
-    imageStore(oMaterial, p, vec4(clamp(rough, 0.0, 1.0), refl, clamp(hit, 0.0, 1.0), 0.0));
+    imageStore(oMaterial, p, vec4(clamp(rough, 0.0, 1.0), refl, clamp(hit, 0.0, 1.0), f0px));
     imageStore(oColor, p, vec4(lin, 1.0));
     imageStore(oMotion, p, vec4(mv, 0.0, 0.0));
 }

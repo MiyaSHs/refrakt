@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT-0
 # fish completions for refrakt
-set -l cmds run inject play games dlss5 nvidia-files preset fx shaders on off status gpu config effects order install uninstall bench-latency gamescope
+set -l cmds run inject play games dlss5 nvidia-files setup preset fx shaders on off status gpu config effects order install uninstall bench-latency gamescope
 complete -c refrakt -f
 complete -c refrakt -n "not __fish_seen_subcommand_from $cmds" -a run -d 'Run a command in nested gamescope with refrakt'
 complete -c refrakt -n "not __fish_seen_subcommand_from $cmds" -a on -d 'Enable processing'
@@ -113,6 +113,23 @@ complete -c refrakt -n "__fish_seen_subcommand_from play" -a '(__fish_complete_c
 complete -c refrakt -n "not __fish_seen_subcommand_from $cmds" -a dlss5 -d 'Optional DLSS5 helper status'
 complete -c refrakt -n "__fish_seen_subcommand_from dlss5" -a status
 complete -c refrakt -n "__fish_seen_subcommand_from dlss5" -l json
+# setup
+complete -c refrakt -n "not __fish_seen_subcommand_from $cmds" -a setup -d 'The installer questions: beta Mesa, AI depth, NVIDIA files, shader packs, look'
+complete -c refrakt -n "__fish_seen_subcommand_from setup" -s y -l yes -d 'Defaults, no questions'
+complete -c refrakt -n "__fish_seen_subcommand_from setup" -s n -l dry-run -d 'Print the plan only'
+complete -c refrakt -n "__fish_seen_subcommand_from setup" -l look -x -a 'None Natural Bodycam Cinematic Performance'
+complete -c refrakt -n "__fish_seen_subcommand_from setup" -l mesa-beta
+complete -c refrakt -n "__fish_seen_subcommand_from setup" -l no-mesa-beta
+complete -c refrakt -n "__fish_seen_subcommand_from setup" -l ai-depth
+complete -c refrakt -n "__fish_seen_subcommand_from setup" -l no-ai-depth
+complete -c refrakt -n "__fish_seen_subcommand_from setup" -l nvidia-files
+complete -c refrakt -n "__fish_seen_subcommand_from setup" -l no-nvidia-files
+complete -c refrakt -n "__fish_seen_subcommand_from setup" -l shader-packs
+complete -c refrakt -n "__fish_seen_subcommand_from setup" -l no-shader-packs
+complete -c refrakt -n "__fish_seen_subcommand_from setup" -l gamescope
+complete -c refrakt -n "__fish_seen_subcommand_from setup" -l no-gamescope
+complete -c refrakt -n "__fish_seen_subcommand_from setup" -l home-key
+complete -c refrakt -n "__fish_seen_subcommand_from setup" -l no-home-key
 # nvidia-files
 complete -c refrakt -n "not __fish_seen_subcommand_from $cmds" -a nvidia-files -d 'NVIDIA runtime DLLs from your games'
 complete -c refrakt -n "__fish_seen_subcommand_from nvidia-files; and not __fish_seen_subcommand_from scan get status" -a 'scan get status'

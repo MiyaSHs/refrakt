@@ -65,11 +65,34 @@ for a session. Order of precedence: option > env > games.ini > `auto`.
   system Mesa. `tools/zink/fetch-mesa-dev.sh [mesa-git]` downloads the package from the
   configured pacman repos (CachyOS has `mesa-git`), checks its signature with `pacman-key`,
   extracts `usr/lib` to `~/.local/share/refrakt/mesa-dev/<version>/` and prints the directory.
-  refrakt never downloads Mesa by itself. This fails open: when the directory lacks
+  refrakt never downloads Mesa by itself: install.sh / `refrakt setup` ask "Fetch beta Mesa?"
+  (default no; `--mesa-beta`, `REFRAKT_MESA_BETA=1`), and a yes runs the script and sets
+  `[zink] mesa_dir` (only that key; the rest of refrakt.ini stays as it is). A later no removes
+  the key again (the files stay in `mesa-dev/`). This fails open: when the directory lacks
   `libGLX_mesa.so.0`, `libEGL_mesa.so.0` or `dri/zink_dri.so`, or when its Zink doesn't start
   (the same renderer check, cached in `zink-check-custom.json`), the launcher warns and uses the
   system Mesa. Flatpak games never get it, because the path is on the host. See "Performance"
   for why this exists.
+- **AMD / Intel: the same Mesa's Vulkan driver** (RADV / ANV). On NVIDIA the private Mesa only
+  serves Zink. On AMD / Intel it also carries a newer Vulkan driver, and a yes to the beta Mesa
+  question uses it, opt-in, for:
+  - games launched through refrakt (`refrakt run`, `play`, `inject`; Overlay mode: the game,
+    not gamescope): `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` list the private
+    `radeon_icd` / `intel_icd` manifests plus every other system ICD they don't replace (so an
+    NVIDIA dGPU next to an Intel iGPU stays visible), and `LD_LIBRARY_PATH` starts with the
+    private dir. Flatpak games never get it.
+  - refraktd's Vulkan depth backend (newer cooperative-matrix support): a systemd drop-in,
+    `~/.config/systemd/user/refraktd.service.d/mesa.conf`, with the same variables.
+  `fetch-mesa-dev.sh` writes the manifests, with absolute library paths, into
+  `<mesa_dir>/vulkan-icd/`. Before turning it on, `refrakt setup` checks the private driver on
+  its own (`vulkaninfo --summary` with only the private ICDs; `refraktd --providers` without
+  vulkaninfo; install.sh adds `vulkan-tools`): it must list a real GPU (not llvmpipe). Only
+  then it sets `[mesa] vulkan = true` and writes the drop-in. Each launch repeats the check
+  (cached per driver file, `~/.cache/refrakt/mesa-vk-check.json`) and falls back to the system
+  driver with a warning when it fails. `REFRAKT_MESA_VULKAN=0` turns it off for one launch.
+  **Untested on real AMD / Intel hardware** (there is none here): covered by unit tests with a
+  mocked GPU (`REFRAKT_GPU_VENDOR=amd`), and on this NVIDIA machine the check correctly rejects
+  mesa-git's RADV (`vkEnumeratePhysicalDevices` fails, no AMD GPU).
 - `refrakt games list --json`: OpenGL games get `inject_supported: true` only when Zink will
   be used. New fields: `gl_backend` (the setting) and `gl_backend_effective`. `inject_note`
   explains the choice. Overlay (post) mode is unchanged: gamescope sees GL games' frames anyway.
@@ -246,7 +269,8 @@ What this shows:
 What is left, and what would close it:
 - On the system Mesa 26.3.1 the gap is about 0.15 ms/frame (−20 % fps in a 1600 fps scene;
   negligible at 60-240 fps, where a frame takes 4-16 ms). No environment variable closes it.
-- The newer Mesa closes it today. Use `tools/zink/fetch-mesa-dev.sh` with `zink.mesa_dir`, or
+- The newer Mesa closes it today. Answer yes to the installer's beta Mesa question (or
+  `refrakt setup --mesa-beta`; by hand: `tools/zink/fetch-mesa-dev.sh` with `zink.mesa_dir`), or
   wait for the Mesa 27 release to reach the system package. Installing `mesa-git` system-wide
   would also replace the desktop's `libgbm` / EGL. That wasn't done and needs the user's go.
 - With effects off, the launcher no longer pays anything: `auto` runs native GL.

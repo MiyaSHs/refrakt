@@ -10,6 +10,7 @@ lens flares off, ray tracing off and medium textures (shared 16 GB GPU), whole H
 30 min, high crowd density.
 """
 import json
+import os
 import sys
 
 SET = {
@@ -40,13 +41,20 @@ SET = {
 INDEX = {"Off": 0, "WholeHUDHidden": 1, "Every 30 minutes": 2}
 
 
+# KEEP_HUD=1 (engine-profile sessions: the pre-UI grab needs the HUD): leave the HUD options as the
+# user has them; everything else as above.
+KEEP_HUD = os.environ.get("KEEP_HUD") == "1"
+if KEEP_HUD:
+    del SET["/interface/hud/hud_presets"]
+
+
 def main():
     d = json.load(open(sys.argv[1]))
     seen = set()
     for g in d["data"]:
         for o in g["options"]:
             n = g["group_name"] + "/" + o["name"]
-            if n.startswith("/interface/hud/") and o["type"] == "bool":
+            if n.startswith("/interface/hud/") and o["type"] == "bool" and not KEEP_HUD:
                 o["value"] = False
             if n in SET:
                 v = SET[n]

@@ -44,6 +44,9 @@ contains no plugin, header or guide for it.
   ships `nvngx_dlssd.dll` and `nvngx_dlssg.dll` there for Proton);
 - your own folders: `~/.local/share/refrakt/nvidia/inbox/` and the Frame Warp
   files folder `~/.local/share/refrakt/framewarp/files/`;
+- your Downloads folder (`XDG_DOWNLOAD_DIR`, else `~/Downloads`) and one level
+  of subfolders, for loose DLLs such as `~/Downloads/streamline/nvngx_dlssnr.dll`
+  (deeper folders are not entered);
 - extra folders in `$REFRAKT_NVIDIA_SCAN_DIRS` (`:`-separated).
 
 Versions are read from each DLL's PE version resource in pure Python. No Wine

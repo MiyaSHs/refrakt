@@ -10,6 +10,11 @@ if get_option('cli').allowed()
     install_data('refrakt_games.py', install_dir : get_option('libdir') / 'refrakt' / 'python')
     install_data('refrakt_framewarp.py', install_dir : get_option('libdir') / 'refrakt' / 'python')
     install_data('refrakt_nvfiles.py', install_dir : get_option('libdir') / 'refrakt' / 'python')
+    install_data('refrakt_ngx.py', install_dir : get_option('libdir') / 'refrakt' / 'python')
+    install_data('refrakt_setup.py', install_dir : get_option('libdir') / 'refrakt' / 'python')
+    # `refrakt setup`'s beta Mesa question
+    install_data(meson.project_source_root() / 'tools/zink/fetch-mesa-dev.sh',
+      install_dir : get_option('libdir') / 'refrakt', install_mode : 'rwxr-xr-x')
     # gamescope soft fork (`refrakt gamescope ...`) + its patch set, as `refrakt install` lays them out
     install_data(meson.project_source_root() / 'tools/gamescope-softfork/softfork.py',
       install_dir : get_option('libdir') / 'refrakt' / 'python', rename : 'refrakt_gamescope.py')
@@ -26,6 +31,9 @@ if get_option('cli').allowed()
       test('cli', cli_python,
         args : [files('tests/test_refrakt_cli.py')],
         env : {'TMPDIR' : meson.current_build_dir()})
+      test('cli_setup', cli_python,
+        args : [files('tests/test_refrakt_setup.py')],
+        env : {'TMPDIR' : meson.current_build_dir()}, timeout : 120)
       test('cli_fx', cli_python,
         args : [files('tests/test_refrakt_fx.py')],
         env : {'TMPDIR' : meson.current_build_dir()})

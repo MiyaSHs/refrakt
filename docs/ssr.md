@@ -78,9 +78,12 @@ It is then reduced by depth-edge, uncertainty (`confidence`), HUD and max-depth 
 - **roughness:** `mix(roughness_max, roughness_min, gloss × planar) + roughness_bias`, perceptual.
   SSSR traces only below `roughness_threshold` (on alpha = roughness²); rougher pixels keep their colour.
 
-When the planned `normals` / `material` providers exist (injector G-buffer,
-docs/roadmap.md), `ssr_prep` uses them instead. A material texel with A > 0.5 gives
-roughness (R) and reflectivity (G) directly.
+With the injector's G-buffer providers (Unreal, Cyberpunk 2077; docs/contracts.md "G-buffer
+providers", docs/engine-profiles.md) and `gbuffer` on (default), `ssr_prep` uses them instead: a
+normals texel with A > 0.5 replaces the depth normal (and counts as planar); a material texel with
+A > 0.5 gives roughness (R, plus `roughness_bias`), reflectivity (`strength` x G) and a per-pixel F0
+(B), which `ssr_apply` uses in the Fresnel term instead of the `f0` parameter. Sheets:
+`~/Pictures/refrakt-qa/engine-profiles/*_gbuffer_ssr_sheet.png`.
 
 Debug views (`debug`):
 
@@ -105,6 +108,7 @@ Debug views (`debug`):
 - **Depth handling:** `depth_kind` (auto: AI when depth.2 is bound). `edge_guard` (auto: on for AI).
   `confidence`, `depth_ratio`, `fov`, `max_depth`, `sky_cutoff`.
 - **HUD:** `respect_hud`.
+- **Engine materials:** `gbuffer` (default on; no effect without the G-buffer providers).
 
 **Requirements.** Vulkan 1.1 with subgroup basic / arithmetic / ballot / shuffle /
 quad in compute (SSSR, SPD). Without them the effect logs a warning and is

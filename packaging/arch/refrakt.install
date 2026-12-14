@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT-0
+# pacman install hooks for refrakt-git: point each user at `refrakt setup` (per-user choices
+# cannot be made from a root-run package hook).
+
+post_install() {
+  cat <<'EOF'
+==> refrakt: run as your normal user (not root):
+      refrakt setup
+    It asks the installer's questions (beta Mesa, AI depth, NVIDIA files, shader packs,
+    starting look, Home key) and applies them in your home. `refrakt setup --yes` takes the
+    defaults; `refrakt setup --help` lists the flags.
+EOF
+}
+
+post_upgrade() {
+  echo "==> refrakt: 'refrakt setup' asks the setup questions again (beta Mesa, AI depth, ...)"
+}

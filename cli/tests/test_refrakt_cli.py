@@ -1348,5 +1348,18 @@ class GpuCapabilities(unittest.TestCase):
         self.assertTrue(R.smooth_motion_allowed(True, R.gpu_capabilities(vendor="nvidia")))
 
 
+class InjectEnvTest(unittest.TestCase):
+    def test_vkd3d_identifier_disabled_and_merged(self):
+        self.assertEqual(R.inject_env({}), {"VKD3D_DISABLE_EXTENSIONS": "VK_EXT_shader_module_identifier"})
+        merged = R.inject_env({"VKD3D_DISABLE_EXTENSIONS": "VK_KHR_foo"})["VKD3D_DISABLE_EXTENSIONS"]
+        self.assertEqual(merged, "VK_KHR_foo,VK_EXT_shader_module_identifier")
+        same = R.inject_env({"VKD3D_DISABLE_EXTENSIONS": "VK_EXT_shader_module_identifier"})
+        self.assertEqual(same["VKD3D_DISABLE_EXTENSIONS"], "VK_EXT_shader_module_identifier")
+
+    def test_build_inject_sets_it(self):
+        _, env = R.build_inject(["/bin/true"])
+        self.assertIn("VK_EXT_shader_module_identifier", env["VKD3D_DISABLE_EXTENSIONS"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: MIT-0
 # Fetches a Mesa development snapshot package (default: mesa-git from the configured pacman
 # repos, e.g. CachyOS) and extracts its libraries into a private directory for Zink games
-# only. Nothing is installed system-wide: the desktop keeps the system Mesa. Run it yourself;
-# refrakt never downloads Mesa on its own. Then point refrakt at it:
+# only. Nothing is installed system-wide: the desktop keeps the system Mesa. refrakt never
+# downloads Mesa on its own: `refrakt setup` (install.sh's "beta Mesa" question) runs this
+# script only when you answer yes, and sets zink.mesa_dir. By hand:
 #   refrakt config set zink.mesa_dir <printed dir>      (or REFRAKT_ZINK_MESA=<dir>)
 # The launcher checks that Zink starts with it (renderer string) and falls back to the
 # system Mesa otherwise (docs/zink.md "Performance").
@@ -29,9 +30,19 @@ dest=$dest_root/$ver
 rm -rf "$dest.tmp"
 mkdir -p "$dest.tmp"
 bsdtar -xf "$file" -C "$dest.tmp" usr/lib
+lib=$dest/usr/lib
+# Vulkan ICD manifests (RADV, ANV, ...) for AMD / Intel ([mesa] vulkan): copies pointing at the
+# private driver libraries, in <lib>/vulkan-icd/. Packages without Vulkan drivers have none.
+if bsdtar -xf "$file" -C "$dest.tmp" usr/share/vulkan/icd.d 2>/dev/null; then
+  mkdir -p "$dest.tmp/usr/lib/vulkan-icd"
+  for j in "$dest.tmp"/usr/share/vulkan/icd.d/*.json; do
+    [ -e "$j" ] || continue
+    sed -E "s#(\"library_path\"[[:space:]]*:[[:space:]]*\")([^\"]*/)?([^\"/]+\")#\\1$lib/\\3#" \
+      "$j" > "$dest.tmp/usr/lib/vulkan-icd/${j##*/}"
+  done
+fi
 rm -rf "$dest"
 mv "$dest.tmp" "$dest"
-lib=$dest/usr/lib
 for f in libGLX_mesa.so.0 libEGL_mesa.so.0 dri/zink_dri.so; do
   [ -e "$lib/$f" ] || { echo "$pkg has no $f" >&2; exit 1; }
 done

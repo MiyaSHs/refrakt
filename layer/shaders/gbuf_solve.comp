@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: MIT-0
+// G-buffer normals -> view space, step 2 (one workgroup): the rotation R with view = R * world that
+// best maps the engine normals onto the depth-derived view normals of gbuf_fit.comp (Kabsch /
+// orthogonal Procrustes: polar factor of M = sum b a^T), refitted 3x on the inliers (25, 15, 10 deg:
+// normal maps, foliage and depth noise are outliers), blended with last frame's rotation
+// (pc.alpha) and stored for gbuf_decode.comp. A frame without enough inliers keeps the last R.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256) in;
+#include "gbuf_common.glsl"
+
+layout(set = 0, binding = 4) buffer Samples { FitSample s[]; } samples;
+layout(set = 0, binding = 5) buffer State { GbufState st; } state;
+
+shared float sm[256 * 10];
+shared mat3 sR;
+shared bool sOk;
+
+// Orthogonal polar factor (Newton: X = (X + X^-T) / 2); M must be well conditioned. det(M) < 0 gives an
+// improper R (a rotation with a mirror): the engine's world frame has the other handedness than
+// refrakt's left-handed view frame (REDengine's right-handed Z-up world; Unreal's world is left-handed).
+mat3 polar(mat3 m)
+{
+    float f = sqrt(dot(m[0], m[0]) + dot(m[1], m[1]) + dot(m[2], m[2]));
+    mat3 x = m / max(f, 1e-20);
+    for (int i = 0; i < 16; ++i) x = 0.5 * (x + transpose(inverse(x)));
+    return x;
+}
+
+// M = sum w b a^T over samples within `cosThr` of the current R (all when cosThr < -1); returns
+// in sm[0..8] (column-major) and the count in sm[9].
+void accumulate(float cosThr)
+{
+    uint t = gl_LocalInvocationID.x;
+    mat3 m = mat3(0.0);
+    float n = 0.0;
+    for (uint i = t; i < pc.nSamples; i += 256u) {
+        vec4 a = samples.s[i].a;
+        if (a.w <= 0.0) continue;
+        vec3 b = samples.s[i].b.xyz;
+        if (cosThr > -1.5 && dot(sR * a.xyz, b) < cosThr) continue;
+        m += outerProduct(b, a.xyz);
+        n += 1.0;
+    }
+    for (int k = 0; k < 9; ++k) sm[t * 10u + uint(k)] = m[k / 3][k % 3];
+    sm[t * 10u + 9u] = n;
+    barrier();
+    for (uint w = 128u; w > 0u; w >>= 1) {
+        if (t < w)
+            for (uint k = 0u; k < 10u; ++k) sm[t * 10u + k] += sm[(t + w) * 10u + k];
+        barrier();
+    }
+}
+
+void main()
+{
+    uint t = gl_LocalInvocationID.x;
+    if (t == 0u) {
+        sOk = true;
+        sR = mat3(1.0);
+    }
+    barrier();
+    const float thr[4] = float[4](-2.0, 0.9063, 0.9659, 0.9848);  // all, 25, 15, 10 deg
+    for (int it = 0; it < 4; ++it) {
+        accumulate(thr[it]);
+        if (t == 0u) {
+            mat3 m = mat3(sm[0], sm[1], sm[2], sm[3], sm[4], sm[5], sm[6], sm[7], sm[8]);
+            if (sm[9] < 64.0 || abs(determinant(m)) < 1e-6 * sm[9] * sm[9] * sm[9]) sOk = false;
+            else sR = polar(m);
+        }
+        barrier();
+        if (!sOk) break;
+    }
+    if (t != 0u) return;
+    bool prev = state.st.stats.x > 0.5;
+    if (!sOk || sm[9] < 150.0) {  // keep the last rotation; stats say how many inliers this frame had
+        state.st.stats.y = sOk ? sm[9] : 0.0;
+        return;
+    }
+    // mean inlier angle at 10 deg
+    float sumA = 0.0, n = 0.0;
+    for (uint i = 0u; i < pc.nSamples; ++i) {
+        vec4 a = samples.s[i].a;
+        if (a.w <= 0.0) continue;
+        float c = dot(sR * a.xyz, samples.s[i].b.xyz);
+        if (c < 0.9848) continue;
+        sumA += degrees(acos(clamp(c, -1.0, 1.0)));
+        n += 1.0;
+    }
+    mat3 r = sR;
+    if (prev && pc.alpha < 1.0) {
+        mat3 p = transpose(mat3(state.st.r0.xyz, state.st.r1.xyz, state.st.r2.xyz));
+        mat3 b = pc.alpha * r + (1.0 - pc.alpha) * p;
+        if (determinant(p) * determinant(r) > 0.0 && abs(determinant(b)) > 0.1) r = polar(b);
+    }
+    mat3 rt = transpose(r);  // rows
+    state.st.r0 = vec4(rt[0], 0.0);
+    state.st.r1 = vec4(rt[1], 0.0);
+    state.st.r2 = vec4(rt[2], 0.0);
+    state.st.stats = vec4(1.0, n, n > 0.0 ? sumA / n : 0.0, sm[9]);
+}

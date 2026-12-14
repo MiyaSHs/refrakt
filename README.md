@@ -25,19 +25,36 @@ curl -fsSL https://raw.githubusercontent.com/MiyaSHs/refrakt/main/install.sh | b
 ```
 
 or from a clone: `./install.sh`. It checks the distro, GPU/driver, Vulkan and
-kernel, installs the build and runtime packages with `sudo pacman` after a
-single prompt listing them (`--yes` for unattended), offers a user-local
-TensorRT runtime for the depth daemon (`--no-trt`: ONNX Runtime's CUDA
-provider instead), clones into `~/.local/src/refrakt`, builds, runs
-`refrakt install`, builds the patched gamescope, fetches the default depth
-model and enables `refraktd` (NVIDIA only). Re-running it updates;
-`--uninstall [--purge]` removes it; `--no-gamescope`, `--no-model`,
-`--dry-run`, `--help` for the rest. An existing `~/.config/refrakt/refrakt.ini`
-is never overwritten. Then add `refrakt run -- %command%` to a Steam game's
-launch options and press Home for the panel.
+kernel, then asks a few questions up front (before the long downloads) and
+prints the plan:
+
+| Question | Flag (`--no-…` for no) | Environment | Default |
+|---|---|---|---|
+| Fetch beta Mesa (faster OpenGL games through Zink; on AMD/Intel also the newer RADV/ANV Vulkan driver for games launched through refrakt and for refraktd; private copy, your desktop's Mesa is untouched) | `--mesa-beta` | `REFRAKT_MESA_BETA` | no |
+| AI depth: the TensorRT runtime (~3.5 GB, NVIDIA) or the Vulkan backend (AMD/Intel, experimental), and the `refraktd` daemon | `--ai-depth` | `REFRAKT_AI_DEPTH` | yes |
+| NVIDIA only: look for DLSS / DLSS 5 / Frame Warp files in your games and `~/Downloads` and keep a copy (`refrakt nvidia-files`) | `--nvidia-files` | `REFRAKT_NVIDIA_FILES` | yes |
+| Third-party ReShade shader packs (CRCGI, curated prod80 / Insane / brussell / FXShaders, fetched from their authors) | `--shader-packs` | `REFRAKT_SHADER_PACKS` | no (yes when installed) |
+| Starting look (first install): None, Natural, Bodycam, Cinematic, Performance | `--look NAME` | `REFRAKT_LOOK` | Natural |
+| Build the patched gamescope | `--gamescope` | `REFRAKT_BUILD_GAMESCOPE` | yes |
+| KDE Plasma: Home opens the panel | `--home-key` | `REFRAKT_HOME_KEY` | yes |
+
+Only what applies is asked. Enter takes the default; it reads from the
+terminal, so `curl … | bash` works, and without a terminal (or with `--yes`)
+the defaults are used, so `--yes` plus flags or variables is an unattended
+install. `--dry-run` prints the plan and changes nothing. Then it installs
+the missing build and runtime packages with `sudo pacman` after one prompt
+listing them, clones into `~/.local/src/refrakt`, builds, runs
+`refrakt install` and carries out your answers. Re-running it updates;
+`--uninstall [--purge]` removes it; `--help` for the rest (`--no-trt`,
+`--no-model`, `--no-deps`, ...). Your `~/.config/refrakt/refrakt.ini` is only
+changed where you said so (beta Mesa, the starting look on a first install).
+Then add `refrakt run -- %command%` to a Steam game's launch options and press
+Home for the panel. `refrakt setup` asks the same questions again at any time
+(same flags and variables).
 
 A `refrakt-git` package (system-wide, `/usr`) is in
-[packaging/arch/PKGBUILD](packaging/arch/PKGBUILD). Other distros: see Build
+[packaging/arch/PKGBUILD](packaging/arch/PKGBUILD); after installing it, run
+`refrakt setup` for the same questions. Other distros: see Build
 and Install (user-local) below.
 
 ## Modes

@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: MIT-0
+// Engine G-buffer -> refrakt "normals" / "material" providers (docs/contracts.md "G-buffer providers").
+//   normals   RGBA16F: xyz = view-space unit normal * 0.5 + 0.5 (x right, y up, z away), a = 1 valid
+//   material  RGBA8:   r perceptual roughness, g reflectivity weight, b F0 (luma), a = 1 valid
+//   basecolor RGBA8:   rgb base colour (linear, as the engine stores it), a = 1 valid
+// Invalid texels (sky, unlit, no fit yet) are all zero.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "gbuf_common.glsl"
+
+layout(set = 0, binding = 0) uniform sampler2D tDepth;
+layout(set = 0, binding = 1) uniform sampler2D tA;
+layout(set = 0, binding = 2) uniform sampler2D tB;
+layout(set = 0, binding = 3) uniform sampler2D tC;
+layout(set = 0, binding = 5) buffer State { GbufState st; } state;
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D oNormals;
+layout(set = 0, binding = 7, rgba8) uniform writeonly image2D oMaterial;
+layout(set = 0, binding = 8, rgba8) uniform writeonly image2D oBase;
+
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(pc.size)))) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(pc.size);
+    float inv = textureLod(tDepth, uv, 0.0).r;
+    vec4 a = texelFetch(tA, p, 0), b = texelFetch(tB, p, 0), c = texelFetch(tC, p, 0);
+    vec4 n = vec4(0.0), m = vec4(0.0), base = vec4(0.0);
+    bool sky = !(inv > 1e-4);
+    if (pc.layoutId == GBUF_UE) {
+        uint model = uint(b.a * 255.0 + 0.5) & 15u;  // shading model id; 0 = unlit
+        vec3 w = a.rgb * 2.0 - 1.0;
+        bool ok = !sky && model != 0u && dot(w, w) > 0.25;
+        if (ok) {
+            float metallic = b.r, specular = b.g, rough = b.b;
+            vec3 bc = c.rgb;
+            vec3 f0 = mix(vec3(0.08 * specular), bc, metallic);  // UE: F0 = lerp(0.08 specular, base colour, metallic)
+            m = vec4(rough, 1.0 - smoothstep(0.5, 0.85, rough), clamp(luma(f0), 0.0, 1.0), 1.0);
+            base = vec4(bc, 1.0);
+            if (state.st.stats.x > 0.5) {
+                mat3 r = transpose(mat3(state.st.r0.xyz, state.st.r1.xyz, state.st.r2.xyz));
+                n = vec4(normalize(r * normalize(w)) * 0.5 + 0.5, 1.0);
+            }
+        }
+    } else if (pc.layoutId == GBUF_RED) {
+        // REDengine 4 (Cyberpunk 2077 2.x, docs/engine-profiles.md "REDengine G-buffer"): A = att 1
+        // A2B10G10R10 world normal n*0.5+0.5 (Z up), B = att 2 RGBA8 (r metalness, g roughness,
+        // b material class, a emissive), C = att 0 A2B10G10R10 base colour
+        vec3 w = a.rgb * 2.0 - 1.0;
+        bool ok = !sky && dot(w, w) > 0.25;
+        if (ok) {
+            float metallic = b.r, rough = b.g;
+            vec3 bc = c.rgb;
+            vec3 f0 = mix(vec3(0.04), bc, metallic);
+            m = vec4(rough, 1.0 - smoothstep(0.5, 0.85, rough), clamp(luma(f0), 0.0, 1.0), 1.0);
+            base = vec4(bc, 1.0);
+            if (state.st.stats.x > 0.5) {
+                mat3 r = transpose(mat3(state.st.r0.xyz, state.st.r1.xyz, state.st.r2.xyz));
+                n = vec4(normalize(r * normalize(w)) * 0.5 + 0.5, 1.0);
+            }
+        }
+    }
+    imageStore(oNormals, p, n);
+    imageStore(oMaterial, p, m);
+    imageStore(oBase, p, base);
+}

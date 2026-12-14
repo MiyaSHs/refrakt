@@ -188,6 +188,31 @@ class Discovery(Base):
         self.assertEqual(sorted(c["file"] for c in best["streamline"]["set"]), ["sl.dlss.dll", "sl.interposer.dll"])
         self.assertNotIn("dlssnr", best)
 
+    def test_downloads_one_level_deep(self):
+        """~/Downloads and its direct subfolders (~/Downloads/streamline/nvngx_dlssnr.dll), no deeper."""
+        old_cfg = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_CONFIG_HOME"] = str(self.home / ".config")
+        try:
+            dl = self.home / "Downloads"
+            make_pe(dl / "streamline/nvngx_dlssnr.dll", (310, 9, 16, 0))
+            make_pe(dl / "nvngx_latewarp.dll", (310, 7, 0, 0))
+            make_pe(dl / "a/b/nvngx_dlss.dll", (399, 0, 0, 0))  # two levels down: not scanned
+            best = N.newest(N.scan_locations(N.all_locations()))
+            self.assertEqual(best["dlssnr"]["version"], "310.9.16.0")
+            self.assertEqual(best["dlssnr"]["game"], "your Downloads folder")
+            self.assertEqual(best["dlssnr"]["source"], "user")
+            self.assertIn("latewarp", best)
+            self.assertNotIn("dlss", best)
+            # XDG_DOWNLOAD_DIR is honoured
+            (self.home / ".config").mkdir(parents=True, exist_ok=True)
+            (self.home / ".config/user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/Telechargements"\n')
+            self.assertEqual(N.downloads_dir(), self.home / "Telechargements")
+        finally:
+            if old_cfg is None:
+                os.environ.pop("XDG_CONFIG_HOME", None)
+            else:
+                os.environ["XDG_CONFIG_HOME"] = old_cfg
+
     def test_user_folder_wins_tie(self):
         make_pe(self.lib1 / "steamapps/common/OldGame/nvngx_latewarp.dll", (310, 7, 0, 0))
         make_pe(N.framewarp_files_dir() / "nvngx_latewarp.dll", (310, 7, 0, 0))

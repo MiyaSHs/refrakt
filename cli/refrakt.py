@@ -5,8 +5,8 @@
 Stdlib only. Installed as ~/.local/bin/refrakt.
 
 Subcommands: run, inject, play, games, dlss5, on, off, status, config
-get/set/edit, effects list, order auto|manual|show, install, uninstall,
-bench-latency (games/play/dlss5 live in refrakt_games.py).
+get/set/edit, effects list, order auto|manual|show, install, uninstall, setup,
+bench-latency (games/play/dlss5 live in refrakt_games.py, setup in refrakt_setup.py).
 """
 from __future__ import annotations
 
@@ -128,6 +128,22 @@ def game_hints() -> dict[str, dict]:
         for exe in entry.get("exe") or []:
             out.setdefault(str(exe), entry)
     return out
+
+
+# Injector mode only: vkd3d-proton must hand the pipelines real SPIR-V. With
+# VK_EXT_shader_module_identifier it creates cached pipelines from a module
+# identifier alone, so the injector's engine-profile shader rules (and the
+# shader dump) never see the shader (found in Cyberpunk 2077, docs/engine-profiles.md).
+INJECT_VKD3D_DISABLE = "VK_EXT_shader_module_identifier"
+
+
+def inject_env(inherited: dict[str, str] | None = None) -> dict[str, str]:
+    """Extra game environment in injector mode (VKD3D_DISABLE_EXTENSIONS, merged with the user's)."""
+    inherited = os.environ if inherited is None else inherited
+    have = [x for x in inherited.get("VKD3D_DISABLE_EXTENSIONS", "").split(",") if x]
+    if INJECT_VKD3D_DISABLE not in have:
+        have.append(INJECT_VKD3D_DISABLE)
+    return {"VKD3D_DISABLE_EXTENSIONS": ",".join(have)}
 
 
 def game_env(profile: str | None, refresh: float | None = None) -> dict[str, str]:
@@ -1446,6 +1462,7 @@ def build_run(cmd: list[str], *, width: int, height: int, refresh: float,
         layer_env["VK_LOADER_LAYERS_ENABLE"] = "*refrakt*"
 
     child_env = game_env(profile, display_refresh or refresh)
+    child_env.update(game_mesa_vk_env(cmd))  # beta Mesa RADV / ANV, opt-in (AMD / Intel)
     if smooth_motion:
         child_env[SMOOTH_MOTION_VAR] = "1"
         cap = smooth_motion_cap(display_refresh or refresh) if fps is None else None
@@ -1456,6 +1473,7 @@ def build_run(cmd: list[str], *, width: int, height: int, refresh: float,
                 child_env["DXVK_FRAME_RATE"] = child_env["VKD3D_FRAME_RATE"] = str(int(round(cap)))
 
     if no_gamescope:
+        child_env.update(inject_env(inherited_env))
         if any(INJECT_DENY in c for c in cmd):
             # project rule: never inject into Sober; run it plain
             layer_env = {}
@@ -1599,8 +1617,9 @@ def build_inject(cmd: list[str], *, smooth_motion: bool = False, fps: float | No
     """Injector mode: the game itself gets REFRAKT=1 REFRAKT_MODE=injector (no gamescope).
     `gl_backend` "zink": OpenGL through Mesa Zink (zink_env()) so the layer sees it.
     Returns (argv, env-additions)."""
-    env = {**game_env(profile_id_for_command(cmd), display_refresh),
+    env = {**game_env(profile_id_for_command(cmd), display_refresh), **inject_env(),
            LAYER_ENABLE_VAR: "1", LAYER_MODE_VAR: "injector"}
+    env.update(game_mesa_vk_env(cmd))  # beta Mesa RADV / ANV, opt-in (AMD / Intel)
     if gl_backend == "zink":
         # a custom Mesa dir is a host path: not for Flatpak sandboxes
         env.update(zink_env(None if is_flatpak_run(cmd) is not None else zink_mesa_dir()))
@@ -1832,6 +1851,234 @@ def zink_check(runner=subprocess.run, use_cache: bool = True,
     except OSError:
         pass
     return ok, detail
+
+
+# --------------------------------------------------------------------------
+# beta Mesa's Vulkan drivers on AMD / Intel (opt-in: `refrakt setup`, [mesa] vulkan)
+# --------------------------------------------------------------------------
+# The private Mesa of [zink] mesa_dir (tools/zink/fetch-mesa-dev.sh) also carries newer
+# RADV / ANV Vulkan drivers; the script writes copies of the package's ICD manifests with
+# absolute library paths into <mesa_dir>/vulkan-icd/. With [mesa] vulkan = true, games
+# launched through refrakt (run / play / inject, not Flatpak) and refraktd (systemd drop-in
+# written by `refrakt setup`) load them instead of the system's. NVIDIA has no Mesa Vulkan
+# driver: there the private Mesa only serves Zink. Untested on real AMD / Intel hardware
+# (mocked: REFRAKT_GPU_VENDOR + unit tests).
+MESA_VK_VAR = "REFRAKT_MESA_VULKAN"    # 1 / 0: overrides [mesa] vulkan
+MESA_VK_ICD_SUBDIR = "vulkan-icd"
+# ICD manifest name prefixes per vendor (Mesa's file names)
+MESA_VK_ICDS = {"amd": ("radeon_icd",), "intel": ("intel_icd", "intel_hasvk_icd")}
+VK_ICD_DIRS = ("/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d")
+MESA_DROPIN = "mesa.conf"
+
+
+def _truthy(v: str | None) -> bool:
+    return (v or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def private_vk_icds(mesa_dir: str, vendors: list[str]) -> list[str]:
+    """The private Mesa's 64-bit ICD manifests for these GPU vendors (amd / intel)."""
+    d = Path(mesa_dir) / MESA_VK_ICD_SUBDIR
+    out: list[str] = []
+    for v in vendors:
+        for pre in MESA_VK_ICDS.get(v, ()):
+            out += [str(p) for p in sorted(d.glob(f"{pre}.*.json")) if "i686" not in p.name]
+    return list(dict.fromkeys(out))
+
+
+def vk_driver_files(private: list[str], system_dirs=VK_ICD_DIRS) -> list[str]:
+    """VK_DRIVER_FILES: the private ICDs, plus every system ICD they don't replace (by file
+    name), so another GPU in the machine (an NVIDIA dGPU next to an Intel iGPU) stays visible."""
+    names = {os.path.basename(p) for p in private}
+    out = list(private)
+    for d in system_dirs:
+        try:
+            files = sorted(os.listdir(d))
+        except OSError:
+            continue
+        out += [os.path.join(d, n) for n in files if n.endswith(".json") and n not in names]
+    return out
+
+
+def mesa_vk_env(mesa_dir: str, icds: list[str], *, inherit: bool = True,
+                system_dirs=VK_ICD_DIRS) -> dict[str, str]:
+    """Environment that makes the Vulkan loader use the private Mesa's drivers: VK_DRIVER_FILES
+    (loader >= 1.3.207), VK_ICD_FILENAMES (older loaders), and LD_LIBRARY_PATH for the
+    libraries the private driver needs from its own package."""
+    files = ":".join(vk_driver_files(icds, system_dirs))
+    inherited = os.environ.get("LD_LIBRARY_PATH") if inherit else None
+    return {"VK_DRIVER_FILES": files, "VK_ICD_FILENAMES": files,
+            "LD_LIBRARY_PATH": mesa_dir + (":" + inherited if inherited else "")}
+
+
+def _icd_library(p: str) -> str | None:
+    try:
+        lib = json.loads(Path(p).read_text())["ICD"]["library_path"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return lib if isinstance(lib, str) else None
+
+
+def _mesa_vk_cache_key(icds: list[str]) -> str:
+    parts = []
+    for p in icds:
+        for f in (p, _icd_library(p) or ""):
+            try:
+                st = os.stat(f)
+                parts.append(f"{f}:{st.st_size}:{st.st_mtime_ns}")
+            except OSError:
+                parts.append(f)
+    return hashlib.sha1("|".join(parts).encode()).hexdigest()
+
+
+def mesa_vk_check(icds: list[str], runner=subprocess.run, use_cache: bool = True,
+                  which=shutil.which) -> tuple[bool, str]:
+    """(works, detail): the private driver finds a real GPU on its own (VK_DRIVER_FILES = only
+    the private ICDs): `vulkaninfo --summary` (instance + device enumeration), else
+    `refraktd --providers` (creates a device). Cached per ICD / driver file in
+    ~/.cache/refrakt/mesa-vk-check.json. Without either tool it is not verified, so not used."""
+    if not icds:
+        return False, "the private Mesa has no Vulkan driver for this GPU"
+    for p in icds:
+        lib = _icd_library(p)
+        if lib is None:
+            return False, f"{p}: not a Vulkan ICD manifest"
+        if not os.path.isabs(lib) or not os.path.exists(lib):
+            return False, f"{p}: driver {lib} missing"
+    key = _mesa_vk_cache_key(icds)
+    cf = _xdg("XDG_CACHE_HOME", ".cache") / "refrakt/mesa-vk-check.json"
+    if use_cache:
+        try:
+            c = json.loads(cf.read_text())
+            if c.get("key") == key:
+                return bool(c["ok"]), str(c["detail"])
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    files = ":".join(icds)
+    env = {**os.environ, "VK_DRIVER_FILES": files, "VK_ICD_FILENAMES": files}
+    for k in (LAYER_ENABLE_VAR, LAYER_MODE_VAR):
+        env.pop(k, None)
+    vkinfo = which("vulkaninfo")
+    exe = None if vkinfo else refraktd_exe()
+    if vkinfo:
+        cmd = [vkinfo, "--summary"]
+    elif exe:
+        cmd = [str(exe), "--providers"]
+    else:
+        return False, "cannot check it: no vulkaninfo (pacman -S vulkan-tools) and no refraktd"
+    try:
+        r = runner(cmd, capture_output=True, text=True, timeout=30, env=env)
+        out, rc = (r.stdout or "") + (r.stderr or ""), r.returncode
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"check failed: {e}"
+    if vkinfo:
+        names = [l.split("=", 1)[1].strip() for l in out.splitlines()
+                 if l.strip().startswith("deviceName") and "=" in l]
+        real = [n for n in names if "llvmpipe" not in n.lower()]
+        ok = rc == 0 and bool(real)
+        last = (out.strip().splitlines() or ["no device"])[-1][:160]
+        detail = ", ".join(real) if ok else f"vulkaninfo found no GPU on it (exit {rc}: {last})"
+    else:
+        try:
+            d = json.loads(out.strip().splitlines()[-1]) if rc == 0 and out.strip() else None
+        except ValueError:
+            d = None
+        vk = vulkan_provider(d)
+        ok = vk is not None
+        detail = (str(vk.get("device") or vk.get("path") or "vulkan") if vk
+                  else f"refraktd --providers found no Vulkan device on it (exit {rc})")
+    if use_cache:
+        try:
+            cf.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cf.with_name(f"{cf.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps({"key": key, "ok": ok, "detail": detail}))
+            os.replace(tmp, cf)
+        except OSError:
+            pass
+    return ok, detail
+
+
+def mesa_vk_vendors() -> list[str]:
+    """The amd / intel GPUs of this machine ($REFRAKT_GPU_VENDOR mocks it)."""
+    mock = (os.environ.get(GPU_VENDOR_VAR) or "").strip().lower()
+    vendors = ([] if mock == "none" else [mock]) if mock else pci_display_vendors()
+    return [v for v in dict.fromkeys(vendors) if v in MESA_VK_ICDS]
+
+
+def mesa_vk_enabled() -> bool:
+    v = os.environ.get(MESA_VK_VAR)
+    if v is None:
+        try:
+            v = ini_get(read_config_text(), "mesa", "vulkan")
+        except Exception:  # noqa: BLE001
+            v = None
+    return _truthy(v)
+
+
+def game_mesa_vk_env(cmd: list[str], check=None) -> dict[str, str]:
+    """Vulkan environment for a game launched through refrakt when beta Mesa's Vulkan drivers
+    are on ([mesa] vulkan) on AMD / Intel; {} otherwise. Flatpak games never get it (host
+    paths). Fail-safe: no private dir, no ICD for this GPU or a failed check keeps the
+    system driver, with a warning."""
+    if not mesa_vk_enabled() or is_flatpak_run(cmd) is not None:
+        return {}
+    vendors = mesa_vk_vendors()
+    if not vendors:
+        return {}
+    d = os.environ.get(ZINK_MESA_VAR)
+    if d is None:
+        d = ini_get(read_config_text(), "zink", "mesa_dir")
+    if not d or not d.strip():
+        warn("[mesa] vulkan is on but [zink] mesa_dir is not set; using the system Vulkan driver")
+        return {}
+    d = os.path.realpath(os.path.expanduser(d.strip()))
+    icds = private_vk_icds(d, vendors)
+    ok, why = (check or mesa_vk_check)(icds)
+    if not ok:
+        warn(f"beta Mesa Vulkan driver ({d}): {why}; using the system Vulkan driver")
+        return {}
+    return mesa_vk_env(d, icds)
+
+
+def refraktd_mesa_dropin() -> Path:
+    return install_paths()["systemd_user"] / "refraktd.service.d" / MESA_DROPIN
+
+
+def refraktd_mesa_dropin_text(env: dict[str, str]) -> str:
+    q = " ".join(f'"{k}={v}"' for k, v in env.items())
+    return ("# written by `refrakt setup`: refraktd's Vulkan depth backend on the beta Mesa driver\n"
+            "# (AMD / Intel). `refrakt setup --no-mesa-beta` (or deleting this file) goes back to\n"
+            "# the system driver.\n"
+            f"[Service]\nEnvironment={q}\n")
+
+
+def refraktd_mesa_env() -> dict[str, str]:
+    """The environment the refraktd service gets from the beta Mesa drop-in ({} without one),
+    so `refraktd --providers` checks see the same driver as the service."""
+    try:
+        text = refraktd_mesa_dropin().read_text()
+    except OSError:
+        return {}
+    out = {}
+    for line in text.splitlines():
+        if line.startswith("Environment="):
+            for part in shlex.split(line[len("Environment="):]):
+                if "=" in part:
+                    k, v = part.split("=", 1)
+                    out[k] = v
+    return out
+
+
+def kde_home_shortcut(on: bool = True, dry_run: bool = False) -> bool:
+    """KDE Plasma global shortcut Home -> refrakt-panel (False without kwriteconfig6)."""
+    if not shutil.which("kwriteconfig6"):
+        return False
+    print(("set" if on else "remove") + " KDE global shortcut Home -> refrakt-panel")
+    if dry_run:
+        return True
+    subprocess.call(["kwriteconfig6", "--file", "kglobalshortcutsrc", "--group", "services",
+                     "--group", PANEL_DESKTOP, "--key", "_launch"] + (["Home"] if on else ["--delete"]))
+    _reload_kglobalaccel()
+    return True
 
 
 def game_binary(cmd: list[str]) -> str | None:
@@ -2424,7 +2671,7 @@ def refraktd_providers(*, measure: bool = False) -> dict | None:
         cmd += ["--measure", "--model", model]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=120 if "--measure" in cmd else 20,
-                           env=dict(os.environ, REFRAKT_DEPTH_MODEL=model))
+                           env=dict(os.environ, REFRAKT_DEPTH_MODEL=model, **refraktd_mesa_env()))
         d = json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 and r.stdout.strip() else None
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
@@ -3063,6 +3310,9 @@ def plan_install(build: Path | None) -> list[tuple[Path | None, Path, str | None
     plan.append((SCRIPT_PATH.parent / "refrakt_framewarp.py", P["lib"] / "python/refrakt_framewarp.py", None))
     plan.append((SCRIPT_PATH.parent / "refrakt_nvfiles.py", P["lib"] / "python/refrakt_nvfiles.py", None))
     plan.append((SCRIPT_PATH.parent / "refrakt_ngx.py", P["lib"] / "python/refrakt_ngx.py", None))
+    plan.append((SCRIPT_PATH.parent / "refrakt_setup.py", P["lib"] / "python/refrakt_setup.py", None))
+    # `refrakt setup`'s beta Mesa question (docs/zink.md)
+    plan.append((SOURCE_ROOT / "tools/zink/fetch-mesa-dev.sh", P["lib"] / "fetch-mesa-dev.sh", None))
     softfork = SOURCE_ROOT / "tools/gamescope-softfork/softfork.py"
     if softfork.exists():
         plan.append((softfork, P["lib"] / "python/refrakt_gamescope.py", None))
@@ -3461,6 +3711,7 @@ def make_parser() -> argparse.ArgumentParser:
     _framewarp_module().add_parser(sub)
     _nvfiles_module().add_parser(sub)
     _ngx_module().add_parser(sub)
+    _setup_module().add_parser(sub)
     return p
 
 
@@ -3506,6 +3757,13 @@ def _ngx_module():
     return refrakt_ngx.bind(sys.modules[__name__])
 
 
+def _setup_module():
+    """cli/refrakt_setup.py (`refrakt setup`: the installer's questions)."""
+    _fx_module()  # puts the module dir on sys.path
+    import refrakt_setup  # noqa: E402
+    return refrakt_setup.bind(sys.modules[__name__])
+
+
 def _fx_module():
     """cli/refrakt_fx.py: next to this script (source tree) or in
     <prefix>/lib/refrakt/python (installed)."""
@@ -3538,6 +3796,8 @@ def main(argv: list[str] | None = None) -> int:
         return _nvfiles_module().run(a)
     if c == "ngx-helper":
         return _ngx_module().run(a)
+    if c == "setup":
+        return _setup_module().run(a)
     if c == "shaders":
         return cmd_shaders(a)
     if c == "depth-model":

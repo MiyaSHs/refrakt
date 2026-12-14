@@ -160,33 +160,64 @@ the compute tonemapper, a custom Slate shader set or TSR at 100 %), UE titles wi
 Pre-tonemap HDR colour in UE: the scene colour (RGBA16F at render resolution) is the tonemap draw's
 input; with the role known, the remaining work is the input-image lookup (see "Markers").
 
-## REDengine 4 (Cyberpunk 2077, vkd3d-proton): research, not implemented
+## REDengine 4 (Cyberpunk 2077 2.x, vkd3d-proton): captured; pre-UI grab not locked
 
-Status: **no profile rules, nothing verified in a capture by this agent.** Engine detection
-(`Cyberpunk2077.exe` -> `red`) is in; the generic pre-UI search runs. What is known from earlier
-agents' sessions (docs/injector.md "Cyberpunk 2077", the depth capture turns) and what to check:
+Captured live (2026-12-14, four sessions on the user's newest save via LOAD GAME, saves / settings
+backed up and restored + verified identical after each, hidden kwin, muted). Engine detection
+(`Cyberpunk2077.exe`) works; **no shader rules yet and the pre-UI grab does not lock** (reason below).
 
-- D3D12 through vkd3d-proton: all shaders arrive as SPIR-V translated from DXIL, without debug names;
-  recognition has to be structural (float literals, texture / 3D image counts, compute vs graphics)
-  or by hash per game version. The game patches often, so hash rules would need a per-version table.
-- Expected frame shape (to verify with `REFRAKT_ENGINE_TRACE` + `REFRAKT_SHADER_DUMP` on a loaded
-  save, `tools/capture/cp2077/session.sh backup|game|restore`): G-buffer pass on the main depth
-  (reversed Z, D32S8), deferred lighting and most post-processing in **compute** (no draws, so the
-  draw-based boundary search sees few candidates), upscaler (DLSS / FSR / XeSS or TAA) before the
-  tonemap, tonemap / colour grading (3D LUT), then the **Ink** UI (HUD, minimap, subtitles) as many
-  small draws into the output image, then vkd3d's present blit.
-- What a profile needs: (1) the tonemap / grading pass as the `post` (or `tonemap`) role: probably a
-  compute dispatch, so the injector needs a dispatch hook that re-arms the boundary like a post
-  draw (not implemented: boundaries are draw-based today); (2) the first Ink draw as `ui`
-  (candidate pattern: vertex-coloured textured quads with a 2D-only vertex shader, many per frame,
-  no depth attachment); (3) the frame end at vkd3d's present blit (`blitEnd`, as for Source).
-- Risks: the HUD in Cyberpunk is partly 3D in the world (holo screens, the Kiroshi scanner overlay,
-  vehicle HUD) and drawn before the tonemap; those stay in S by design. The game's own TAA / DLSS
-  jitter means no jitter injection (game_hints `aa.has`).
-- Why not done here: the capture needs the user's save prefix (a full save / settings / registry
-  backup and verified restore, ~10 min per session) and the shared game lock / GPU were queued
-  behind other agents for most of this session. Left for a follow-up agent with this section as
-  the plan.
+Two loader / translation-layer findings that block any profile work under Proton:
+
+- **vkd3d-proton hides the SPIR-V.** With `VK_EXT_shader_module_identifier` (NVIDIA has it) vkd3d
+  creates pipelines from its cached module identifiers: no module, no inline SPIR-V, so the
+  injector saw shader hash 0 for every draw and dispatch and `REFRAKT_SHADER_DUMP` caught only new
+  shaders. `VKD3D_DISABLE_EXTENSIONS=VK_EXT_shader_module_identifier` fixes it (all draws hashed in the
+  next session); `refrakt inject` / `run` in injector mode now set it (`inject_env`, merged with the
+  user's value). The same applies to the Unreal rules in Palworld once vkd3d's cache is warm.
+- **GE-Proton + `DXVK_NVAPI_VKREFLEX=1` hides user-local layers.** GE-Proton then appends its reflex
+  layer dir to `VK_IMPLICIT_LAYER_PATH`; with that variable set the loader searches only those dirs
+  (not `~/.local/share/vulkan/implicit_layer.d`, not `VK_ADD_IMPLICIT_LAYER_PATH`). Checked with
+  `vulkaninfo` + `VK_LOADER_DEBUG=layer`: the installed `refrakt.json` is not found. refrakt's forced
+  game env (`GAME_ENV`, since the low-latency change) sets that variable, so injector mode may not load
+  in GE-Proton games on NVIDIA; `tools/capture/cp2077/session.sh` works around it for the dev layer
+  (`VK_IMPLICIT_LAYER_PATH=$LAYER_PATH`, Proton appends its own). The CLI is not changed here.
+
+Frame (gameplay, 1920x1080, DLSS off in this save's settings; `REFRAKT_ENGINE_TRACE`, trace order is
+recording order over ~10 worker command buffers):
+
+1. shadow / atlas passes (2048^2, 1024^2), then the **G-buffer** on the main depth (D32S8, reversed
+   Z): 3 or 4 colour attachments, below;
+2. lighting, volumetrics, SSR / RT and most post in **compute** (hundreds of dispatches; compute
+   pipelines are now hooked and traced as `C` lines);
+3. HDR scene in RGBA16F (fmt 97), bloom chain in B10G11R11 (fmt 122);
+4. **Ink UI into its own layer**: a 1920x1080 `R8G8B8A8_SRGB` (fmt 43) image, ~40 depth-less draws per
+   frame (HUD, minimap, prompts);
+5. **one full-screen draw** into the backbuffer (1920x1080 `R8G8B8A8_UNORM`, fmt 37): the final
+   composite of the graded scene and the UI layer; then vkd3d's present blit to the swapchain (fmt 44).
+
+Why the pre-UI grab cannot lock with the draw-based boundary search: the backbuffer receives exactly
+one draw per frame, the composite, and it already contains the UI. There is no point in the
+backbuffer's command stream where the scene is there and the UI is not. What would work (design, not
+implemented): a **UI-layer mode** -- recognise the Ink layer (the SRGB swapchain-sized target with only
+depth-less draws, or the Ink shaders by rule now that hashes are visible), copy it at the end of its
+pass like the G-buffer copies, and at present use its alpha as the exact HUD mask: run the chain on
+the final image F and write `out = F` wherever the layer's alpha > 0 (zero HUD pixels changed by
+construction), `fx(F)` elsewhere; the same alpha feeds `hud_mask`. The chain then sees HUD pixels in
+its input (blur / bloom could pick them up near the HUD), which the split grab avoids elsewhere.
+Not verified either: Ink's blend mode (premultiplied or not) and whether the final draw also tonemaps.
+
+**REDengine G-buffer** (from recorder raws, `REFRAKT_RECORD_GBUFFER`, verified on 30 frames + live):
+
+| att | format | content |
+|---|---|---|
+| 0 | A2B10G10R10 | base colour rgb (a: 0/1 flag) |
+| 1 | A2B10G10R10 | **world-space normal** `n*0.5+0.5` (Z up, right-handed) |
+| 2 | RGBA8 | r metalness (0/1-ish), g **roughness** (shiny wet pavement 0.3, asphalt 0.8), b material class (1/3 default, 0.75 foliage), a emissive mask |
+| 3 | RGBA16F | small signed values: velocity (only in some frames' pass: 3 or 4 attachments) |
+
+Check: the rotation fit (planar pixels, engine vs depth normals) converges to a mirror (det -1): the
+world frame is right-handed while refrakt's view frame (x right, y up, z forward) is left-handed;
+residual 1.4 deg mean over ~5500 inliers live (the solve now accepts improper rotations).
 
 ## Markers exposed to the pre-UI grab and effects
 
@@ -197,49 +228,74 @@ agents' sessions (docs/injector.md "Cyberpunk 2077", the depth capture turns) an
 | UI start | boundary k 0 after the post (Source); role `ui` rule (draws before it are not boundaries) | snapshot S |
 | pre-tonemap HDR colour | role `tonemap` rule: the draw that reads the HDR scene (and a 3D LUT on UE) | **not wired yet** |
 
-Pre-tonemap grab, status: the role exists in the rule format and the matcher, and pipelines carry it
-to the recording state (`pipeRole`), but the injector does not yet copy the tonemap draw's input
-image. What is missing is (a) finding the input image (descriptor tracking: the injector does not
+Pre-tonemap grab, status (2026-12-14, still design): the role exists in the rule format and the
+matcher, pipelines carry it to the recording state (`pipeRole`, now compute pipelines too), but the
+injector does not yet copy the tonemap draw's input image. Findings since: in Cyberpunk the tonemap is
+not a separate draw at all as far as the trace shows (the backbuffer gets one full-screen draw that
+composites scene and UI layer; grading may live in the compute chain before it), so UE is the only
+target with a known tonemap draw. Plan for UE without descriptor tracking: remember the last
+render-resolution RGBA16F image written before the `ue-tonemap` draw (attachment or, with descriptor
+shadowing, storage image of the last post dispatch), copy it at the tonemap draw through the same
+split as the pre-UI snapshot into a 2-slot RGBA16F ring, and expose it as `FrameContext::hdrInput`
+(scene-linear, render resolution, valid flag); effects that want linear light use it and fall back to
+`ctx.color` (display-referred) when the flag is off. Unverified: whether UE's post compute (DoF,
+motion blur) writes a new image after the last graphics write, which would make that image the wrong
+one; descriptor shadowing for vkd3d heaps is the robust route. What is missing is (a) finding the input image (descriptor tracking: the injector does not
 shadow descriptor sets / vkd3d heaps today) and (b) a second snapshot ring in an HDR format plus a
 `FrameContext` input for effects (SSGI, bloom) that want linear colour. Source has no HDR scene in
 its SDR path (the backbuffer is 8-bit before the post composite), so it gains nothing; UE and RED
 are the targets.
 
-## G-buffer material capture for SSR / AO / GI (layouts + plan; providers not implemented)
+## G-buffer material capture for SSR / AO / GI (`normals` / `material` providers)
 
 Goal (user, 2026-12-14): feed `refrakt_ssr` (and AO / GI) the game's own normals and material instead
-of depth-derived normals and the roughness / reflectivity heuristic, through the planned `normals` /
-`material` providers (docs/ssr.md: material R = roughness, G = reflectivity, A > 0.5 = valid).
+of depth-derived normals and the roughness / reflectivity heuristic. Contract: docs/contracts.md
+"G-buffer providers".
 
-What exists: the injector already finds the G-buffer pass (the pass on the main depth with the most
-colour attachments and draws, `gbufFrame`) and the recorder copies its attachments
-(`refrakt inject --record-gbuffer`, raw `f<frame>.gbuf<i>.raw`). What does not exist yet: a per-frame
-copy into provider images, decode, `FrameContext` slots and the SSR / AO consumers' switch.
-
-| engine | normals | roughness | reflectivity (specular / metallic) | base colour | status |
+| engine | normals | roughness | F0 / reflectivity | base colour | status |
 |---|---|---|---|---|---|
-| Source (GMod, TF2) | none: forward renderer, no G-buffer; depth-derived only | none | none (`$envmap` / `$phongexponent` masks live in material textures, not in any render target) | none | documented; do not force it. Engine depth + engine camera already used |
-| UE4/5 (Palworld) | GBufferA (att1, A2B10G10R10, `N*0.5+0.5`, **world space**) | GBufferB.b (att2, RGBA8) | GBufferB metallic + specular (UE: F0 = lerp(0.08 * specular, base colour, metallic)) | GBufferC.rgb (att3, RGBA8) | layout **verified** from recorder data (docs/motion-results.md, 35 frames, decode sheet); live provider not implemented |
-| REDengine 4 (Cyberpunk) | unknown | unknown | unknown | unknown | needs the capture (`gbuf_ingest.py` raw mode on a `--record-gbuffer` session) |
+| Source (GMod, TF2) | none: forward renderer | none | none | none | no providers (depth-derived only) |
+| UE4/5 (Palworld) | GBufferA (A2B10G10R10, world space) | GBufferB.b | F0 = lerp(0.08 specular, base, metallic) | GBufferC.rgb | provider **verified live** (rotation fit 5.6-6.4 deg mean over 750-1900 inliers; grass and sky leave fewer planar samples) |
+| REDengine 4 (Cyberpunk) | att 1 (A2B10G10R10, world space) | att 2.g | F0 = lerp(0.04, base, metalness att 2.r) | att 0.rgb | provider **verified live** (sheet below) |
 
-UE caveats: GBufferB.a holds the shading model id (skip unlit / hair / eye); the G-buffer is at render
-resolution (1440x812 here) and must be upscaled to the output like depth; Palworld writes velocity
-into att4, so the attachment order is game / UE-config specific: identify by format and content
-(normals decode to unit length, B/C are RGBA8), not by index only.
+How it works (`injector.cpp` "G-buffer providers", shaders `layer/shaders/gbuf_*.comp`):
 
-Plan (follow-up agent):
-1. Contract: `FrameContext::normals` (RGBA16F view-space normal + valid alpha) and `material`
-   (RGBA8: R roughness, G reflectivity, B metallic, A valid) with an `enum Source {DepthDerived,
-   Engine}`; documented in docs/contracts.md before code.
-2. Injector: at the end of the G-buffer pass, copy the chosen attachments into per-frame ring
-   images (as the depth copy does), only when an effect wants them.
-3. Decode compute pass per engine profile: UE: normals = decode(GBufferA) rotated into view space,
-   roughness / reflectivity from GBufferB. The view rotation is not known in UE (no engine camera):
-   fit it per frame from world normals vs depth-derived view normals on planar pixels (3x3 Kabsch /
-   least squares, ~1k samples, smoothed over frames), which also validates the attachment choice
-   (residual angle; motion-results measured 18.5 deg mean between the two).
-4. Consumers: `ssr_prep` already reads the material when A > 0.5; AO / GI take the normals.
-5. Verify on Palworld with the SSR debug views (4 roughness, 5 normals) against the heuristic.
+1. The recorder's colour-target path finds the G-buffer pass (the pass on the main depth with the
+   most attachments and draws) and copies its attachments at the end of the pass into `ColTarget`
+   images, every frame while the providers are on (`REFRAKT_GBUFFER`: on by default for Unreal and
+   REDengine, `0` off, `1` forces the Unreal layout on another engine).
+2. Per chain frame (once per `frameIndex`), when the copies and the engine depth are at most 2
+   presents old: `gbuf_fit` samples a jittered 128x72 grid of planar pixels (inverse-depth second
+   difference < 0.4 %) and pairs the engine normal with the depth-derived view normal (assumed
+   vertical FOV `REFRAKT_GBUFFER_FOV`, 70); `gbuf_solve` (one workgroup) fits the rotation by
+   Kabsch / polar decomposition, refitted on inliers at 25 / 15 / 10 deg, needs >= 150 inliers,
+   accepts mirrors (handedness), and blends with the last frame (`REFRAKT_GBUFFER_ALPHA`, 0.75);
+   `gbuf_decode` writes the provider images (normals only once a rotation was fitted).
+3. Consumers: `refrakt_ssr` (`gbuffer` param, default on; normals with A > 0.5, roughness + bias,
+   reflectivity, per-pixel F0 into the Fresnel term of `ssr_apply`) and `refrakt_gtao` (`gbuffer`
+   param, **default off**: engine normals in the main pass; in Palworld the fitted normals are a few
+   degrees off the depth surface and the horizon search then darkens flat ground, see the sheet). SSGI has no normals input (its normals are built in
+   place with uncertainty) and is unchanged. Without providers (post mode, other engines) everything
+   stays as before.
+
+The log line `G-buffer providers: <layout>, WxH, view rotation fitted (inliers N of M, mean x deg)`
+plus `G-buffer fit samples: used / sky / not planar / ...` every 10 s tells whether it works.
+
+Verified live (2026-12-14, before/after sheets from the layer's debug dumps, same frame position):
+`~/Pictures/refrakt-qa/engine-profiles/cp2077_red_gbuffer_ssr_sheet.png` and
+`palworld_ue5_gbuffer_ssr_sheet.png`. With the G-buffer, roughness follows the materials (Cyberpunk:
+wet pavement smooth, asphalt rough; Palworld: stone ruins vs grass) instead of the heuristic's edge
+pattern, normals match the depth-derived ones in orientation but carry the normal-map detail, and
+the reflection-only view reflects on the materials the engine marks smooth. Both games ran with
+`REFRAKT_PREUI=0` (Cyberpunk: no lock, see above) or the UE pre-UI grab.
+
+Limits: the fitted rotation uses the assumed FOV and refrakt's depth scale, so it is the best rigid
+match, not the engine camera (mean residual 1.4-2.9 deg in Cyberpunk, 6 deg in Palworld). The
+reflectivity weight comes from roughness alone, so rough-ish walls (0.4-0.5) count as reflective;
+the per-pixel F0 (0.04 dielectric) keeps their reflection weak. Seen on the Palworld sheet and not
+caused by this change: with the scene at render resolution (1440x812 of 1920x1080) `refrakt_ssr`'s
+debug views and reflections cover only the top-left 75 % (both with and without the G-buffer): the
+depth provider's render-resolution image is indexed like the output (open item).
 
 ## Jitter injection: design (not implemented beyond Source)
 

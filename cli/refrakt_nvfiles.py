@@ -389,11 +389,35 @@ def driver_dirs() -> list[dict]:
     return out
 
 
+def downloads_dir() -> Path:
+    """The XDG download folder (XDG_DOWNLOAD_DIR in ~/.config/user-dirs.dirs), else ~/Downloads."""
+    home = Path.home()
+    cfg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "user-dirs.dirs"
+    try:
+        for line in cfg.read_text().splitlines():
+            if line.startswith("XDG_DOWNLOAD_DIR="):
+                v = line.split("=", 1)[1].strip().strip('"').replace("$HOME", str(home))
+                if v and os.path.isabs(v) and os.path.realpath(v) != os.path.realpath(home):
+                    return Path(v)
+    except OSError:
+        pass
+    return home / "Downloads"
+
+
+# Loose DLLs people download (e.g. ~/Downloads/streamline/nvngx_dlssnr.dll): the folder itself
+# and one level of subfolders, not the whole tree.
+DOWNLOADS_DEPTH = 1
+
+
 def user_dirs() -> list[dict]:
     out = []
     for name, d in (("your inbox folder", inbox_dir()), ("your Frame Warp files folder", framewarp_files_dir())):
         if d.is_dir():
             out.append({"name": name, "source": "user", "steam_appid": None, "dir": str(d)})
+    dl = downloads_dir()
+    if dl.is_dir():
+        out.append({"name": "your Downloads folder", "source": "user", "steam_appid": None, "dir": str(dl),
+                    "max_depth": DOWNLOADS_DEPTH})
     return out
 
 
@@ -412,11 +436,12 @@ def all_locations() -> list[dict]:
     return out
 
 
-def _walk(top: str, cap: int = WALK_CAP):
-    """(dir, file name) of NVIDIA runtime / Streamline DLLs under top. Never follows symlinked dirs."""
-    stack, n = [top], 0
+def _walk(top: str, cap: int = WALK_CAP, max_depth: int | None = None):
+    """(dir, file name) of NVIDIA runtime / Streamline DLLs under top. Never follows symlinked dirs.
+    max_depth: subfolder levels to enter (0 = top only, None = all)."""
+    stack, n = [(top, 0)], 0
     while stack:
-        d = stack.pop()
+        d, depth = stack.pop()
         try:
             it = os.scandir(d)
         except OSError:
@@ -428,8 +453,8 @@ def _walk(top: str, cap: int = WALK_CAP):
                     return
                 try:
                     if e.is_dir(follow_symlinks=False):
-                        if e.name.lower() not in SKIP_DIRS:
-                            stack.append(e.path)
+                        if e.name.lower() not in SKIP_DIRS and (max_depth is None or depth < max_depth):
+                            stack.append((e.path, depth + 1))
                         continue
                     if not e.is_file(follow_symlinks=False):  # symlinks: the target is found itself
                         continue
@@ -444,7 +469,7 @@ def scan_locations(locs: list[dict]) -> list[dict]:
     """Every copy found: {component, file, path, dir, version, tuple, size, game, source, steam_appid}."""
     found = []
     for loc in locs:
-        for d, name in _walk(loc["dir"]):
+        for d, name in _walk(loc["dir"], max_depth=loc.get("max_depth")):
             low = name.lower()
             comp = FILE_TO_COMPONENT.get(low, STREAMLINE)
             p = os.path.join(d, name)

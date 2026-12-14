@@ -67,6 +67,9 @@
 #include "depth_probe.h"
 #include "depth_calib.h"
 #include "engine_motion.h"
+#include "gbuf_decode.h"
+#include "gbuf_fit.h"
+#include "gbuf_solve.h"
 #include "depth_resolve_ms.h"
 #include "depth_resolve_ss.h"
 
@@ -100,6 +103,9 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 constexpr uint32_t kSlots = 4;
+// REDengine 4 G-buffer attachment indices of the geometry pass (Cyberpunk 2077 2.x, docs/engine-profiles.md
+// "REDengine G-buffer"): att 0 base colour, att 1 world normal, att 2 metal/rough/class/emissive
+constexpr int kRedNormalAtt = 1, kRedMaterialAtt = 2, kRedBaseAtt = 0;
 constexpr uint32_t kGridW = 64, kGridH = 36, kGridN = kGridW * kGridH;
 constexpr uint64_t kRetireAfter = 240;  // presents before a retired target is destroyed
 
@@ -286,6 +292,8 @@ struct CbState {
   int8_t pipeCmp = -2, dynCmp = -1;      // depth compare op: bound pipeline's static one, dynamic state
   eng::Role pipeRole = eng::Role::None;  // engine profile roles of the bound graphics pipeline
   uint64_t pipeVs = 0, pipeFs = 0;       // its shader hashes (trace)
+  eng::Role cpipeRole = eng::Role::None; // roles of the bound compute pipeline (compute post passes: REDengine)
+  uint64_t pipeCs = 0;                   // its shader hash (trace)
   eng::BoundaryState bnd;                // scene / post / UI boundary search since the last scene draw
   uint64_t bndEpoch = 0;                 // Dev::frameEpoch the bnd state belongs to
   VkImage trCol = VK_NULL_HANDLE;        // first colour attachment of the open pass (trace)
@@ -331,6 +339,8 @@ struct CbState {
     dynCmp = -1;
     pipeRole = eng::Role::None;
     pipeVs = pipeFs = 0;
+    cpipeRole = eng::Role::None;
+    pipeCs = 0;
     bnd = {};
     trCol = VK_NULL_HANDLE;
     preSceneCol = VK_NULL_HANDLE;
@@ -488,7 +498,7 @@ struct Dev {
 // pre-UI grab: static depth test of graphics pipelines (+ the dynamic state above)
 // + engine profiles: shader modules (recognition, dumps, replacement)
 #define PRE_FUNCS(X) X(CreateGraphicsPipelines) X(DestroyPipeline) X(CmdBindPipeline) X(CreateShaderModule) \
-  X(DestroyShaderModule)
+  X(DestroyShaderModule) X(CreateComputePipelines) X(CmdDispatch) X(CmdDispatchIndirect) X(CmdDispatchBase)
 #define INJ_FUNCS(X)                                                                         \
   X(CreateImage) X(DestroyImage) X(CreateImageView) X(DestroyImageView) X(CreateFramebuffer) \
   X(DestroyFramebuffer) X(CreateRenderPass) X(CreateRenderPass2) X(CreateRenderPass2KHR)     \
@@ -522,9 +532,9 @@ struct Dev {
     int8_t depth = -2;  // static depth test: 1/0, -1 dynamic, -2 unknown
     int8_t cmp = -2;    // static depth compare op (VkCompareOp), -1 dynamic, -2 unknown
     eng::Role role = eng::Role::None;
-    uint64_t vs = 0, fs = 0;
+    uint64_t vs = 0, fs = 0, cs = 0;
   };
-  std::unordered_map<VkPipeline, PipeInfo> pipes;     // under pipeM
+  std::unordered_map<VkPipeline, PipeInfo> pipes;     // under pipeM (graphics and compute)
   // engine profile (engine_profile.h, docs/engine-profiles.md)
   eng::Engine engine = eng::Engine::Unknown;
   std::vector<eng::ShaderRule> rules;
@@ -680,6 +690,26 @@ struct Dev {
   uint32_t gbufPassDraws = 0;
   int gbufPendingCount = 0;
   std::unordered_map<VkImage, uint32_t> colCopiesNow;  // this present's copies per copy image
+  // G-buffer providers ("normals" / "material"; REFRAKT_GBUFFER=0|1, default on for engines with a known layout)
+  int gbufLayout = -1;          // 0 Unreal, 1 REDengine, -1 off
+  float gbufFov = 70.f;         // assumed vertical FOV of the depth-normal camera (REFRAKT_GBUFFER_FOV)
+  float gbufAlpha = 0.75f;      // weight of this frame's rotation fit (REFRAKT_GBUFFER_ALPHA)
+  int redNormalAtt = -1, redMaterialAtt = -1, redBaseAtt = -1;  // REDengine attachment indices
+  uint64_t gbufCopiedAt = 0;    // under pm: present of the last G-buffer copy
+  struct GbufDec {
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    VkPipeline fit = VK_NULL_HANDLE, solve = VK_NULL_HANDLE, decode = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 8> sets{};
+    uint32_t setIdx = 0;
+    Buffer samples, state;
+    Owned normals, material, base;
+    VkExtent2D ext{};
+    bool failed = false, valid = false, announced = false;
+    uint64_t lastFrame = 0;
+    Clock::time_point lastLog{};
+  } gbd;  // under pm
 
   // present side (pm)
   std::mutex pm;
@@ -1253,7 +1283,7 @@ void recordColorCopy(Dev* d, VkCommandBuffer cb, CbState* st, const ColChosen& c
   b[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
   b[0].newLayout = from;
   b[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-  b[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+  b[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT;  // recorder / G-buffer providers
   b[1].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
   b[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
   v.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
@@ -1954,10 +1984,27 @@ void beginRendering(Dev* d, VkCommandBuffer cb, const VkRenderingInfo* ri) {
   p.cleared = p.depth && cleared && !(ri->flags & VK_RENDERING_RESUMING_BIT);
   p.noExtend = p.depth && noLoad && !(ri->flags & VK_RENDERING_RESUMING_BIT);
   beginPass(s, p);
-  if (d->traceOn.load(std::memory_order_relaxed))
-    traceLine(d, "B dyn cb=%p col=%p n=%u depth=%p clear=%d flags=%x area=%ux%u\n", (void*)cb, (void*)s->trCol,
+  if (d->traceOn.load(std::memory_order_relaxed)) {
+    // every colour attachment: image:WxH:format (G-buffer layouts)
+    std::string atts;
+    {
+      std::shared_lock lk(d->m);
+      for (uint32_t i = 0; ri->pColorAttachments && i < ri->colorAttachmentCount; ++i) {
+        char b[96];
+        VkImage im = VK_NULL_HANDLE;
+        ImgInfo ii{};
+        if (auto tv = d->trViews.find(ri->pColorAttachments[i].imageView); tv != d->trViews.end()) {
+          im = tv->second;
+          if (auto ti = d->trImages.find(im); ti != d->trImages.end()) ii = ti->second;
+        }
+        std::snprintf(b, sizeof b, " a%u=%p:%ux%u:%d", i, (void*)im, ii.extent.width, ii.extent.height, int(ii.format));
+        atts += b;
+      }
+    }
+    traceLine(d, "B dyn cb=%p col=%p n=%u depth=%p clear=%d flags=%x area=%ux%u%s\n", (void*)cb, (void*)s->trCol,
               ri->colorAttachmentCount, (void*)p.depth, int(p.cleared), unsigned(ri->flags), ri->renderArea.extent.width,
-              ri->renderArea.extent.height);
+              ri->renderArea.extent.height, atts.c_str());
+  }
 }
 
 // Depth (and chosen colour targets) must survive the pass: STORE_OP_DONT_CARE -> STORE.
@@ -3028,6 +3075,40 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice device, VkPipeli
   }
   return r;
 }
+// Compute pipelines: the compute shader's hash and roles (engines that tonemap / composite in
+// compute, REDengine; trace lines for dispatches). Replacement is not applied to compute.
+VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t n,
+                                                      const VkComputePipelineCreateInfo* ci,
+                                                      const VkAllocationCallbacks* alloc, VkPipeline* out) {
+  Dev* d = dev(device);
+  const VkResult r = d->CreateComputePipelines(device, cache, n, ci, alloc, out);
+  if (r >= 0 && out) {
+    thread_local std::vector<Dev::PipeInfo> v;
+    v.assign(n, Dev::PipeInfo{});
+    for (uint32_t i = 0; i < n; ++i) {
+      if (!out[i]) continue;
+      const VkPipelineShaderStageCreateInfo& st = ci[i].stage;
+      Dev::ModInfo m;
+      if (st.module) {
+        std::shared_lock lk(d->pipeM);
+        if (auto it = d->modules.find(st.module); it != d->modules.end()) m = it->second;
+      } else {
+        for (auto* x = static_cast<const VkBaseInStructure*>(st.pNext); x; x = x->pNext)
+          if (x->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
+            auto* mc = reinterpret_cast<const VkShaderModuleCreateInfo*>(x);
+            m = shaderSeen(d, mc->pCode, mc->codeSize);
+          }
+      }
+      v[i].role = m.role;
+      v[i].cs = m.hash;
+    }
+    std::unique_lock lk(d->pipeM);
+    for (uint32_t i = 0; i < n; ++i)
+      if (out[i]) d->pipes[out[i]] = v[i];
+  }
+  return r;
+}
+
 VKAPI_ATTR void VKAPI_CALL DestroyPipeline(VkDevice device, VkPipeline p, const VkAllocationCallbacks* alloc) {
   Dev* d = dev(device);
   if (p) {
@@ -3038,6 +3119,13 @@ VKAPI_ATTR void VKAPI_CALL DestroyPipeline(VkDevice device, VkPipeline p, const 
 }
 VKAPI_ATTR void VKAPI_CALL CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
   Dev* d = dev(cb);
+  if (bp == VK_PIPELINE_BIND_POINT_COMPUTE)
+    if (CbState* s = cbState(d, cb)) {
+      std::shared_lock lk(d->pipeM);
+      auto it = d->pipes.find(p);
+      s->cpipeRole = it == d->pipes.end() ? eng::Role::None : it->second.role;
+      s->pipeCs = it == d->pipes.end() ? 0 : it->second.cs;
+    }
   if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS)
     if (CbState* s = cbState(d, cb)) {
       std::shared_lock lk(d->pipeM);
@@ -3174,7 +3262,9 @@ void traceDraw(Dev* d, VkCommandBuffer cb, CbState* s, PreDraw c, int dt, uint32
             (unsigned long long)s->pipeVs, (unsigned long long)s->pipeFs, eng::roleNames(s->pipeRole).c_str());
 }
 
-inline void preDraw(Dev* d, VkCommandBuffer cb, CbState* s, uint32_t n) {
+// The boundary state of this cb belongs to the current frame (a new frame started after this cb began:
+// present blit / present): continue that frame's state.
+inline void preSync(Dev* d, CbState* s) {
   if (const uint64_t fe = d->frameEpoch.load(std::memory_order_relaxed); s->bndEpoch != fe) {
     // a new frame started after this cb began (present blit / present): continue that frame's state
     s->bndEpoch = fe;
@@ -3186,6 +3276,10 @@ inline void preDraw(Dev* d, VkCommandBuffer cb, CbState* s, uint32_t n) {
       s->preSceneCol = VK_NULL_HANDLE;
     }
   }
+}
+
+inline void preDraw(Dev* d, VkCommandBuffer cb, CbState* s, uint32_t n) {
+  preSync(d, s);
   const VkImage main = d->mainDepth.load(std::memory_order_relaxed);
   const int dt = effDepthTest(s);
   PreDraw c = classifyPreDraw(s->inPass, main && s->cur.depth == main, dt, s->preHasDepth, s->preCol != nullptr);
@@ -3262,6 +3356,39 @@ inline void countDraw(Dev* d, VkCommandBuffer cb, uint32_t n) {
     if (d->jitOn) jitDraw(d, cb, s);
     if (d->preOn) preDraw(d, cb, s, n);
   }
+}
+
+// Compute dispatches: trace lines, and a compute pass with the ScenePost role (an engine that
+// tonemaps / composites the scene in compute) re-arms the boundary search like a post draw.
+inline void dispatchSeen(Dev* d, VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
+  CbState* s = cbState(d, cb);
+  if (!s) return;
+  if (d->traceOn.load(std::memory_order_relaxed))
+    traceLine(d, "C cb=%p cs=%016llx g=%ux%ux%u role=%s\n", (void*)cb, (unsigned long long)s->pipeCs, x, y, z,
+              eng::roleNames(s->cpipeRole).c_str());
+  if (!eng::has(s->cpipeRole, eng::Role::ScenePost)) return;
+  preSync(d, s);
+  s->bnd.post();
+  d->postDrawsN.fetch_add(1, std::memory_order_relaxed);
+  d->bndCarry.store(s->bnd.pack(), std::memory_order_relaxed);
+  d->sceneColCarry.store(s->preSceneCol, std::memory_order_relaxed);
+  d->bndSerial.store(s->bndEpoch, std::memory_order_relaxed);
+}
+VKAPI_ATTR void VKAPI_CALL CmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
+  Dev* d = dev(cb);
+  dispatchSeen(d, cb, x, y, z);
+  d->CmdDispatch(cb, x, y, z);
+}
+VKAPI_ATTR void VKAPI_CALL CmdDispatchBase(VkCommandBuffer cb, uint32_t bx, uint32_t by, uint32_t bz, uint32_t x,
+                                           uint32_t y, uint32_t z) {
+  Dev* d = dev(cb);
+  dispatchSeen(d, cb, x, y, z);
+  d->CmdDispatchBase(cb, bx, by, bz, x, y, z);
+}
+VKAPI_ATTR void VKAPI_CALL CmdDispatchIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o) {
+  Dev* d = dev(cb);
+  dispatchSeen(d, cb, 0, 0, 0);
+  d->CmdDispatchIndirect(cb, b, o);
 }
 
 #define DRAW_HOOK(name, count, params, args) \
@@ -3867,6 +3994,259 @@ void EngineDepthProvider::record(refrakt::FrameContext& ctx) {
 }
 
 
+
+// ---------------------------------------------------------------- "normals" / "material" providers (engine G-buffer)
+// docs/contracts.md "G-buffer providers", docs/engine-profiles.md. The G-buffer pass attachments are
+// copied at the end of the pass (the recorder's colour-target path, colPassEnded); here, once per
+// frame: gbuf_fit (planar sample pairs engine normal / depth normal) -> gbuf_solve (rotation
+// world -> view, Kabsch on inliers, temporal blend) -> gbuf_decode (normals, material, base colour).
+
+struct GbufPC {
+  uint32_t size[2];
+  float tanHalf[2];
+  uint32_t layoutId;
+  uint32_t frame;
+  float alpha;
+  uint32_t nSamples;
+};
+static_assert(sizeof(GbufPC) <= 128);
+constexpr uint32_t kGbufFitW = 128, kGbufFitH = 72, kGbufSamples = kGbufFitW * kGbufFitH;
+
+// Which copied attachments are normal / material / base colour for the engine (by format and order;
+// the attachment index alone is game / config specific). Returns false when the set is incomplete.
+bool gbufPick(Dev* d, ColTarget*& a, ColTarget*& b, ColTarget*& c) {
+  a = b = c = nullptr;
+  std::vector<ColTarget*> ts;
+  for (auto& t : d->colTargets)
+    if (t && t->gbufIndex >= 0 && t->view) ts.push_back(t.get());
+  std::sort(ts.begin(), ts.end(), [](ColTarget* x, ColTarget* y) { return x->gbufIndex < y->gbufIndex; });
+  auto rgba8 = [](VkFormat f) {
+    return f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_R8G8B8A8_SRGB ||
+           f == VK_FORMAT_B8G8R8A8_SRGB;
+  };
+  if (d->gbufLayout == 0) {  // Unreal: GBufferA = A2B10G10R10, then GBufferB, GBufferC (8-bit RGBA)
+    for (ColTarget* t : ts) {
+      if (!a) {
+        if (t->format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || t->format == VK_FORMAT_A2R10G10B10_UNORM_PACK32) a = t;
+      } else if (!b && rgba8(t->format)) {
+        b = t;
+      } else if (b && !c && rgba8(t->format)) {
+        c = t;
+      }
+    }
+  } else if (d->gbufLayout == 1) {  // REDengine: docs/engine-profiles.md "REDengine G-buffer"
+    for (ColTarget* t : ts) {
+      if (t->gbufIndex == d->redNormalAtt) a = t;
+      if (t->gbufIndex == d->redMaterialAtt) b = t;
+      if (t->gbufIndex == d->redBaseAtt) c = t;
+    }
+  }
+  return a && b && c && a->extent.width == b->extent.width && a->extent.width == c->extent.width &&
+         a->extent.height == b->extent.height && a->extent.height == c->extent.height;
+}
+
+bool gbufSetup(Dev* d, VkExtent2D ext, VkCommandBuffer cmd) {
+  Dev::GbufDec& g = d->gbd;
+  const auto& v = d->vk();
+  if (g.failed) return false;
+  if (!g.decode) {
+    const auto CIS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+               SI = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    const VkDescriptorType types[9] = {CIS, CIS, CIS, CIS, SB, SB, SI, SI, SI};
+    VkDescriptorSetLayoutBinding bd[9];
+    for (uint32_t i = 0; i < 9; ++i) bd[i] = {i, types[i], 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    ci.bindingCount = 9;
+    ci.pBindings = bd;
+    VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(GbufPC)};
+    VkPipelineLayoutCreateInfo pci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pci.setLayoutCount = 1;
+    pci.pSetLayouts = &g.dsl;
+    pci.pushConstantRangeCount = 1;
+    pci.pPushConstantRanges = &pr;
+    const uint32_t n = uint32_t(g.sets.size());
+    VkDescriptorPoolSize ps[3] = {{CIS, 4 * n}, {SB, 2 * n}, {SI, 3 * n}};
+    VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpi.maxSets = n;
+    dpi.poolSizeCount = 3;
+    dpi.pPoolSizes = ps;
+    bool ok = v.CreateDescriptorSetLayout(d->device, &ci, nullptr, &g.dsl) == VK_SUCCESS &&
+              v.CreatePipelineLayout(d->device, &pci, nullptr, &g.pl) == VK_SUCCESS &&
+              v.CreateDescriptorPool(d->device, &dpi, nullptr, &g.pool) == VK_SUCCESS;
+    if (ok) {
+      std::array<VkDescriptorSetLayout, 8> l;
+      l.fill(g.dsl);
+      VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+      dai.descriptorPool = g.pool;
+      dai.descriptorSetCount = n;
+      dai.pSetLayouts = l.data();
+      ok = v.AllocateDescriptorSets(d->device, &dai, g.sets.data()) == VK_SUCCESS;
+    }
+    ok = ok && makeBuffer(d, g.samples, VkDeviceSize(kGbufSamples) * 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) &&
+         makeBuffer(d, g.state, 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    if (ok) {
+      std::memset(g.state.map, 0, 64);
+      g.fit = makePipe(d, gbuf_fit, g.pl);
+      g.solve = makePipe(d, gbuf_solve, g.pl);
+      g.decode = makePipe(d, gbuf_decode, g.pl);
+    }
+    if (!g.fit || !g.solve || !g.decode) {
+      refrakt::log(Level::Warn, "G-buffer providers: pipeline setup failed; depth-derived normals stay in use");
+      g.failed = true;
+      return false;
+    }
+  }
+  if (!g.normals.image || g.ext.width != ext.width || g.ext.height != ext.height) {
+    if (g.normals.image) {
+      v.DeviceWaitIdle(d->device);  // resize only
+      freeImage(d, g.normals);
+      freeImage(d, g.material);
+      freeImage(d, g.base);
+    }
+    const VkImageUsageFlags u = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (!makeImage(d, g.normals, VK_FORMAT_R16G16B16A16_SFLOAT, ext, 1, u, VK_IMAGE_ASPECT_COLOR_BIT) ||
+        !makeImage(d, g.material, VK_FORMAT_R8G8B8A8_UNORM, ext, 1, u, VK_IMAGE_ASPECT_COLOR_BIT) ||
+        !makeImage(d, g.base, VK_FORMAT_R8G8B8A8_UNORM, ext, 1, u, VK_IMAGE_ASPECT_COLOR_BIT)) {
+      freeImage(d, g.normals);
+      freeImage(d, g.material);
+      freeImage(d, g.base);
+      refrakt::log(Level::Warn, "G-buffer providers: images failed; depth-derived normals stay in use");
+      g.failed = true;
+      return false;
+    }
+    g.ext = ext;
+    for (VkImage im : {g.normals.image, g.material.image, g.base.image})
+      imgBarrier(v, cmd, im, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0,
+                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+  }
+  return true;
+}
+
+// Runs the decode once per frame (both providers call it). True when this frame's outputs are valid.
+bool gbufRun(Dev* d, refrakt::FrameContext& ctx) {
+  Dev::GbufDec& g = d->gbd;
+  std::lock_guard lk(d->pm);
+  if (g.lastFrame == ctx.frameIndex + 1) return g.valid;
+  g.lastFrame = ctx.frameIndex + 1;
+  g.valid = false;
+  ColTarget *a, *b, *c;
+  // fresh G-buffer copies (this or the last few presents) and fresh engine depth
+  if (d->gbufLayout < 0 || !d->target || !d->target->resolved || d->presents - d->lastResolvePresent > 2 ||
+      d->presents - d->gbufCopiedAt > 2 || !gbufPick(d, a, b, c))
+    return false;
+  const VkExtent2D ext = a->extent;
+  if (!gbufSetup(d, ext, ctx.cmd)) return false;
+  const auto& v = d->vk();
+  VkDescriptorSet set = g.sets[g.setIdx++ % g.sets.size()];
+  VkDescriptorImageInfo ii[4] = {{d->sampler, d->target->inv.view, VK_IMAGE_LAYOUT_GENERAL},
+                                 {d->sampler, a->view, VK_IMAGE_LAYOUT_GENERAL},
+                                 {d->sampler, b->view, VK_IMAGE_LAYOUT_GENERAL},
+                                 {d->sampler, c->view, VK_IMAGE_LAYOUT_GENERAL}};
+  VkDescriptorBufferInfo bi[2] = {{g.samples.buf, 0, VK_WHOLE_SIZE}, {g.state.buf, 0, VK_WHOLE_SIZE}};
+  VkDescriptorImageInfo oi[3] = {{VK_NULL_HANDLE, g.normals.view, VK_IMAGE_LAYOUT_GENERAL},
+                                 {VK_NULL_HANDLE, g.material.view, VK_IMAGE_LAYOUT_GENERAL},
+                                 {VK_NULL_HANDLE, g.base.view, VK_IMAGE_LAYOUT_GENERAL}};
+  VkWriteDescriptorSet w[9];
+  for (uint32_t i = 0; i < 9; ++i) {
+    w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w[i].dstSet = set;
+    w[i].dstBinding = i;
+    w[i].descriptorCount = 1;
+    if (i < 4) {
+      w[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+      w[i].pImageInfo = &ii[i];
+    } else if (i < 6) {
+      w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      w[i].pBufferInfo = &bi[i - 4];
+    } else {
+      w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+      w[i].pImageInfo = &oi[i - 6];
+    }
+  }
+  v.UpdateDescriptorSets(d->device, 9, w, 0, nullptr);
+  GbufPC pc{};
+  pc.size[0] = ext.width;
+  pc.size[1] = ext.height;
+  const float ty = std::tan(d->gbufFov * 0.5f * 3.14159265f / 180.f);
+  pc.tanHalf[0] = ty * float(ext.width) / float(std::max(ext.height, 1u));
+  pc.tanHalf[1] = ty;
+  pc.layoutId = uint32_t(d->gbufLayout);
+  pc.frame = uint32_t(ctx.frameIndex);
+  pc.alpha = d->gbufAlpha;
+  pc.nSamples = kGbufSamples;
+  VkCommandBuffer cmd = ctx.cmd;
+  // the copies were made in the game's command buffers (transfer); the depth by our resolve (compute)
+  memBarrier(v, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+             VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+  v.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.pl, 0, 1, &set, 0, nullptr);
+  v.CmdPushConstants(cmd, g.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+  if (d->gbufLayout == 0 || d->gbufLayout == 1) {  // world-space normals: fit the view rotation
+    v.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.fit);
+    v.CmdDispatch(cmd, kGbufFitW / 8, kGbufFitH / 8, 1);
+    memBarrier(v, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    v.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.solve);
+    v.CmdDispatch(cmd, 1, 1, 1);
+    memBarrier(v, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+  }
+  v.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.decode);
+  v.CmdDispatch(cmd, (ext.width + 7) / 8, (ext.height + 7) / 8, 1);
+  memBarrier(v, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+  // the rotation state lives in host-visible memory: log it now and then (a frame or two old)
+  const auto now = Clock::now();
+  if (now - g.lastLog > std::chrono::seconds(g.announced ? 10 : 2)) {
+    g.lastLog = now;
+    invalidate(d, g.state);
+    invalidate(d, g.samples);
+    uint32_t why[6] = {};  // fit samples: used, sky, not planar, degenerate, no engine normal, other
+    for (uint32_t i = 0; i < kGbufSamples; ++i) {
+      const float* fs = static_cast<const float*>(g.samples.map) + i * 8;
+      why[fs[3] > 0.f ? 0 : std::min(5, std::max(1, int(fs[7] + 0.5f)))]++;
+    }
+    refrakt::log(Level::Info, "G-buffer fit samples: used %u, sky %u, not planar %u, degenerate %u, no normal %u",
+                 why[0], why[1], why[2], why[3], why[4]);
+    const float* s = static_cast<const float*>(g.state.map);
+    refrakt::log(Level::Info,
+                 "G-buffer providers: %s layout, %ux%u, view rotation %s (inliers %.0f of %.0f samples, mean %.1f deg)"
+                 " R rows (%.2f %.2f %.2f) (%.2f %.2f %.2f) (%.2f %.2f %.2f)",
+                 d->gbufLayout == 0 ? "Unreal" : "REDengine", ext.width, ext.height, s[12] > 0.5f ? "fitted" : "not yet",
+                 s[13], s[15], s[14], s[0], s[1], s[2], s[4], s[5], s[6], s[8], s[9], s[10]);
+    g.announced = true;
+  }
+  g.valid = true;
+  return true;
+}
+
+class EngineGbufProvider final : public refrakt::Provider {
+ public:
+  explicit EngineGbufProvider(bool normals) : normals_(normals) {}
+  std::string_view name() const override { return normals_ ? "normals" : "material"; }
+  bool init(refrakt::FrameContext&) override { return true; }
+  void record(refrakt::FrameContext& ctx) override {
+    Dev* d = ctx.device ? devByHandle(ctx.device) : nullptr;
+    ok_ = d && d->gbufLayout >= 0 && gbufRun(d, ctx);
+    if (!ok_) return;
+    const Dev::GbufDec& g = d->gbd;
+    out_ = normals_ ? refrakt::ImageRef{g.normals.image, g.normals.view, VK_FORMAT_R16G16B16A16_SFLOAT, g.ext,
+                                        VK_IMAGE_LAYOUT_GENERAL}
+                    : refrakt::ImageRef{g.material.image, g.material.view, VK_FORMAT_R8G8B8A8_UNORM, g.ext,
+                                        VK_IMAGE_LAYOUT_GENERAL};
+    out2_ = refrakt::ImageRef{g.base.image, g.base.view, VK_FORMAT_R8G8B8A8_UNORM, g.ext, VK_IMAGE_LAYOUT_GENERAL};
+  }
+  const refrakt::ImageRef* output() const override { return ok_ ? &out_ : nullptr; }
+  // material: base colour (linear rgb, a = valid)
+  const refrakt::ImageRef* output2() const override { return ok_ && !normals_ ? &out2_ : nullptr; }
+  float scalar() const override { return ok_ ? 2.f : 0.f; }  // 2 = engine G-buffer (contracts.md)
+
+ private:
+  bool normals_;
+  bool ok_ = false;
+  refrakt::ImageRef out_{}, out2_{};
+};
+
 // ---------------------------------------------------------------- "motion" provider override (engine-reproject)
 
 struct EngineMotionPC {
@@ -4298,7 +4678,8 @@ void updateColTargets(Dev* d, const SwapInfo& sc, std::unordered_map<VkImage, Mv
       t->format = w.ii.format;
       t->extent = {w.ii.extent.width, w.ii.extent.height};
       Owned o;
-      if (!makeImage(d, o, t->format, t->extent, 1, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+      if (!makeImage(d, o, t->format, t->extent, 1,
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                      VK_IMAGE_ASPECT_COLOR_BIT)) {
         freeImage(d, o);
         colFail(d, "cannot create a target copy image");
@@ -4434,6 +4815,9 @@ const VkPresentInfoKHR* present(Dev* d, VkQueue queue, uint32_t family, const Vk
     } catch (...) {
       colFail(d, "exception while choosing targets");
     }
+    for (auto& t : d->colTargets)  // G-buffer providers: copies of this frame exist
+      if (t && t->gbufIndex >= 0)
+        if (auto it = d->colCopiesNow.find(t->copy); it != d->colCopiesNow.end() && it->second) d->gbufCopiedAt = d->presents;
   }
   if (!d->target) {
     d->gate.broken();
@@ -4939,7 +5323,9 @@ const VkPresentInfoKHR* present(Dev* d, VkQueue queue, uint32_t family, const Vk
 
 // Engine profile: engine from names (REFRAKT_ENGINE overrides), built-in + user rules,
 // shader dump / replacement dirs, the draw trace.
-void engineProfileInit(Dev* d) {
+// Which engine (process / app / engine names, REFRAKT_ENGINE): needed by the pre-UI profile and the
+// G-buffer providers (the latter also with REFRAKT_PREUI=0).
+void engineDetect(Dev* d) {
   std::string cmd0;
   if (FILE* f = std::fopen("/proc/self/cmdline", "rb")) {
     char buf[1024] = {};
@@ -4956,6 +5342,12 @@ void engineProfileInit(Dev* d) {
   d->engine = eng::detectEngine(h);
   const char* forced = std::getenv("REFRAKT_ENGINE");
   if (forced && *forced) d->engine = eng::engineFromName(forced);  // "none" -> Unknown
+}
+
+void engineProfileInit(Dev* d) {
+  engineDetect(d);
+  const char* forced = std::getenv("REFRAKT_ENGINE");
+  const InstanceData* inst = d->dd->inst;
   d->rules = eng::builtinRules();
   std::string rulesPath;
   if (const char* e = std::getenv("REFRAKT_ENGINE_RULES"); e && *e) rulesPath = e;
@@ -5034,6 +5426,7 @@ void onDeviceCreated(DeviceData* dd) {
   if (d->preOn) refrakt::log(Level::Info, "injector: pre-UI colour grab on (effects under the HUD; REFRAKT_PREUI=0 off)");
   d->preForceK = int(envNum("REFRAKT_PREUI_K", -1.0));
   if (d->preOn) engineProfileInit(d.get());
+  else engineDetect(d.get());
   d->camOn = camEnabled();
   d->zink = dd->inst && isZinkEngine(dd->inst->engineName.c_str());
   if (const char* e = std::getenv("REFRAKT_INJ_FLIP_Y"); e && (*e == '0' || *e == '1')) d->flipMode = *e - '0';
@@ -5064,6 +5457,30 @@ void onDeviceCreated(DeviceData* dd) {
     d->colOn = d->mvOn || d->gbufOn;
     d->mvTracker = MvTracker(size_t(std::clamp(envNum("REFRAKT_RECORD_MV_TOP", 3.0), 1.0, 8.0)));
   }
+  // G-buffer providers: Unreal (layout verified in Palworld); REDengine once its layout is known
+  // (docs/engine-profiles.md). They need the G-buffer copies of the recorder's colour-target path.
+  {
+    const char* e = std::getenv("REFRAKT_GBUFFER");
+    const bool forceOff = e && *e == '0', forceOn = e && *e == '1';
+    int lay = d->engine == eng::Engine::Unreal ? 0 : d->engine == eng::Engine::RedEngine ? 1 : -1;
+    if (lay == 1) {
+      d->redNormalAtt = int(envNum("REFRAKT_GBUFFER_RED_N", double(kRedNormalAtt)));
+      d->redMaterialAtt = int(envNum("REFRAKT_GBUFFER_RED_M", double(kRedMaterialAtt)));
+      d->redBaseAtt = int(envNum("REFRAKT_GBUFFER_RED_C", double(kRedBaseAtt)));
+      if (d->redNormalAtt < 0 && !forceOn) lay = -1;  // layout not identified yet
+    }
+    if (forceOff || (lay < 0 && !forceOn)) lay = -1;
+    if (forceOn && lay < 0) lay = 0;
+    d->gbufLayout = lay;
+    d->gbufFov = float(std::clamp(envNum("REFRAKT_GBUFFER_FOV", 70.0), 20.0, 140.0));
+    d->gbufAlpha = float(std::clamp(envNum("REFRAKT_GBUFFER_ALPHA", 0.75), 0.05, 1.0));
+    if (lay >= 0) {
+      d->gbufOn = true;
+      d->colOn = true;
+      refrakt::log(Level::Info, "injector: G-buffer providers on (%s layout; normals + material for SSR / AO / GI; "
+                   "REFRAKT_GBUFFER=0 off)", lay == 0 ? "Unreal" : "REDengine");
+    }
+  }
   if (const char* g = std::getenv("REFRAKT_INJ_DEBUG")) d->debug = std::strcmp(g, "0") != 0;
   if (const char* x = std::getenv("REFRAKT_INJ_COPY_EXTEND")) d->copyExtend = std::strcmp(x, "0") != 0;
   if (const char* h = std::getenv("REFRAKT_HYBRID_LOG")) d->hybridLog = std::strcmp(h, "0") != 0;
@@ -5093,6 +5510,9 @@ void onDeviceCreated(DeviceData* dd) {
       });
       refrakt::setEngineBacked("motion", true);
     }
+    // engine G-buffer normals / material (absent for engines without a known layout: output() null)
+    refrakt::registerProvider("normals", [] { return std::make_unique<EngineGbufProvider>(true); });
+    refrakt::registerProvider("material", [] { return std::make_unique<EngineGbufProvider>(false); });
   });
 }
 
@@ -5133,6 +5553,19 @@ void onDeviceDestroyed(DeviceData* dd) {
   for (auto& s : d->ring) {
     freeBuffer(d.get(), s->buf);
     if (s->fence) v.DestroyFence(d->device, s->fence, nullptr);
+  }
+  {
+    Dev::GbufDec& g = d->gbd;
+    freeImage(d.get(), g.normals);
+    freeImage(d.get(), g.material);
+    freeImage(d.get(), g.base);
+    freeBuffer(d.get(), g.samples);
+    freeBuffer(d.get(), g.state);
+    for (VkPipeline p : {g.fit, g.solve, g.decode})
+      if (p) v.DestroyPipeline(d->device, p, nullptr);
+    if (g.pl) v.DestroyPipelineLayout(d->device, g.pl, nullptr);
+    if (g.pool) v.DestroyDescriptorPool(d->device, g.pool, nullptr);
+    if (g.dsl) v.DestroyDescriptorSetLayout(d->device, g.dsl, nullptr);
   }
   for (auto& t : d->colTargets) freeColTarget(d.get(), *t);
   for (auto& [p, t] : d->colRetired) freeColTarget(d.get(), *t);

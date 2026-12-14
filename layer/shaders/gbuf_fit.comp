@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: MIT-0
+// G-buffer normals -> view space, step 1: sample pairs (engine normal, depth-derived view normal)
+// on planar pixels of a jittered 128x72 grid. gbuf_solve.comp fits the rotation between them
+// (engines that store world-space normals, Unreal: no camera is known in injector mode).
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "gbuf_common.glsl"
+
+layout(set = 0, binding = 0) uniform sampler2D tDepth;  // engine inverse depth (R16F, 1 = near, 0 = far / sky)
+layout(set = 0, binding = 1) uniform sampler2D tA;      // normal target
+layout(set = 0, binding = 4) buffer Samples { FitSample s[]; } samples;
+
+// depth may be resolved at another size than the G-buffer: same uv, nearest texel
+float invAt(ivec2 q)
+{
+    ivec2 ds = textureSize(tDepth, 0);
+    ivec2 t = ivec2((vec2(clamp(q, ivec2(0), ivec2(pc.size) - 1)) + 0.5) / vec2(pc.size) * vec2(ds));
+    return texelFetch(tDepth, clamp(t, ivec2(0), ds - 1), 0).r;
+}
+
+uint hash(uint x)
+{
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+    return x;
+}
+
+void main()
+{
+    uvec2 g = gl_GlobalInvocationID.xy;
+    if (g.x >= FIT_W || g.y >= FIT_H) return;
+    uint idx = g.y * FIT_W + g.x;
+    samples.s[idx].a = vec4(0.0);
+    samples.s[idx].b = vec4(0.0);
+    uint h = hash(idx * 9781u + pc.frame * 6271u);
+    vec2 cell = vec2(pc.size) / vec2(FIT_W, FIT_H);
+    vec2 jit = vec2(float(h & 1023u), float((h >> 10) & 1023u)) / 1024.0;
+    ivec2 p = ivec2((vec2(g) + jit) * cell);
+    p = clamp(p, ivec2(3), ivec2(pc.size) - 4);
+    vec2 inv = 1.0 / vec2(pc.size);
+
+    float c = invAt(p);
+    if (!(c > 1e-4 && c < 2.0)) { samples.s[idx].b.w = 1.0; return; }  // sky / invalid (b.w: reject reason, logged)
+    const int k = 2;
+    float l = invAt(p - ivec2(k, 0)), r = invAt(p + ivec2(k, 0));
+    float t = invAt(p - ivec2(0, k)), b = invAt(p + ivec2(0, k));
+    // inverse depth is linear across a plane: small relative second difference = planar
+    float curv = max(abs(l + r - 2.0 * c), abs(t + b - 2.0 * c)) / c;
+    if (curv > 0.004 || min(min(l, r), min(t, b)) <= 1e-4) { samples.s[idx].b.w = 2.0; return; }
+    vec3 C = gbufViewPos((vec2(p) + 0.5) * inv, c);
+    vec3 L = gbufViewPos((vec2(p - ivec2(k, 0)) + 0.5) * inv, l);
+    vec3 R = gbufViewPos((vec2(p + ivec2(k, 0)) + 0.5) * inv, r);
+    vec3 T = gbufViewPos((vec2(p - ivec2(0, k)) + 0.5) * inv, t);
+    vec3 B = gbufViewPos((vec2(p + ivec2(0, k)) + 0.5) * inv, b);
+    vec3 n = cross(R - L, B - T);
+    if (dot(n, n) < 1e-20) { samples.s[idx].b.w = 3.0; return; }
+    n = normalize(n);
+    if (dot(n, C) > 0.0) n = -n;
+
+    vec3 a = texelFetch(tA, p, 0).rgb * 2.0 - 1.0;
+    float la = length(a);
+    if (la < 0.5) { samples.s[idx].b.w = 4.0; return; }  // no normal written (unlit / cleared)
+    samples.s[idx].a = vec4(a / la, 1.0);
+    samples.s[idx].b = vec4(n, 0.0);
+}

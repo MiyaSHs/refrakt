@@ -273,8 +273,31 @@ void noteTarget(BoundaryState&, w, h, uiW, uiH);  // downscaled target seen (blo
   `REFRAKT_PREUI_BLIT_END=0|1`, `REFRAKT_PREUI_GOOD_MAX`, `REFRAKT_PREUI_MIN_K`, `REFRAKT_PREUI_MAX_K`,
   `REFRAKT_SHADER_DUMP`, `REFRAKT_SHADER_REPLACE`, `REFRAKT_ENGINE_TRACE(_AT|_FRAMES|_EVERY)` (`%p` in
   the trace path = process id).
-- Planned (not implemented): `normals` / `material` providers from the engine G-buffer
-  (docs/engine-profiles.md "G-buffer material capture"); the contract is to be added here first.
+- Compute pipelines carry roles too (`vkCreateComputePipelines`); a dispatch of a compute pipeline with
+  the `post` role re-arms the boundary like a post draw (engines that tonemap / composite in compute).
+  The engine trace logs dispatches as `C` lines.
+
+### G-buffer providers (`normals`, `material`; injector only)
+
+Registered process-wide by the injector; they return no image unless the engine has a known G-buffer
+layout and this frame's G-buffer was copied (`REFRAKT_GBUFFER=0` off, `=1` forces the Unreal layout).
+Effects ask for them as optional needs (`refrakt_ssr`: `"normals"/"material": "gbuffer"`) and must keep
+their depth-derived fallback: a null image, or texels with A = 0, mean "no engine data here".
+
+```cpp
+// "normals":  output()  RGBA16F at G-buffer (render) resolution, sample by uv:
+//             xyz = view-space unit normal * 0.5 + 0.5, view = x right, y up, z away from the camera
+//             (a normal facing the camera has z < 0; refrakt_ssr / GTAO's convention), A = 1 valid.
+// "material": output()  RGBA8: R perceptual roughness, G reflectivity weight 0..1 (fades out on rough
+//             surfaces), B F0 (luminance reflectance at normal incidence), A = 1 valid.
+//             output2() RGBA8: base colour (linear, as stored by the engine), A = 1 valid.
+// scalar():   0 none, 2 engine G-buffer (1 is reserved for a depth-derived provider).
+```
+
+- Unreal stores world-space normals; the view rotation is not known in injector mode, so it is fitted
+  every frame (planar pixels, engine normal vs depth-derived normal, Kabsch on inliers, blended with
+  the last frame: `REFRAKT_GBUFFER_ALPHA`, assumed vertical FOV `REFRAKT_GBUFFER_FOV`, default 70 like
+  `refrakt_ssr`'s camera).
 
 ### Camera jitter policy (`layer/src/jitter_logic.h`, injector; docs/injector.md "Camera jitter")
 

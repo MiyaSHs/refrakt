@@ -3344,7 +3344,8 @@
         "scene_cut"
       ],
       "optionalNeeds": {
-        "motion": "use_motion"
+        "motion": "use_motion",
+        "normals": "gbuffer"
       },
       "before": [
         "fog_depth",
@@ -3650,6 +3651,17 @@
           ]
         },
         {
+          "name": "gbuffer",
+          "type": "Bool",
+          "def": 0.0,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Use the game's normals",
+          "desc": "In Inject mode, use the game's own surface normals (G-buffer) instead of normals estimated from depth.",
+          "help": "Off by default: the fitted engine normals are a few degrees off the depth (assumed field of view), which darkens flat ground in Palworld. Available for Unreal Engine and Cyberpunk 2077 in Inject mode.",
+          "group": "Inputs"
+        },
+        {
           "name": "debug",
           "type": "Int",
           "def": 0,
@@ -3680,7 +3692,9 @@
         "scene_cut"
       ],
       "optionalNeeds": {
-        "motion": "temporal"
+        "motion": "temporal",
+        "normals": "gbuffer",
+        "material": "gbuffer"
       },
       "before": [
         "fog_depth",
@@ -3999,6 +4013,17 @@
           "label": "Skip HUD",
           "desc": "Keep the HUD out of reflections and do not draw reflections over it.",
           "help": "Uses the HUD mask; without one this has no effect. The mask is learned over time, so a HUD element may be reflected briefly after it first appears.",
+          "group": "Inputs"
+        },
+        {
+          "name": "gbuffer",
+          "type": "Bool",
+          "def": 1.0,
+          "min": 0.0,
+          "max": 1.0,
+          "label": "Use the game's materials",
+          "desc": "In Inject mode, use the game's own surface normals, roughness and reflectance (G-buffer) instead of guessing them.",
+          "help": "Available for Unreal Engine games (and other engines refrakt knows the G-buffer of). Shiny metal and wet floors reflect, rough ground does not. Off: the depth-based guess is used everywhere.",
           "group": "Inputs"
         },
         {

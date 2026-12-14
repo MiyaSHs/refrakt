@@ -15,6 +15,7 @@ inline constexpr uint32_t kFlagHud = 8u;
 inline constexpr uint32_t kFlagHdr = 16u;
 inline constexpr uint32_t kFlagHalf = 32u;
 inline constexpr uint32_t kFlagSmooth = 4096u;  // refrakt_gtao: prefilter reads the smoothed depth
+inline constexpr uint32_t kFlagNormals = 8192u;  // refrakt_gtao main: tIn1 = "normals" provider (engine G-buffer)
 
 struct Extent {
     uint32_t w = 0, h = 0;

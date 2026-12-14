@@ -44,7 +44,7 @@ public:
         info_.needs = {"depth", "hud_mask", "scene_cut"};
         // use_motion = 1 starts the motion provider for GTAO alone (costs the provider);
         // otherwise motion is used when another effect has it live
-        info_.optionalNeeds = {{"motion", "use_motion"}};
+        info_.optionalNeeds = {{"motion", "use_motion"}, {"normals", "gbuffer"}};
         info_.before = {"fog_depth", "dof", "bloom", "bloom_lite"};
         info_.after = {"ssao"};
         info_.minScale = 0.5f;
@@ -78,6 +78,7 @@ public:
             {"depth_noise", ParamDesc::Float, -1.f, -1.f, 0.2f,
              "Ignore relief below this inverse-depth step (-1 auto: AI 0.005, engine 0)"},
             {"depth_kind", ParamDesc::Int, 0.f, 0.f, 2.f, "Depth kind (auto/AI/engine)"},
+            {"gbuffer", ParamDesc::Bool, 0.f, 0.f, 1.f, "Use the game's own normals (injector G-buffer; opt-in)"},
             {"debug", ParamDesc::Int, 0.f, 0.f, 1.f, "Debug view (1 = AO buffer)"},
         };
         for (const auto& p : info_.params) set(p.name, p.def);
@@ -230,9 +231,15 @@ public:
         pc.p[15] = depthRatio_;
         int cur = 0;
         {
+            // engine G-buffer normals (injector "normals" provider, docs/contracts.md); texels with A = 0
+            // keep the depth-derived normal
+            const ImageRef* nrm = gbuffer_ ? ctx.providers->image("normals") : nullptr;
+            if (!usable(nrm)) nrm = nullptr;
+            Push mp = pc;
+            if (nrm) mp.flags |= kFlagNormals;
             const ImageRef* outs[] = {ao[cur]};
-            const Input ins[] = {{atlas, false}};
-            kit_.dispatch(ctx, main_, outs, ins, pc, groups(we.w, 8), groups(we.h, 8));
+            const Input ins[] = {{atlas, false}, {nrm, false}};
+            kit_.dispatch(ctx, main_, outs, ins, mp, groups(we.w, 8), groups(we.h, 8));
         }
         // 3. temporal accumulation of the raw AO (before the denoise: the history keeps the
         //    unfiltered signal, the denoiser cleans what is left)
@@ -306,6 +313,7 @@ private:
         else if (n == "depth_noise") depthNoise_ = v < 0.f ? -1.f : std::min(v, 0.2f);
         else if (n == "depth_kind") depthKind_ = std::clamp(int(std::lround(v)), 0, 2);
         else if (n == "debug") debug_ = int(std::lround(v));
+        else if (n == "gbuffer") gbuffer_ = v > 0.5f;
     }
 
     EffectInfo info_;
@@ -327,7 +335,7 @@ private:
     // temporal + smoothing constants (docs/screenspace.md "AO quality")
     static constexpr float kSmoothTol = 0.03f, kHistDepthTol = 0.04f;
     int quality_ = 2, resolution_ = 2, denoise_passes_ = 2, debug_ = 0;
-    bool temporal_on_ = true, multibounce_ = true, respectHud_ = true;
+    bool temporal_on_ = true, multibounce_ = true, respectHud_ = true, gbuffer_ = false;
 };
 
 const bool kRegistered = [] {

@@ -9,13 +9,18 @@
 #   session.sh restore BACKUP       restore saves + settings from a save-backups snapshot
 #
 # Env: R (run dir, default ~/.cache/refrakt/cp2077-run), BACKUP (save backup, for game: settings source),
-#      STEAM_ACCOUNT (Steam userdata account dir; default: the most recently used one)
+#      STEAM_ACCOUNT (Steam userdata account dir; default: the newest one holding Cyberpunk's userdata),
+#      KWIN_SOCK (kwin: socket name, default rfx-cp2077), LAYER_PATH (game: a development layer manifest dir;
+#      the installed layer is hidden through an empty XDG_DATA_HOME), KEEP_HUD=1 (game: leave the HUD
+#      settings alone), REFRAKT_* (passed to the layer)
 R=${R:-$HOME/.cache/refrakt/cp2077-run}
 S=$HOME/.local/share/Steam
 G="$S/steamapps/common/Cyberpunk 2077"
 PFX=$S/steamapps/compatdata/1091500/pfx
-# Steam account (userdata/<id>): $STEAM_ACCOUNT, else the newest userdata dir
-STEAM_ACCOUNT=${STEAM_ACCOUNT:-$(ls -1t "$S/userdata" 2>/dev/null | grep -E '^[0-9]+$' | grep -vx 0 | head -n1)}
+# Steam account (userdata/<id>): $STEAM_ACCOUNT, else the newest userdata dir that holds 1091500 (anonymous
+# depot-download logins create hundreds of empty account dirs; the newest of those is not the user's, and
+# restore --delete into it would be wrong)
+STEAM_ACCOUNT=${STEAM_ACCOUNT:-$(cd "$S/userdata" 2>/dev/null && ls -1td [0-9]*/1091500 2>/dev/null | head -n1 | cut -d/ -f1)}
 UD="$S/userdata/${STEAM_ACCOUNT:?no Steam userdata dir found; set STEAM_ACCOUNT}/1091500"
 U="$PFX/drive_c/users/steamuser"
 PROTON="$S/compatibilitytools.d/GE-Proton11-11-x86_64/proton"
@@ -28,7 +33,7 @@ kwin)
   rm -f "$R/display"
   # own config dir (never the user's kwinrc): let Xwayland's XTest (xdotool) through EIS without
   # the permission prompt, which nobody can answer in a hidden session
-  hd_start --socket rfx-cp2077 --kwin-config "$R/xdgconfig" --log "$R/logs/kwin.log" || exit 3
+  hd_start --socket "${KWIN_SOCK:-rfx-cp2077}" --kwin-config "$R/xdgconfig" --log "$R/logs/kwin.log" || exit 3
   echo "$HD_PID" > "$R/kwin.pid"
   echo "$HD_DISPLAY" > "$R/display"
   echo "kwin pid $HD_PID display $HD_DISPLAY"
@@ -54,9 +59,16 @@ game)
   # REUSE-IgnoreStart
   [ -f "$R/refrakt.ini" ] || printf '; SPDX-License-Identifier: MIT-0\n[general]\nenabled = true\nchain =\n' > "$R/refrakt.ini"
   # REUSE-IgnoreEnd
+  lp=()
+  if [ -n "${LAYER_PATH:-}" ]; then  # dev layer only: the installed implicit layer lives under XDG_DATA_HOME
+    mkdir -p "$R/xdgdata"; export XDG_DATA_HOME=$R/xdgdata; lp=(--layer-path "$LAYER_PATH")
+    # GE-Proton appends its own layers (vkreflex) to VK_IMPLICIT_LAYER_PATH, and once that is set the
+    # loader ignores VK_ADD_IMPLICIT_LAYER_PATH: list the dev layer there too (proton keeps it first)
+    export VK_IMPLICIT_LAYER_PATH=$LAYER_PATH
+  fi
   cd "$G/bin/x64"
   guard_env  # exits 3 unless $R/display is a hidden kwin's Xwayland
-  exec refrakt inject --record "$rec" --record-every "$every" -- \
+  exec refrakt inject "${lp[@]}" --record "$rec" --record-every "$every" -- \
     "$PROTON" waitforexitandrun "$G/bin/x64/Cyberpunk2077.exe" --launcher-skip -skipStartScreen -nosound
   ;;
 kill)

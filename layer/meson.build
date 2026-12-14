@@ -75,7 +75,9 @@ endforeach
 # injector mode: depth resolve (single-sample / MSAA) + probe
 foreach v : [['depth_resolve_ss', 'depth_resolve.comp', []], ['depth_resolve_ms', 'depth_resolve.comp', ['-DMS']],
              ['depth_probe', 'depth_probe.comp', []], ['depth_calib', 'depth_calib.comp', []],
-             ['engine_motion', 'engine_motion.comp', []], ['hud_split', 'hud_split.comp', []]]
+             ['engine_motion', 'engine_motion.comp', []], ['hud_split', 'hud_split.comp', []],
+             ['gbuf_fit', 'gbuf_fit.comp', []], ['gbuf_solve', 'gbuf_solve.comp', []],
+             ['gbuf_decode', 'gbuf_decode.comp', []]]
   layer_shader_hdrs += custom_target(v[0],
     input : 'shaders/' + v[1],
     output : v[0] + '.h',

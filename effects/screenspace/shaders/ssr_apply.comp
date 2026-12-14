@@ -81,7 +81,7 @@ void main()
     vec3 R = wR > 1e-4 ? sumR / wR : vec3(0.0);
     vec3 N = normalize(dot(bestN, bestN) > 0.01 ? bestN : vec3(0.0, 0.0, -1.0));
 
-    float f0 = clamp(pc.p[0], 0.0, 1.0);
+    float f0 = bestM.a > 0.0 ? bestM.a : clamp(pc.p[0], 0.0, 1.0);  // per-pixel F0 from the G-buffer material
     float nv = clamp(dot(N, -V), 0.0, 1.0);
     float x = 1.0 - nv;
     float F = f0 + (1.0 - f0) * x * x * x * x * x;

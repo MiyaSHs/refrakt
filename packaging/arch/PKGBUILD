@@ -6,7 +6,10 @@
 #   makepkg --printsrcinfo > .SRCINFO           regenerate .SRCINFO after editing this file
 #                                               (an AUR upload needs it committed next to PKGBUILD)
 #
-# After installing, per user:
+# After installing, per user (refrakt.install prints this):
+#   refrakt setup                               the installer's questions: beta Mesa, AI depth,
+#                                               NVIDIA files, shader packs, starting look, Home key
+# or by hand:
 #   refrakt-fetch-model                         default depth model -> ~/.local/share/refrakt/models
 #   systemctl --user enable --now refraktd      depth daemon (NVIDIA; needs onnxruntime-cuda)
 #   refrakt gamescope update                    optional: refrakt's patched gamescope (soft fork,
@@ -47,7 +50,8 @@ optdepends=(
   'gamescope: nested compositor for post mode (stock build; patched one: refrakt gamescope update)'
   'onnxruntime-cuda: refraktd depth daemon on NVIDIA (CUDA provider)'
   'uv: refrakt-fetch-model --trt-libs (TensorRT libraries for refraktd)'
-  'curl: refrakt-fetch-model'
+  'curl: refrakt-fetch-model, refrakt setup (beta Mesa)'
+  'vulkan-tools: refrakt setup (checks the beta Mesa Vulkan driver on AMD/Intel)'
   'layer-shell-qt: refrakt-panel as a Home-key overlay on KDE Plasma'
   'nvidia-utils: CUDA for depth, Vulkan optical flow for motion'
   'base-devel: refrakt gamescope update (builds the patched gamescope)'
@@ -55,6 +59,7 @@ optdepends=(
   'glm: refrakt gamescope update'
   'wayland-protocols: refrakt gamescope update'
 )
+install=refrakt.install
 provides=("$_pkgname")
 conflicts=("$_pkgname")
 source=("git+$url.git")

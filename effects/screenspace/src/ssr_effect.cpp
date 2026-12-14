@@ -164,7 +164,7 @@ public:
         info_.name = "refrakt_ssr";
         info_.stage = Stage::Scene;
         info_.needs = {"depth", "hud_mask", "scene_cut"};
-        info_.optionalNeeds = {{"motion", "temporal"}};
+        info_.optionalNeeds = {{"motion", "temporal"}, {"normals", "gbuffer"}, {"material", "gbuffer"}};
         info_.after = {"refrakt_gtao", "refrakt_ssgi", "ssao"};
         info_.before = {"fog_depth", "dof", "bloom", "bloom_lite"};
         info_.minScale = 0.5f;
@@ -194,6 +194,7 @@ public:
             {"max_depth", ParamDesc::Float, 1.f, 0.05f, 1.f, "Max depth (fraction of scene)"},
             {"sky_cutoff", ParamDesc::Float, 0.02f, 0.f, 0.2f, "Sky cutoff (inverse depth)"},
             {"respect_hud", ParamDesc::Bool, 1.f, 0.f, 1.f, "Skip HUD"},
+            {"gbuffer", ParamDesc::Bool, 1.f, 0.f, 1.f, "Use the game's own normals / material (injector G-buffer)"},
             {"debug", ParamDesc::Int, 0.f, 0.f, 7.f,
              "Debug (1 reflection, 2 amount, 3 reflectivity, 4 roughness, 5 normals, 6 hit confidence, 7 raw)"},
         };
@@ -502,8 +503,10 @@ void SsrEffect::record(FrameContext& ctx)
     const ImageRef* motion = temporal ? ctx.providers->image("motion") : nullptr;
     const ImageRef* hud = ctx.providers->image("hud_mask");
     const ImageRef* depthConf = ctx.providers->image("depth.2");
-    const ImageRef* normalsP = ctx.providers->image("normals");    // planned G-buffer provider
-    const ImageRef* materialP = ctx.providers->image("material");  // planned material provider
+    // engine G-buffer providers (injector, docs/contracts.md): real normals + roughness / reflectivity / F0
+    const bool gbuf = prm("gbuffer") > 0.5f;
+    const ImageRef* normalsP = gbuf ? ctx.providers->image("normals") : nullptr;
+    const ImageRef* materialP = gbuf ? ctx.providers->image("material") : nullptr;
     if (!usable(motion)) motion = nullptr;
     if (!usable(hud)) hud = nullptr;
     if (!usable(depthConf)) depthConf = nullptr;
