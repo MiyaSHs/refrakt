@@ -354,8 +354,16 @@ int main(int argc, char** argv) {
     QCommandLineOption modeOpt(QStringLiteral("mode"),
                                QStringLiteral("Show the settings of this mode while no game runs (tests)."),
                                QStringLiteral("inject|overlay"));
+    QCommandLineOption gpuVendor(QStringLiteral("gpu-vendor"),
+                                 QStringLiteral("Pretend this GPU instead of asking `refrakt gpu` (tests, screenshots; "
+                                                "same as REFRAKT_GPU_VENDOR)."),
+                                 QStringLiteral("nvidia|amd|intel|none"));
+    QCommandLineOption expectDisabled(QStringLiteral("expect-disabled"),
+                                      QStringLiteral("With --selftest: fail unless these objectNames are visible and disabled (comma list)."),
+                                      QStringLiteral("names"));
     for (auto* o : {&selftest, &shot, &page, &gameOpt, &theme, &gamesJson, &window, &size, &noLayer, &noToggle, &gpuOpt, &style,
-                    &statsJson, &modeOpt, &expectShown, &expectHidden, &effectOpt, &openAll, &checkText})
+                    &statsJson, &modeOpt, &expectShown, &expectHidden, &effectOpt, &openAll, &checkText, &gpuVendor,
+                    &expectDisabled})
         cli.addOption(*o);
     cli.process(app);
 
@@ -384,6 +392,7 @@ int main(int argc, char** argv) {
     if (cli.isSet(gamesJson)) backend.setGamesJsonFile(cli.value(gamesJson));
     if (cli.isSet(statsJson)) backend.setStatsFile(cli.value(statsJson));
     if (cli.isSet(modeOpt)) backend.setModeOverride(cli.value(modeOpt));
+    if (cli.isSet(gpuVendor)) backend.setGpuOverride(cli.value(gpuVendor));
 
     if (QIcon::themeName().isEmpty() || QIcon::themeName() == QLatin1String("hicolor"))
         QIcon::setThemeName(QGuiApplication::palette().color(QPalette::Window).lightness() < 128 ? QStringLiteral("breeze-dark")
@@ -462,6 +471,23 @@ int main(int argc, char** argv) {
         }
         checkVisible(cli.value(expectShown), true);
         checkVisible(cli.value(expectHidden), false);
+        // GPU gate: greyed out, not hidden
+        for (const QString& n : cli.value(expectDisabled).split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+            QQuickItem* it = win->findChild<QQuickItem*>(n);
+            if (!it) {  // Repeater delegates are only in the visual tree
+                QList<QQuickItem*> all;
+                collectItems(win->contentItem(), &all);
+                for (QQuickItem* c : all)
+                    if (c->objectName() == n && (!it || (c->isVisible() && !it->isVisible()))) it = c;
+            }
+            const bool ok = it && it->isVisible() && !it->isEnabled();
+            QTextStream(stdout) << "item " << n << ": "
+                                << (it ? (it->isVisible() ? (it->isEnabled() ? "enabled" : "disabled") : "hidden") : "missing") << '\n';
+            if (!ok) {
+                QTextStream(stderr) << "refrakt-panel: " << n << " is not shown disabled\n";
+                if (rc == 0) rc = 3;
+            }
+        }
         if (g_qmlProblems > 0) {
             QTextStream(stderr) << "refrakt-panel: " << g_qmlProblems << " QML warning(s)\n";
             if (rc == 0) rc = 2;

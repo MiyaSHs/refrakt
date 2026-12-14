@@ -13,6 +13,11 @@ Rectangle {
     readonly property string name: effect.name || ""
     readonly property string title: effect.title || name
     readonly property bool active: effect.active === true
+    // GPU gate (ui_logic effectGate): blocked = can't be switched on here (no AI
+    // depth in Overlay mode, or an NVIDIA-only effect); badge + note say why.
+    readonly property bool blocked: effect.blocked === true
+    readonly property string gateBadge: effect.gateBadge || ""
+    readonly property string gateNote: effect.gateNote || ""
     // Per-game hint (rk.gameHints): shown only when refrakt's effect is not recommended.
     readonly property var hint: (rk.gameHints.effects || {})[name] || null
     readonly property bool hinted: hint !== null && hint.rec !== "on"
@@ -48,9 +53,16 @@ Rectangle {
             Layout.fillWidth: true
             spacing: Theme.s2
             Switch {
+                objectName: "effectSwitch_" + row.name
                 checked: row.active
+                // greyed out, not hidden; an effect already on can still be switched off
+                enabled: !row.blocked || row.active
                 onToggled: rk.setEffectOn(row.name, checked)
                 Accessible.name: row.title + (checked ? " on" : " off")
+                Accessible.description: row.gateNote
+                ToolTip.visible: swHover.hovered && row.gateNote !== ""
+                ToolTip.text: row.gateNote
+                HoverHandler { id: swHover }
             }
             ColumnLayout {
                 Layout.fillWidth: true
@@ -61,15 +73,24 @@ Rectangle {
                     Label {
                         text: row.title
                         font.bold: row.active
-                        color: row.active ? Theme.text : Theme.subtext
+                        color: row.active ? Theme.text : row.blocked ? Theme.faint : Theme.subtext
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
                         TapHandler { enabled: row.effect.hasParams === true; onTapped: row.toggleExpand() }
                     }
                     // Requirement tags: what the effect needs and whether the current
                     // mode has it (Inject: the game's depth; Overlay: the AI switches).
+                    Chip {
+                        objectName: "gateBadge"
+                        visible: row.gateBadge !== ""
+                        text: row.gateBadge
+                        tint: row.blocked ? Theme.warn : Theme.subtext
+                        ToolTip.visible: gateMa.containsMouse
+                        ToolTip.text: row.gateNote
+                        MouseArea { id: gateMa; anchors.fill: parent; hoverEnabled: true }
+                    }
                     Label {
-                        visible: row.effect.needsDepth === true
+                        visible: row.effect.needsDepth === true && row.gateBadge === ""
                         text: rk.depthUsable ? "depth" : "needs AI depth (off)"
                         color: rk.depthUsable ? Theme.accent : Theme.warn
                         font.pointSize: Theme.fCaption
@@ -94,6 +115,15 @@ Rectangle {
                     Layout.fillWidth: true
                     text: row.effect.description || ""
                     color: Theme.subtext
+                    font.pointSize: Theme.fCaption
+                    wrapMode: Text.WordWrap
+                }
+                Label {
+                    objectName: "gateNote"
+                    visible: row.gateNote !== "" && (row.blocked || row.active || row.expanded)
+                    Layout.fillWidth: true
+                    text: row.gateNote
+                    color: row.blocked ? Theme.warn : Theme.subtext
                     font.pointSize: Theme.fCaption
                     wrapMode: Text.WordWrap
                 }

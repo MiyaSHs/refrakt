@@ -25,6 +25,8 @@ struct EffectMeta {
     QString name, stage = QStringLiteral("FinalLook"), shader;
     QString help;  // longer overview shown above the settings
     QStringList needs, before, after;
+    // effects.json optionalNeeds: provider -> the parameter that requests it ("" = always)
+    QHash<QString, QString> optionalNeeds;
     double resolutionScale = 1.0;
     QList<ParamMeta> params;
     int rank = 0;  // position in effects.json (registry order)

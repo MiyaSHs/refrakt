@@ -49,7 +49,8 @@ _refrakt() {
     'shaders:fetch/update upstream shaders (CRCGI), status'
     'on:enable processing'
     'off:disable processing'
-    'status:show live stats'
+    'status:show live stats and what this GPU supports'
+    'gpu:what this GPU supports: AI depth (NVIDIA only for now), NVIDIA features'
     'config:get/set/edit config'
     'effects:list effects'
     'order:set/show chain order'
@@ -162,7 +163,8 @@ _refrakt() {
         _arguments '--from[import this DLL]:dll:_files' '2:component:(all dlss dlssd dlssg latewarp dlssnr streamline dlss5 framewarp)'
       else _arguments '--json[JSON output]' '--all[every copy (scan)]' '--verify[re-check sha256 (status)]'
       fi ;;
-    status) _arguments '--json[raw stats.json]' ;;
+    status) _arguments '--json[stats.json plus capabilities]' ;;
+    gpu) _arguments '--json[JSON output]' ;;
     shaders) _arguments '1:action:(update status)' '--force[re-download]' '*:source:(crcgi lumenitefx)' ;;
     config)
       if (( CURRENT == 3 )); then _values action get set edit path

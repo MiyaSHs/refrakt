@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT-0
 # fish completions for refrakt
-set -l cmds run inject play games dlss5 nvidia-files preset fx shaders on off status config effects order install uninstall bench-latency gamescope
+set -l cmds run inject play games dlss5 nvidia-files preset fx shaders on off status gpu config effects order install uninstall bench-latency gamescope
 complete -c refrakt -f
 complete -c refrakt -n "not __fish_seen_subcommand_from $cmds" -a run -d 'Run a command in nested gamescope with refrakt'
 complete -c refrakt -n "not __fish_seen_subcommand_from $cmds" -a on -d 'Enable processing'
@@ -30,6 +30,8 @@ complete -c refrakt -n "__fish_seen_subcommand_from run; and __fish_seen_argumen
 complete -c refrakt -n "__fish_seen_subcommand_from run" -a '(__fish_complete_command)'
 # status
 complete -c refrakt -n "__fish_seen_subcommand_from status" -l json
+complete -c refrakt -n "not __fish_seen_subcommand_from $cmds" -a gpu -d 'What this GPU supports (AI depth, NVIDIA features)'
+complete -c refrakt -n "__fish_seen_subcommand_from gpu" -l json
 # config
 complete -c refrakt -n "__fish_seen_subcommand_from config; and not __fish_seen_subcommand_from get set edit path" -a 'get set edit path'
 complete -c refrakt -n "__fish_seen_subcommand_from get set" -a 'general.enabled general.order general.chain general.fps_limit general.low_latency general.smooth_motion'

@@ -18,7 +18,7 @@ _DIR = Path(__file__).resolve().parent.parent
 _MODULE_TMP = tempfile.TemporaryDirectory()
 os.environ.update(HOME=_MODULE_TMP.name, XDG_CACHE_HOME=os.path.join(_MODULE_TMP.name, ".cache"),
                   XDG_DATA_HOME=os.path.join(_MODULE_TMP.name, ".local/share"),
-                  REFRAKT_NVIDIA_DRIVER_DIRS="")
+                  REFRAKT_NVIDIA_DRIVER_DIRS="", REFRAKT_GPU_VENDOR="nvidia")
 os.environ.pop("REFRAKT_NVIDIA_STORE", None)
 
 
@@ -304,6 +304,17 @@ class Warnings(Base):
         d = json.loads(out.getvalue())
         self.assertEqual(set(d["components"]), set(N.ALL_COMPONENTS))
         self.assertTrue(d["hints"])
+        self.assertTrue(d["nvidia"])
+
+    def test_status_no_nvidia(self):
+        os.environ["REFRAKT_GPU_VENDOR"] = "amd"
+        try:
+            d = N.status_report()
+        finally:
+            os.environ["REFRAKT_GPU_VENDOR"] = "nvidia"
+        self.assertFalse(d["nvidia"])
+        self.assertEqual(len(d["hints"]), 1)
+        self.assertIn("only used on an NVIDIA GPU", d["hints"][0])
 
     def test_shipped_sources_file(self):
         db = N.load_sources(_DIR.parent / "data/nvidia_sources.json")

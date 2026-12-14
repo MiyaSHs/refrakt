@@ -412,4 +412,73 @@ bool settingVisible(const std::string& setting, const std::string& mode) {
     return true;
 }
 
+// ---- GPU capabilities ------------------------------------------------------------
+
+const char* const kAiDepthNvidiaOnly = "NVIDIA GPU required for now (Vulkan backend in progress)";
+
+GpuCaps mockGpuCaps(const std::string& vendor) {
+    GpuCaps c;
+    c.known = true;
+    c.vendor = vendor.empty() ? "none" : vendor;
+    c.nvidia = c.aiDepth = c.vendor == "nvidia";
+    c.aiDepthReason = c.aiDepth ? "NVIDIA driver (mock), ONNX Runtime cuda" : kAiDepthNvidiaOnly;
+    c.nvidiaReason = c.nvidia ? "NVIDIA driver (mock)" : "NVIDIA GPU required";
+    return c;
+}
+
+bool effectNvidiaOnly(const std::string& name) { return name == "dlss_dlaa" || name == "dlss5"; }
+
+// Why AI depth is missing: the NVIDIA-only rule, or the real reason on an NVIDIA GPU.
+static std::string aiWhy(const GpuCaps& c) {
+    return c.vendor == "nvidia" && !c.aiDepthReason.empty() ? c.aiDepthReason : kAiDepthNvidiaOnly;
+}
+
+EffectGate effectGate(const std::string& name, bool needsDepth, bool optionalDepth, const std::string& mode,
+                      const GpuCaps& caps) {
+    EffectGate g;
+    if (effectNvidiaOnly(name) && !caps.nvidia) {
+        g.blocked = true;
+        g.badge = "NVIDIA only";
+        g.note = "Needs an NVIDIA RTX GPU (DLSS): not available on this GPU.";
+        return g;
+    }
+    if (caps.aiDepth || mode == "inject") return g;
+    if (needsDepth) {
+        if (mode == "overlay") {
+            g.blocked = true;
+            g.badge = "needs AI depth";
+            g.note = std::string("Needs AI depth: ") + aiWhy(caps) + ".";
+        } else {
+            g.badge = "Inject mode only";
+            g.note = std::string("Overlay mode needs AI depth: ") + aiWhy(caps) +
+                     ". Inject mode uses the game's own depth.";
+        }
+    } else if (optionalDepth) {
+        g.badge = "runs without depth";
+        g.note = std::string("Runs without depth in Overlay mode (AI depth: ") + aiWhy(caps) + ").";
+    }
+    return g;
+}
+
+static bool aiDepthSetting(const std::string& s) { return s == "ai_depth" || s == "ai_fallback" || s == "depth_model"; }
+static bool nvidiaSetting(const std::string& s) {
+    return s == "nv_sleep" || s == "smooth_motion" || s == "dlss5" || s == "nvidia_files" || s == "framewarp";
+}
+
+bool settingAvailable(const std::string& setting, const GpuCaps& caps) {
+    if (aiDepthSetting(setting)) return caps.aiDepth;
+    if (nvidiaSetting(setting)) return caps.nvidia;
+    return true;
+}
+
+std::string settingUnavailableText(const std::string& setting, const GpuCaps& caps) {
+    if (settingAvailable(setting, caps)) return "";
+    if (aiDepthSetting(setting))  // an NVIDIA GPU without the runtime gets the real reason
+        return "AI depth unavailable: " + aiWhy(caps) + ".";
+    if (setting == "nv_sleep")
+        return "NVIDIA GPU only. Automatic uses refrakt's own queue limiter instead.";
+    if (setting == "smooth_motion") return "NVIDIA driver feature: needs an NVIDIA GPU.";
+    return "Needs an NVIDIA GPU: not available on this GPU.";
+}
+
 }  // namespace refrakt::panel

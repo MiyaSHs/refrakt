@@ -134,6 +134,9 @@ class Backend : public QObject {
     // running game, else the game last opened in Play: {id, name, engine, unverified,
     // effects:{<effect>:{rec: on|off|off_unless, reason, unless?, unverified}}}; {} if none.
     Q_PROPERTY(QVariantMap gameHints READ gameHints NOTIFY hintsChanged)
+    // What this GPU supports (`refrakt gpu --json`; $REFRAKT_GPU_VENDOR / --gpu-vendor mock it):
+    // {known, vendor, aiDepth, nvidia, aiDepthReason, nvidiaReason}. Unknown = all offered.
+    Q_PROPERTY(QVariantMap gpu READ gpu NOTIFY gpuChanged)
 
 public:
     explicit Backend(QObject* parent = nullptr);
@@ -198,6 +201,12 @@ public:
     QVariantList enabledEffects() const { return enabledEffects_; }
     QString enabledCostText() const { return enabledCost_; }
     QVariantMap depthModel() const { return depthModel_; }
+    QVariantMap gpu() const;
+    // GPU-dependent settings (ui_logic settingAvailable): ai_depth, ai_fallback, depth_model,
+    // nv_sleep, smooth_motion, dlss5, nvidia_files, framewarp.
+    Q_INVOKABLE bool settingAvailable(const QString& setting) const;
+    Q_INVOKABLE QString unavailableText(const QString& setting) const;
+    Q_INVOKABLE void refreshGpu();
 
     // latency / order
     Q_INVOKABLE void setLatency(int choice, int capFps, int leadUs, bool smoothMotion);
@@ -268,6 +277,8 @@ public:
     // Tests/screenshots: read stats from this file and treat it as live; force the mode.
     void setStatsFile(const QString& f) { statsFile_ = f; pollStats(); }
     void setModeOverride(const QString& m) { modeOverride_ = m; updateStatus(); }
+    // Tests/screenshots: pretend this GPU (nvidia | amd | intel | none), no CLI call.
+    void setGpuOverride(const QString& vendor);
 
 signals:
     void configChanged();
@@ -284,6 +295,7 @@ signals:
     void effectsChanged();
     void depthModelChanged();
     void hintsChanged();
+    void gpuChanged();
 
 private:
     void edit(std::function<void(IniDoc&)> fn, bool immediate = false);
@@ -340,6 +352,9 @@ private:
     QVariantMap depthModel_;
     QString sessionGameId_, focusGameId_;
     QVariantMap gameHints_;
+    GpuCaps caps_;
+    QString gpuOverride_, gateMode_;
+    EffectGate gateFor(const QString& name) const;
 };
 
 }  // namespace refrakt::panel

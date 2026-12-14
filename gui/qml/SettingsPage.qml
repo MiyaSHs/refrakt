@@ -10,6 +10,12 @@ Item {
     onActiveChanged: if (active) { rk.refreshDlss5(); rk.refreshNvFiles(); rk.refreshDepthModel(); rk.refreshAuthorPacks() }
 
     function setLat(choice) { rk.setLatency(choice, capBox.value, rk.leadUs, rk.smoothMotion) }
+    // GPU gate (rk.gpu, `refrakt gpu --json`): unknown counts as available.
+    readonly property bool nv: rk.gpu.nvidia !== false
+    readonly property bool ai: rk.gpu.aiDepth !== false
+    readonly property string aiWhy: rk.gpu.vendor === "nvidia" && (rk.gpu.aiDepthReason || "") !== ""
+                                    ? rk.gpu.aiDepthReason
+                                    : "NVIDIA GPU required for now (Vulkan backend in progress)"
 
     ScrollView {
         id: sv
@@ -38,7 +44,9 @@ Item {
                 LatChoice {
                     choice: 3
                     title: "Automatic (default)"
-                    hint: "Inject mode: NVIDIA low-latency sleep when the driver has it, else refrakt's queue limiter; backs off when the game has its own Reflex. Overlay mode: no pacing (the frame lead below lowers latency)."
+                    hint: sp.nv
+                          ? "Inject mode: NVIDIA low-latency sleep when the driver has it, else refrakt's queue limiter; backs off when the game has its own Reflex. Overlay mode: no pacing (the frame lead below lowers latency)."
+                          : "Inject mode: refrakt's queue limiter (the NVIDIA low-latency sleep needs an NVIDIA GPU). Overlay mode: no pacing (the frame lead below lowers latency)."
                 }
                 LatChoice {
                     choice: 0
@@ -62,14 +70,27 @@ Item {
                 }
                 LatChoice {
                     choice: 2
+                    radioName: "latLowestRadio"
+                    available: sp.nv
                     title: "Lowest latency (NVIDIA Reflex-style)"
-                    hint: "Uses the NVIDIA low-latency sleep when the driver has it, otherwise the limiter."
+                    hint: sp.nv ? "Uses the NVIDIA low-latency sleep when the driver has it, otherwise the limiter."
+                                : "NVIDIA GPU only. On this GPU it acts like Automatic: refrakt's own queue limiter."
                 }
                 Rectangle { Layout.fillWidth: true; height: 1; color: Theme.border; Layout.topMargin: Theme.s2 }
                 Switch {
+                    objectName: "smoothMotionSwitch"
                     text: "NVIDIA Smooth Motion (driver frame generation)"
-                    checked: rk.smoothMotion
+                    enabled: sp.nv
+                    checked: rk.smoothMotion && enabled
                     onToggled: rk.setLatency(rk.latencyChoice, rk.capFps, rk.leadUs, checked)
+                }
+                Label {
+                    visible: !sp.nv
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    color: Theme.subtext
+                    font.pointSize: Theme.fCaption
+                    text: "Smooth Motion is an NVIDIA driver feature: needs an NVIDIA GPU."
                 }
                 // gamescope frame lead: Overlay mode only (hidden in Inject mode)
                 Label {
@@ -158,6 +179,13 @@ Item {
                 readonly property string cur: rk.depthModel.current || ""
                 readonly property var models: rk.depthModel.models || ({})
                 Label { text: "Depth model"; font.pointSize: Theme.fTitle; font.bold: true }
+                InlineMessage {
+                    objectName: "depthModelUnavailable"
+                    visible: !sp.ai
+                    kind: "info"
+                    title: "AI depth unavailable on this GPU"
+                    text: sp.aiWhy + ". The depth service (refraktd) is not started here; Inject mode uses the game's own depth."
+                }
                 Label {
                     Layout.fillWidth: true
                     wrapMode: Text.WordWrap
@@ -179,8 +207,9 @@ Item {
                         Layout.fillWidth: true
                         spacing: 0
                         RadioButton {
+                            objectName: "depthModel_" + modelData.key
                             text: modelData.title + (info.installed === false ? "  (not installed)" : "")
-                            enabled: info.installed !== false && rk.busyText === ""
+                            enabled: sp.ai && info.installed !== false && rk.busyText === ""
                             checked: dmCard.cur === modelData.key
                             ButtonGroup.group: dmGroup
                             onClicked: if (dmCard.cur !== modelData.key) rk.setDepthModel(modelData.key)
@@ -214,6 +243,7 @@ Item {
             // ---- DLSS5 helper ------------------------------------------------------
             Card {
                 id: dlCard
+                objectName: "dlss5Card"
                 Layout.fillWidth: true
                 Layout.leftMargin: Theme.s4
                 Layout.rightMargin: Theme.s4
@@ -221,6 +251,8 @@ Item {
                     Layout.fillWidth: true
                     Label { text: "DLSS5 helper"; font.pointSize: Theme.fTitle; font.bold: true; Layout.fillWidth: true }
                     ToolButton {
+                        objectName: "dlss5Refresh"
+                        enabled: sp.nv
                         icon.name: "view-refresh"
                         text: icon.name === "" ? "⟳" : ""
                         display: AbstractButton.IconOnly
@@ -229,7 +261,15 @@ Item {
                     }
                 }
                 readonly property string st: rk.dlss5.state || ""
+                Label {
+                    visible: !sp.nv
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    color: Theme.warn
+                    text: "Needs an NVIDIA RTX GPU: DLSS5 is not available on this GPU."
+                }
                 RowLayout {
+                    visible: sp.nv
                     spacing: Theme.s2
                     Rectangle {
                         width: 12; height: 12; radius: 6
@@ -256,6 +296,7 @@ Item {
             // ---- NVIDIA files (refrakt nvidia-files) ------------------------------------
             Card {
                 id: nvCard
+                objectName: "nvFilesCard"
                 Layout.fillWidth: true
                 Layout.leftMargin: Theme.s4
                 Layout.rightMargin: Theme.s4
@@ -265,6 +306,8 @@ Item {
                     Layout.fillWidth: true
                     Label { text: "NVIDIA files"; font.pointSize: Theme.fTitle; font.bold: true; Layout.fillWidth: true }
                     ToolButton {
+                        objectName: "nvFilesRefresh"
+                        enabled: sp.nv
                         icon.name: "view-refresh"
                         text: icon.name === "" ? "⟳" : ""
                         display: AbstractButton.IconOnly
@@ -272,8 +315,15 @@ Item {
                         Accessible.name: "Check NVIDIA files again"
                     }
                 }
+                Label {
+                    visible: !sp.nv
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    color: Theme.warn
+                    text: "Only used on an NVIDIA GPU (DLSS, Frame Warp, DLSS5): not needed on this GPU."
+                }
                 Repeater {
-                    model: ["latewarp", "dlssnr"]
+                    model: sp.nv ? ["latewarp", "dlssnr"] : []
                     RowLayout {
                         required property string modelData
                         readonly property var c: nvCard.comps[modelData] || {}
@@ -293,7 +343,7 @@ Item {
                     }
                 }
                 Repeater {
-                    model: nvCard.hints
+                    model: sp.nv ? nvCard.hints : []
                     Label {
                         required property string modelData
                         Layout.fillWidth: true
@@ -455,12 +505,16 @@ Item {
         property int choice
         property string title
         property string hint
+        property bool available: true   // GPU gate: greyed out, not hidden
+        property string radioName: ""
         default property alias extra: extraRow.data
         Layout.fillWidth: true
         spacing: 0
         RowLayout {
             spacing: Theme.s2
             RadioButton {
+                objectName: lc.radioName
+                enabled: lc.available
                 text: lc.title
                 checked: rk.latencyChoice === lc.choice
                 ButtonGroup.group: latGroup

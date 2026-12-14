@@ -67,6 +67,17 @@ selftest exits 2 on QML warnings; meson runs it for every page with
 `tests/games.json` and the text check at 560x1000, 480x800 and 1040x900
 (`suite gui`).
 
+GPU gate: the panel reads `refrakt gpu --json` (cli/refrakt.py
+`gpu_capabilities`; rules in `ui_logic.h` `effectGate` / `settingAvailable`).
+AI depth needs an NVIDIA GPU for now (Vulkan inference backend in progress):
+elsewhere the AI depth switches and depth model are greyed out, Overlay-mode
+effects that need depth are disabled with the reason, optional-depth effects
+say they run without depth, Inject mode keeps every engine-depth effect.
+DLSS/DLAA, DLSS5, Lowest latency (NV sleep), Smooth Motion and NVIDIA files
+are greyed out without an NVIDIA GPU. `--gpu-vendor nvidia|amd|intel|none`
+(or `REFRAKT_GPU_VENDOR`) mocks it; `--expect-disabled NAMES` checks it in
+the selftest.
+
 Setting texts live in `shaders/effects/effects.json` next to each param:
 `label`, `desc` (one line), `help` (longer), `unit`, `scale` (display only,
 e.g. 100 with `%`), `group` and `choices` (names of the values of a mode

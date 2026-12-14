@@ -738,6 +738,11 @@ def status_report(db: dict | None = None, verify: bool = False) -> dict:
             e["needs"] = needs_message(comp, db)
             out["hints"].append(e["needs"])
         out["components"][comp] = e
+    # No NVIDIA GPU: nothing these files unlock can run here, so no "needs files" hints.
+    caps = RF.gpu_capabilities() if RF is not None and hasattr(RF, "gpu_capabilities") else {"nvidia": True}
+    out["nvidia"] = bool(caps.get("nvidia"))
+    if not out["nvidia"]:
+        out["hints"] = [f"NVIDIA files are only used on an NVIDIA GPU ({caps.get('nvidia_reason')})."]
     return out
 
 

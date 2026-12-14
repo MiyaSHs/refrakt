@@ -89,4 +89,41 @@ bool settingVisible(const std::string& setting, const std::string& panelMode);
 // "Overlay" / "Inject" / "" for a stats mode.
 std::string modeTitle(const std::string& statsMode);
 
+// ---- GPU capabilities (`refrakt gpu --json`, cli/refrakt.py gpu_capabilities) ----
+// AI depth runs on ONNX Runtime's CUDA / TensorRT provider: NVIDIA only until a
+// Vulkan inference backend exists (user decision 2026-12-14). Not known yet (CLI
+// not answered / missing): everything is offered, nothing greyed out.
+extern const char* const kAiDepthNvidiaOnly;  // "NVIDIA GPU required for now (Vulkan backend in progress)"
+struct GpuCaps {
+    bool known = false;
+    std::string vendor;        // "nvidia", "amd", "intel", "none", ""
+    bool aiDepth = true;       // AI depth (refraktd on a GPU provider)
+    bool nvidia = true;        // NVIDIA GPU + driver: DLSS, NV low-latency sleep, Smooth Motion, Frame Warp
+    std::string aiDepthReason, nvidiaReason;
+};
+// Same mock as the CLI's $REFRAKT_GPU_VENDOR: nvidia | amd | intel | none.
+GpuCaps mockGpuCaps(const std::string& vendor);
+// Effects that need NVIDIA hardware (NGX): dlss_dlaa, dlss5.
+bool effectNvidiaOnly(const std::string& name);
+
+// Whether an effect can be switched on here, and what the Look tab says.
+// needsDepth: no output without depth; optionalDepth: effects.json optionalNeeds
+// "depth" (runs without it). mode: panelMode() ("overlay", "inject", "" idle).
+// Inject mode uses the game's depth, so AI depth never blocks there; idle
+// blocks nothing (the look also serves Inject games) but says why.
+struct EffectGate {
+    bool blocked = false;  // switch disabled (it can still be switched off)
+    std::string badge;     // short tag, "" = none
+    std::string note;      // one-line explanation (tooltip / inline)
+};
+EffectGate effectGate(const std::string& name, bool needsDepth, bool optionalDepth, const std::string& mode,
+                      const GpuCaps& caps);
+
+// Panel settings that depend on the GPU: "ai_depth", "ai_fallback",
+// "depth_model" (AI depth); "nv_sleep", "smooth_motion", "dlss5",
+// "nvidia_files", "framewarp" (NVIDIA). Anything else is always available.
+bool settingAvailable(const std::string& setting, const GpuCaps& caps);
+// Why it is greyed out ("" when available).
+std::string settingUnavailableText(const std::string& setting, const GpuCaps& caps);
+
 }  // namespace refrakt::panel

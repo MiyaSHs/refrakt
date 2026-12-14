@@ -12,6 +12,10 @@ import QtQuick.Layouts
 Item {
     id: look
     property string selected: ""    // effect whose settings are in the bottom pane
+    // Why AI depth is greyed out: the NVIDIA-only rule, or the real reason on an NVIDIA GPU.
+    readonly property string aiDepthWhy: rk.gpu.vendor === "nvidia" && (rk.gpu.aiDepthReason || "") !== ""
+                                         ? rk.gpu.aiDepthReason
+                                         : "NVIDIA GPU required for now (Vulkan backend in progress)"
     readonly property var selectedInfo: {
         if (selected === "") return ({})
         for (const e of rk.enabledEffects) if (e.name === selected) return e
@@ -221,12 +225,17 @@ Item {
                 Switch {
                     objectName: "aiDepthSwitch"
                     visible: rk.settingVisible("ai_depth")
+                    // greyed out (not hidden) where AI depth can't run (no NVIDIA GPU for now)
+                    enabled: rk.gpu.aiDepth !== false
                     text: rk.panelMode === "" ? "AI depth (Overlay mode)" : "AI depth (estimated)"
-                    checked: rk.aiDepth
+                    checked: rk.aiDepth && enabled
                     onToggled: rk.aiDepth = checked
-                    ToolTip.visible: hovered
-                    ToolTip.text: "Depth guessed by refrakt's AI model for shadows, haze and GI in Overlay mode. Off: no depth requests; "
-                                  + "effects that need depth are skipped. Inject mode uses the game's own depth instead."
+                    ToolTip.visible: aiHover.hovered
+                    ToolTip.text: enabled
+                        ? "Depth guessed by refrakt's AI model for shadows, haze and GI in Overlay mode. Off: no depth requests; "
+                          + "effects that need depth are skipped. Inject mode uses the game's own depth instead."
+                        : "AI depth unavailable: " + look.aiDepthWhy
+                    HoverHandler { id: aiHover }
                 }
                 Switch {
                     objectName: "motionSwitch"
@@ -240,8 +249,18 @@ Item {
                 }
             }
             InlineMessage {
+                objectName: "aiDepthUnavailableNote"
+                visible: rk.settingVisible("ai_depth") && rk.gpu.aiDepth === false
+                Layout.leftMargin: Theme.s4
+                Layout.rightMargin: Theme.s4
+                kind: "info"
+                title: "AI depth unavailable on this GPU"
+                text: look.aiDepthWhy + ". Effects that need depth (shadows, haze, focus, GI) are greyed out in Overlay mode; "
+                      + "Inject mode uses the game's own depth and keeps them."
+            }
+            InlineMessage {
                 objectName: "overlayDepthNote"
-                visible: rk.panelMode === "overlay" && !rk.aiDepth && rk.lookNeedsDepth
+                visible: rk.panelMode === "overlay" && !rk.aiDepth && rk.lookNeedsDepth && rk.gpu.aiDepth !== false
                 Layout.leftMargin: Theme.s4
                 Layout.rightMargin: Theme.s4
                 kind: "warn"
@@ -285,15 +304,21 @@ Item {
                     kind: "warn"
                     title: src === "none" ? "The game's depth isn't available here" : "Using AI depth as a fallback"
                     text: src === "none"
-                          ? (rk.aiDepth ? "Depth effects wait; AI depth stands in if the game's depth stays missing."
-                                        : "Depth effects are skipped until the game's depth is found.")
+                          ? (rk.aiDepth && rk.gpu.aiDepth !== false
+                             ? "Depth effects wait; AI depth stands in if the game's depth stays missing."
+                             : "Depth effects are skipped until the game's depth is found."
+                               + (rk.gpu.aiDepth === false ? " (AI fallback: " + look.aiDepthWhy + ")" : ""))
                           : "refrakt found no usable depth in this game, so the AI model stands in (softer edges). "
                             + "It switches back to the game's depth as soon as it appears."
                     Switch {
                         objectName: "aiFallbackSwitch"
                         text: "AI depth fallback"
-                        checked: rk.aiDepth
+                        enabled: rk.gpu.aiDepth !== false
+                        checked: rk.aiDepth && enabled
                         onToggled: rk.aiDepth = checked
+                        ToolTip.visible: fbHover.hovered && !enabled
+                        ToolTip.text: "AI depth unavailable: " + look.aiDepthWhy
+                        HoverHandler { id: fbHover }
                     }
                 }
                 InlineMessage {

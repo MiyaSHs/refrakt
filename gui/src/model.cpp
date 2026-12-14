@@ -71,6 +71,8 @@ QList<EffectMeta> parseEffectsJson(const QByteArray& json, QStringList* errors) 
         m.needs = strList(o.value(QStringLiteral("needs")));
         m.before = strList(o.value(QStringLiteral("before")));
         m.after = strList(o.value(QStringLiteral("after")));
+        const QJsonObject on = o.value(QStringLiteral("optionalNeeds")).toObject();
+        for (auto it = on.begin(); it != on.end(); ++it) m.optionalNeeds.insert(it.key(), it.value().toString());
         m.resolutionScale = o.value(QStringLiteral("resolutionScale")).toDouble(1.0);
         for (const auto& pv : o.value(QStringLiteral("params")).toArray()) {
             QJsonObject po = pv.toObject();

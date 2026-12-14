@@ -1614,7 +1614,8 @@ def cmd_inject(a: argparse.Namespace) -> int:
     cfg = ini_parse(read_config_text()).get("general", {})
     gl, gl_why = resolve_gl_backend(cmd, getattr(a, "gl_backend", None))
     note_gl_backend(gl, gl_why, cmd)
-    smooth = a.smooth_motion or parse_bool(cfg.get("smooth_motion"))
+    caps = gpu_capabilities()
+    smooth = smooth_motion_allowed(a.smooth_motion or parse_bool(cfg.get("smooth_motion")), caps)
     fps = a.fps
     if fps is None and smooth and _cfg_fps(cfg) > 0:
         fps = _cfg_fps(cfg)  # the user's own cap wins over the Smooth Motion cap
@@ -1624,6 +1625,7 @@ def cmd_inject(a: argparse.Namespace) -> int:
         record=a.record, record_every=a.record_every, record_mv=a.record_mv,
         record_gbuffer=a.record_gbuffer, record_trigger=a.record_trigger, gl_backend=gl)
     warn_game_hints(cmd, preset=a.preset)
+    no_ai_depth_env(env_add, caps)  # the AI fallback never runs on the CPU
     if a.dry_run:
         print(" ".join(f"{k}={shlex.quote(v)}" for k, v in env_add.items()), shlex.join(argv))
         return 0
@@ -1685,7 +1687,8 @@ def cmd_run(a: argparse.Namespace) -> int:
         except Exception:  # noqa: BLE001
             pass
     cfg = ini_parse(read_config_text()).get("general", {})
-    smooth = a.smooth_motion or parse_bool(cfg.get("smooth_motion"))
+    caps = gpu_capabilities()
+    smooth = smooth_motion_allowed(a.smooth_motion or parse_bool(cfg.get("smooth_motion")), caps)
     lead = a.frame_lead_us if a.frame_lead_us is not None else parse_lead_us(cfg.get("nested_vblank_lead_us"))
     gl = "native"
     if a.no_gamescope:
@@ -1729,6 +1732,14 @@ def cmd_run(a: argparse.Namespace) -> int:
                                       "upscale_filter": up["filter"],
                                       "upscale_sharpness": up["sharpness"]}))
     warn_game_hints(cmd, preset=a.preset, profile=a.profile)
+    no_ai_depth_env(env_add, caps)
+    try:  # one clear warning; the run always goes on (without AI depth)
+        note = ai_depth_run_note(run_chain(cmd, a.profile), {e["name"]: e for e in load_effects()},
+                                 caps, overlay=not a.no_gamescope)
+    except Exception:  # noqa: BLE001 - advisory
+        note = None
+    if note:
+        warn(note)
     if a.dry_run:
         print(" ".join(f"{k}={shlex.quote(v)}" for k, v in env_add.items()),
               shlex.join(argv))
@@ -1778,6 +1789,217 @@ def warn_secure_mode(gs_path: str) -> None:
 # on/off/status/config
 # --------------------------------------------------------------------------
 
+# --------------------------------------------------------------------------
+# GPU capabilities: AI depth and the NVIDIA-only features (`refrakt gpu`)
+# --------------------------------------------------------------------------
+# AI depth runs in refraktd on ONNX Runtime's CUDA / TensorRT provider, so it
+# needs an NVIDIA GPU with its driver. On AMD / Intel it would fall back to CPU
+# inference, which is far too slow: until a Vulkan inference backend exists,
+# AI depth is reported unavailable there (user decision 2026-12-14). One check
+# for everything: `refrakt status`, `refrakt gpu --json`, refrakt run, the
+# depth-model switch and refrakt-panel (which runs `refrakt gpu --json`).
+
+GPU_VENDOR_VAR = "REFRAKT_GPU_VENDOR"  # tests / QA: pretend nvidia | amd | intel | none
+PCI_VENDORS = {"0x10de": "nvidia", "0x1002": "amd", "0x8086": "intel"}
+AI_DEPTH_NVIDIA_ONLY = "NVIDIA GPU required for now (Vulkan backend in progress)"
+# Set for the game session when AI depth is unavailable: the layer then never
+# reaches a refraktd that would run on the CPU.
+DEPTH_SOCKET_VAR = "REFRAKT_DEPTH_SOCKET"
+NO_DEPTH_SOCKET = "/nonexistent/refrakt-ai-depth-unavailable"
+# Effects that need NVIDIA hardware / NGX (greyed out elsewhere).
+NVIDIA_ONLY_EFFECTS = ("dlss_dlaa", "dlss5")
+# Same name heuristic as refrakt-panel's effectNeedsDepth (gui/src/ui_logic.cpp).
+_DEPTHY_EFFECTS = ("refrakt_gtao", "refrakt_ssgi", "refrakt_ssr", "ssao", "fog_depth", "dof", "debug_depth")
+_DEPTHY_FX = ("crcgi", "mxao", "rtgi", "ssao")
+
+
+def pci_display_vendors(sysfs: Path = Path("/sys/bus/pci/devices")) -> list[str]:
+    """Vendors ("nvidia", "amd", "intel", "0x....") of the display-class PCI devices."""
+    out = []
+    try:
+        devs = sorted(sysfs.iterdir())
+    except OSError:
+        return out
+    for d in devs:
+        try:
+            if not (d / "class").read_text().strip().startswith("0x03"):
+                continue
+            v = (d / "vendor").read_text().strip().lower()
+        except OSError:
+            continue
+        out.append(PCI_VENDORS.get(v, v))
+    return out
+
+
+def nvidia_driver_version(proc: Path = Path("/proc/driver/nvidia/version")) -> str | None:
+    """The loaded NVIDIA kernel driver's version, None if it is not loaded (nouveau, none)."""
+    try:
+        first = proc.read_text().split("\n", 1)[0]
+    except OSError:
+        return None
+    m = re.search(r"\b(\d{3,}\.\d+(?:\.\d+)?)\b", first)
+    return m.group(1) if m else "unknown"
+
+
+def find_ort_lib() -> Path | None:
+    """libonnxruntime refraktd would load (search order of daemon/src/engine.cpp ortLibCandidates)."""
+    import glob
+    cands = []
+    if os.environ.get("REFRAKT_ORT_LIB"):
+        cands.append(os.environ["REFRAKT_ORT_LIB"])
+    dirs = [d for d in (os.environ.get("REFRAKT_ORT_DIR"),) if d]
+    dirs.append(str(data_home() / "refrakt/ort"))
+    for d in dirs:
+        for pat in ("/libonnxruntime.so*", "/lib/libonnxruntime.so*",
+                    "/lib/python3*/site-packages/onnxruntime/capi/libonnxruntime.so*"):
+            cands += sorted(glob.glob(d + pat))
+    for base in (data_home() / "refrakt/venv", data_home() / "dlssnr/depthenv"):
+        cands += sorted(glob.glob(str(base) + "/lib/python3*/site-packages/onnxruntime/capi/libonnxruntime.so*"))
+    cands += ["/usr/lib/libonnxruntime.so.1", "/usr/lib64/libonnxruntime.so.1",
+              "/usr/lib/x86_64-linux-gnu/libonnxruntime.so.1"]
+    for c in cands:
+        if c and os.path.exists(c):
+            return Path(c)
+    return None
+
+
+def ort_gpu_providers(lib: Path | None) -> list[str]:
+    """GPU execution providers shipped next to an ONNX Runtime library ("tensorrt", "cuda")."""
+    if lib is None:
+        return []
+    d = Path(os.path.realpath(lib)).parent
+    return [p for p in ("tensorrt", "cuda") if (d / f"libonnxruntime_providers_{p}.so").exists()]
+
+
+def daemon_provider() -> str | None:
+    """The provider a running refraktd reports (daemon/src/server.cpp writes
+    <socket>.provider): "tensorrt", "cuda", "cpu", ...; None when not running."""
+    sock = Path(os.environ.get(DEPTH_SOCKET_VAR) or (runtime_dir() / "depthd.sock"))
+    if not sock.exists():
+        return None
+    try:
+        return Path(str(sock) + ".provider").read_text().strip() or None
+    except OSError:
+        return None
+
+
+def gpu_capabilities(*, vendor: str | None = None, vendors: list[str] | None = None,
+                     driver: str | None = None, ort: list[str] | None = None,
+                     daemon: str | None = None) -> dict:
+    """{vendor, vendors, nvidia_driver, onnx_gpu_providers, daemon_provider, ai_depth,
+    ai_depth_reason, nvidia, nvidia_reason}. `vendor` (or $REFRAKT_GPU_VENDOR) mocks
+    the machine: "nvidia" = GPU + driver + ORT CUDA provider, "amd" / "intel" / "none"
+    = that GPU only. Without a mock the other arguments default to the real checks.
+    AI depth: a running refraktd reports a GPU provider, or an NVIDIA GPU with its
+    driver loaded plus an ONNX Runtime with the CUDA / TensorRT provider."""
+    mock = (vendor or os.environ.get(GPU_VENDOR_VAR) or "").strip().lower()
+    if mock:
+        vendors = [] if mock == "none" else [mock]
+        driver = "mock" if mock == "nvidia" else None
+        ort = ["cuda"] if mock == "nvidia" else []
+        daemon = None
+    else:
+        vendors = pci_display_vendors() if vendors is None else vendors
+        driver = nvidia_driver_version() if driver is None else driver
+        if ort is None:
+            ort = ort_gpu_providers(find_ort_lib())
+        daemon = daemon_provider() if daemon is None else daemon
+    has_nv = "nvidia" in vendors
+    primary = "nvidia" if has_nv else (vendors[0] if vendors else "none")
+    nvidia = has_nv and bool(driver)
+    if daemon and daemon != "cpu":
+        ai, why = True, f"refraktd runs on {daemon}"
+    elif not has_nv:
+        ai, why = False, AI_DEPTH_NVIDIA_ONLY
+    elif not driver:
+        ai, why = False, "the NVIDIA driver is not loaded (nouveau?): install the NVIDIA driver"
+    elif not ort:
+        ai, why = False, "no ONNX Runtime with the CUDA provider (re-run install.sh)"
+    else:
+        ai, why = True, f"NVIDIA driver {driver}, ONNX Runtime {'/'.join(ort)}"
+    if nvidia:
+        nv_why = f"NVIDIA driver {driver}"
+    elif has_nv:
+        nv_why = "the NVIDIA driver is not loaded"
+    else:
+        nv_why = "NVIDIA GPU required"
+    return {"vendor": primary, "vendors": vendors, "nvidia_driver": driver,
+            "onnx_gpu_providers": ort, "daemon_provider": daemon,
+            "ai_depth": ai, "ai_depth_reason": why,
+            "nvidia": nvidia, "nvidia_reason": nv_why}
+
+
+def effect_needs_depth(name: str, effects: dict[str, dict]) -> bool:
+    """Needs depth to do anything (effects.json "needs", or a known depth .fx)."""
+    e = effects.get(name)
+    if e is not None and "depth" in (e.get("needs") or []):
+        return True
+    if name in _DEPTHY_EFFECTS:
+        return True
+    low = name.lower()
+    return low.startswith("fx:") and any(k in low for k in _DEPTHY_FX)
+
+
+def run_chain(cmd: list[str], profile: str | None = None) -> list[str]:
+    """The chain a launch of `cmd` runs: the per-game profile's, else refrakt.ini's."""
+    pid = profile or profile_id_for_command(cmd)
+    if pid:
+        prof = config_path().parent / "profiles" / f"{pid}.ini"
+        if prof.is_file():
+            pchain = ini_get(prof.read_text(), "general", "chain")
+            if pchain is not None:
+                return parse_list(pchain)
+    return parse_list(ini_get(read_config_text(), "general", "chain"))
+
+
+def ai_depth_run_note(chain: list[str], effects: dict[str, dict], caps: dict, *, overlay: bool) -> str | None:
+    """The one warning for a launch without AI depth, None when nothing is lost.
+    Overlay mode: depth effects get no depth. Inject mode uses the game's depth."""
+    if caps.get("ai_depth") or not overlay:
+        return None
+    need = [n for n in chain if effect_needs_depth(n, effects)]
+    if not need:
+        return None
+    return (f"AI depth unavailable: {caps.get('ai_depth_reason')}. Continuing without it: "
+            f"{', '.join(need)} {'is' if len(need) == 1 else 'are'} skipped in Overlay mode "
+            "(Inject mode uses the game's own depth).")
+
+
+def smooth_motion_allowed(smooth: bool, caps: dict) -> bool:
+    """NVIDIA Smooth Motion is a driver feature: dropped with a note elsewhere."""
+    if smooth and not caps.get("nvidia"):
+        warn(f"NVIDIA Smooth Motion ignored: {caps.get('nvidia_reason')}")
+        return False
+    return smooth
+
+
+def no_ai_depth_env(env_add: dict[str, str], caps: dict) -> None:
+    """No AI depth on this machine: point the layer at no refraktd, so a daemon
+    started by hand never runs the game's depth on the CPU."""
+    if not caps.get("ai_depth") and DEPTH_SOCKET_VAR not in os.environ:
+        env_add[DEPTH_SOCKET_VAR] = NO_DEPTH_SOCKET
+
+
+def gpu_lines(caps: dict) -> list[str]:
+    v = caps.get("vendor", "none")
+    lines = [f"gpu            {v}" + (f" (driver {caps['nvidia_driver']})" if caps.get("nvidia_driver") else "")]
+    lines.append(f"AI depth       {'available' if caps.get('ai_depth') else 'unavailable'}: "
+                 f"{caps.get('ai_depth_reason')}")
+    if not caps.get("nvidia"):
+        lines.append("NVIDIA-only    DLSS/DLAA, DLSS5, NVIDIA low-latency sleep, Smooth Motion, "
+                     f"Frame Warp: unavailable ({caps.get('nvidia_reason')})")
+    return lines
+
+
+def cmd_gpu(a: argparse.Namespace) -> int:
+    caps = gpu_capabilities()
+    if a.json:
+        print(json.dumps(caps))
+    else:
+        print("\n".join(gpu_lines(caps)))
+    return 0
+
+
 # Depth models the panel offers (refraktd REFRAKT_DEPTH_MODEL, by name or file).
 DEPTH_MODELS = {
     "quality": ("refrakt-depth-v11.onnx", "refrakt v11 (quality)"),
@@ -1812,11 +2034,18 @@ def cmd_depth_model(a: argparse.Namespace) -> int:
         models = {k2: {"file": v[0], "title": v[1],
                        "installed": (data_home() / "refrakt/models" / v[0]).exists()}
                   for k2, v in DEPTH_MODELS.items()}
+        caps = gpu_capabilities()
         if a.json:
-            print(json.dumps({"current": k, "file": f, "models": models}))
+            print(json.dumps({"current": k, "file": f, "models": models, "available": caps["ai_depth"],
+                              "reason": caps["ai_depth_reason"]}))
         else:
-            print(f"{k} ({f})")
+            print(f"{k} ({f})" + ("" if caps["ai_depth"] else f" - AI depth unavailable: {caps['ai_depth_reason']}"))
         return 0
+    caps = gpu_capabilities()
+    if not caps["ai_depth"]:
+        # never write a setting that would (re)start refraktd on a CPU-only path
+        print(f"refrakt: AI depth is unavailable here: {caps['ai_depth_reason']}", file=sys.stderr)
+        return 3
     file, title = DEPTH_MODELS[a.choice]
     path = data_home() / "refrakt/models" / file
     if not path.exists():
@@ -1932,20 +2161,26 @@ def format_status(stats: dict) -> str:
 
 def cmd_status(a: argparse.Namespace) -> int:
     cfg = ini_parse(read_config_text()).get("general", {})
-    print(f"config         {config_path()} (enabled={cfg.get('enabled', 'true')}, "
-          f"order={cfg.get('order', 'auto')})")
+    caps = gpu_capabilities()
     p = stats_dir() / "stats.json"
+    stats, why = None, ""
     try:
         stats = json.loads(p.read_text())
     except FileNotFoundError:
-        print(f"no stats ({p} missing) - is a refrakt session running?")
-        return 1
+        why = f"no stats ({p} missing) - is a refrakt session running?"
     except ValueError as e:
-        print(f"stats.json unreadable: {e}")
+        why = f"stats.json unreadable: {e}"
+    if a.json:  # the live stats plus "capabilities" (`refrakt gpu --json`)
+        out = dict(stats) if isinstance(stats, dict) else {"error": why}
+        out["capabilities"] = caps
+        print(json.dumps(out, indent=2))
+        return 0 if stats is not None else 1
+    print(f"config         {config_path()} (enabled={cfg.get('enabled', 'true')}, "
+          f"order={cfg.get('order', 'auto')})")
+    print("\n".join(gpu_lines(caps)))
+    if stats is None:
+        print(why)
         return 1
-    if a.json:
-        print(json.dumps(stats, indent=2))
-        return 0
     try:
         import time
         age = time.time() - p.stat().st_mtime
@@ -2538,8 +2773,11 @@ def make_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("on", help="enable processing (config)")
     sub.add_parser("off", help="disable processing (config)")
-    s = sub.add_parser("status", help="show live stats")
-    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("status", help="show live stats and what this GPU supports")
+    s.add_argument("--json", action="store_true", help="stats.json plus \"capabilities\" (refrakt gpu --json)")
+    g = sub.add_parser("gpu", help="what this machine supports: AI depth (NVIDIA only for now) and the "
+                                   "NVIDIA-only features (DLSS, low-latency sleep, Smooth Motion, Frame Warp)")
+    g.add_argument("--json", action="store_true")
 
     c = sub.add_parser("config", help="get/set/edit the config")
     c.add_argument("action", choices=("get", "set", "edit", "path"))
@@ -2663,7 +2901,7 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_shaders(a)
     if c == "depth-model":
         return cmd_depth_model(a)
-    return {"status": cmd_status, "config": cmd_config, "effects": cmd_effects,
+    return {"status": cmd_status, "gpu": cmd_gpu, "config": cmd_config, "effects": cmd_effects,
             "order": cmd_order, "install": cmd_install, "uninstall": cmd_uninstall,
             "bench-latency": cmd_bench, "preset": cmd_preset}[c](a)
 

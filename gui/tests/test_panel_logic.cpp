@@ -237,6 +237,51 @@ int main() {
             CHECK(settingVisible(k, "inject") && settingVisible(k, "overlay"));
     }
 
+    {   // GPU gate: AI depth NVIDIA-only for now; NVIDIA features (mocked NVIDIA / AMD / none / unknown)
+        const GpuCaps nv = mockGpuCaps("nvidia"), amd = mockGpuCaps("amd"), none = mockGpuCaps("none");
+        const GpuCaps unknown;  // CLI not answered: nothing greyed out
+        CHECK(nv.aiDepth && nv.nvidia && !amd.aiDepth && !amd.nvidia && !none.aiDepth && none.vendor == "none");
+        CHECK(!unknown.known && unknown.aiDepth && unknown.nvidia);
+        for (const char* m : {"overlay", "inject", ""}) {
+            CHECK(!effectGate("ssao", true, false, m, nv).blocked && effectGate("ssao", true, false, m, nv).badge.empty());
+            CHECK(!effectGate("ssao", true, false, m, unknown).blocked);
+            CHECK(!effectGate("dlss_dlaa", false, true, m, nv).blocked);
+            CHECK(effectGate("dlss_dlaa", false, true, m, amd).blocked);  // NVIDIA-only in every mode
+            CHECK(effectGate("dlss5", false, false, m, none).blocked);
+            CHECK(!effectGate("vignette", false, false, m, amd).blocked && effectGate("vignette", false, false, m, amd).badge.empty());
+        }
+        // post (overlay) mode: depth effects disabled with the reason; optional depth runs without
+        EffectGate g = effectGate("refrakt_gtao", true, false, "overlay", amd);
+        CHECK(g.blocked && g.badge == "needs AI depth");
+        CHECK(g.note == "Needs AI depth: NVIDIA GPU required for now (Vulkan backend in progress).");
+        g = effectGate("sharpen", false, true, "overlay", amd);
+        CHECK(!g.blocked && g.badge == "runs without depth" && g.note.find("Runs without depth") == 0);
+        // injector: engine depth, everything available on every vendor
+        g = effectGate("refrakt_gtao", true, false, "inject", amd);
+        CHECK(!g.blocked && g.badge.empty());
+        CHECK(effectGate("sharpen", false, true, "inject", none).badge.empty());
+        // idle: not blocked (the look serves Inject games too) but labelled
+        g = effectGate("ssao", true, false, "", amd);
+        CHECK(!g.blocked && g.badge == "Inject mode only" && g.note.find("game's own depth") != std::string::npos);
+        // NVIDIA GPU without the ONNX Runtime GPU provider: the real reason, NVIDIA features stay
+        GpuCaps noOrt = nv;
+        noOrt.aiDepth = false;
+        noOrt.aiDepthReason = "no ONNX Runtime with the CUDA provider (re-run install.sh)";
+        CHECK(effectGate("ssao", true, false, "overlay", noOrt).note.find("ONNX Runtime") != std::string::npos);
+        CHECK(!effectGate("dlss_dlaa", false, true, "overlay", noOrt).blocked);
+        CHECK(!settingAvailable("depth_model", noOrt) && settingAvailable("nv_sleep", noOrt));
+        // settings
+        for (const char* k : {"ai_depth", "ai_fallback", "depth_model", "nv_sleep", "smooth_motion", "dlss5", "nvidia_files", "framewarp"}) {
+            CHECK(settingAvailable(k, nv) && settingAvailable(k, unknown) && settingUnavailableText(k, nv).empty());
+            CHECK(!settingAvailable(k, amd) && !settingAvailable(k, none) && !settingUnavailableText(k, amd).empty());
+        }
+        for (const char* k : {"latency", "frame_lead", "upscale", "shaders", "engine_depth"})
+            CHECK(settingAvailable(k, amd) && settingAvailable(k, none));
+        CHECK(settingUnavailableText("ai_depth", amd) ==
+              "AI depth unavailable: NVIDIA GPU required for now (Vulkan backend in progress).");
+        CHECK(settingUnavailableText("nv_sleep", amd).find("queue limiter") != std::string::npos);
+    }
+
     {   // preset availability (rule owned by `refrakt preset list --json --all`)
         PresetAvailability a;
         CHECK(presetVisible(a, "Film", ""));  // CLI not run yet: everything shown

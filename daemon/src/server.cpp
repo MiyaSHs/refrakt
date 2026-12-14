@@ -318,6 +318,17 @@ void handleFrame(Engine& e, Preparer& prep, Watchdog& wd, Client& c, const rdp_f
     }
   }
 }
+// Capability report for `refrakt gpu` / the panel: "<socket>.provider" holds
+// the execution provider frames run on ("tensorrt", "cuda", "cpu", ...),
+// rewritten when it changes (TensorRT swap-in), removed on exit.
+static void writeProviderReport(const std::string& sock, const char* provider) {
+  const std::string f = sock + ".provider", tmp = f + ".tmp";
+  if (FILE* fp = fopen(tmp.c_str(), "w")) {
+    fprintf(fp, "%s\n", provider);
+    fclose(fp);
+    rename(tmp.c_str(), f.c_str());
+  }
+}
 }  // namespace
 
 std::string defaultSocketPath() {
@@ -373,6 +384,8 @@ int runServer(Engine& engine, const std::string& path, uint32_t defW, uint32_t d
   Preparer prep(engine);
   if (defW && defH) prep.ensure(defW, defH, verbose);  // warm-up off the socket loop
   fprintf(stderr, "refraktd: listening on %s (%s)\n", path.c_str(), engine.providerName());
+  std::string reported = engine.providerName();
+  writeProviderReport(path, reported.c_str());
 
   std::vector<std::unique_ptr<Client>> clients;
   while (!g_stop) {
@@ -380,6 +393,10 @@ int runServer(Engine& engine, const std::string& path, uint32_t defW, uint32_t d
       fprintf(stderr, "refraktd: stopping after a fatal CUDA error (%s)\n", engine.poisonReason().c_str());
       rc = 3;
       break;
+    }
+    if (reported != engine.providerName()) {
+      reported = engine.providerName();
+      writeProviderReport(path, reported.c_str());
     }
     std::vector<pollfd> pfds;
     pfds.push_back({lfd, POLLIN, 0});
@@ -447,6 +464,7 @@ int runServer(Engine& engine, const std::string& path, uint32_t defW, uint32_t d
   wd.arm(30.0);
   close(lfd);
   unlink(path.c_str());
+  unlink((path + ".provider").c_str());
   for (auto& c : clients) {
     releaseClient(engine, *c);
     close(c->fd);

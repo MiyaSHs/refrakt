@@ -816,5 +816,102 @@ class GlBackend(unittest.TestCase):
         self.assertTrue(ok)
 
 
+class GpuCapabilities(unittest.TestCase):
+    """AI depth / NVIDIA-only features by machine (mocked: NVIDIA, AMD, none)."""
+
+    def setUp(self):
+        self.old = os.environ.pop("REFRAKT_GPU_VENDOR", None)
+
+    def tearDown(self):
+        os.environ.pop("REFRAKT_GPU_VENDOR", None)
+        if self.old is not None:
+            os.environ["REFRAKT_GPU_VENDOR"] = self.old
+
+    def test_mock_vendors(self):
+        nv = R.gpu_capabilities(vendor="nvidia")
+        self.assertTrue(nv["ai_depth"] and nv["nvidia"])
+        amd = R.gpu_capabilities(vendor="amd")
+        self.assertFalse(amd["ai_depth"] or amd["nvidia"])
+        self.assertEqual(amd["vendor"], "amd")
+        self.assertIn("NVIDIA GPU required for now (Vulkan backend in progress)", amd["ai_depth_reason"])
+        none = R.gpu_capabilities(vendor="none")
+        self.assertEqual((none["vendor"], none["ai_depth"], none["nvidia"]), ("none", False, False))
+        os.environ["REFRAKT_GPU_VENDOR"] = "intel"
+        self.assertEqual(R.gpu_capabilities()["vendor"], "intel")
+
+    def test_real_inputs(self):
+        c = R.gpu_capabilities(vendors=["nvidia"], driver="580.1", ort=["cuda"], daemon="")
+        self.assertTrue(c["ai_depth"])
+        c = R.gpu_capabilities(vendors=["nvidia"], driver="580.1", ort=[], daemon="")
+        self.assertFalse(c["ai_depth"])
+        self.assertTrue(c["nvidia"])  # DLSS etc. still fine
+        self.assertIn("ONNX Runtime", c["ai_depth_reason"])
+        c = R.gpu_capabilities(vendors=["nvidia"], driver="", ort=["cuda"], daemon="")
+        self.assertFalse(c["ai_depth"] or c["nvidia"])
+        # hybrid laptop: the NVIDIA dGPU counts
+        c = R.gpu_capabilities(vendors=["intel", "nvidia"], driver="580.1", ort=["cuda"], daemon="")
+        self.assertEqual(c["vendor"], "nvidia")
+        # refraktd reporting a GPU provider wins (a future Vulkan backend on AMD), CPU never does
+        c = R.gpu_capabilities(vendors=["amd"], driver="", ort=[], daemon="vulkan")
+        self.assertTrue(c["ai_depth"])
+        self.assertFalse(c["nvidia"])
+        c = R.gpu_capabilities(vendors=["amd"], driver="", ort=[], daemon="cpu")
+        self.assertFalse(c["ai_depth"])
+
+    def test_pci_and_driver(self):
+        with tempfile.TemporaryDirectory() as t:
+            for name, cls, ven in (("0000:01:00.0", "0x030000", "0x1002"), ("0000:00:1f.3", "0x040300", "0x8086"),
+                                   ("0000:02:00.0", "0x030200", "0x10de")):
+                d = Path(t) / name
+                d.mkdir()
+                (d / "class").write_text(cls + "\n")
+                (d / "vendor").write_text(ven + "\n")
+            self.assertEqual(R.pci_display_vendors(Path(t)), ["amd", "nvidia"])
+            v = Path(t) / "version"
+            v.write_text("NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  620.85.02  Release Build\n")
+            self.assertEqual(R.nvidia_driver_version(v), "620.85.02")
+            self.assertIsNone(R.nvidia_driver_version(Path(t) / "missing"))
+            lib = Path(t) / "libonnxruntime.so.1.23"
+            lib.write_text("")
+            self.assertEqual(R.ort_gpu_providers(lib), [])
+            (Path(t) / "libonnxruntime_providers_cuda.so").write_text("")
+            self.assertEqual(R.ort_gpu_providers(lib), ["cuda"])
+
+    def test_run_note_and_env(self):
+        effects = {"ssao": {"name": "ssao", "needs": ["depth"]}, "sharpen": {"name": "sharpen", "needs": []}}
+        amd, nv = R.gpu_capabilities(vendor="amd"), R.gpu_capabilities(vendor="nvidia")
+        note = R.ai_depth_run_note(["sharpen", "ssao", "fx:qUINT/MXAO.fx:MXAO"], effects, amd, overlay=True)
+        self.assertIn("AI depth unavailable", note)
+        self.assertIn("ssao, fx:qUINT/MXAO.fx:MXAO are skipped", note)
+        self.assertIn("Continuing without it", note)
+        self.assertIsNone(R.ai_depth_run_note(["sharpen"], effects, amd, overlay=True))
+        self.assertIsNone(R.ai_depth_run_note(["ssao"], effects, amd, overlay=False))  # Inject: engine depth
+        self.assertIsNone(R.ai_depth_run_note(["ssao"], effects, nv, overlay=True))
+        env = {}
+        os.environ.pop(R.DEPTH_SOCKET_VAR, None)
+        R.no_ai_depth_env(env, amd)
+        self.assertEqual(env[R.DEPTH_SOCKET_VAR], R.NO_DEPTH_SOCKET)  # no CPU refraktd
+        env = {}
+        R.no_ai_depth_env(env, nv)
+        self.assertEqual(env, {})
+
+    def test_cli_gpu_json_and_depth_model(self):
+        import contextlib
+        import io
+        os.environ["REFRAKT_GPU_VENDOR"] = "amd"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(R.main(["gpu", "--json"]), 0)
+        d = json.loads(out.getvalue())
+        self.assertEqual((d["vendor"], d["ai_depth"], d["nvidia"]), ("amd", False, False))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(R.main(["depth-model", "fast", "--no-restart"]), 3)  # never (re)starts refraktd
+        self.assertIn("unavailable", err.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(R.smooth_motion_allowed(True, d))
+        self.assertTrue(R.smooth_motion_allowed(True, R.gpu_capabilities(vendor="nvidia")))
+
+
 if __name__ == "__main__":
     unittest.main()

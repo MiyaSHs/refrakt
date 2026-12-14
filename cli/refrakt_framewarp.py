@@ -151,6 +151,10 @@ def resolve(gid: str, check: bool = True) -> dict:
 
 
 def cmd_install(a: argparse.Namespace) -> int:
+    caps = RF.gpu_capabilities() if RF is not None and hasattr(RF, "gpu_capabilities") else {"nvidia": True}
+    if not caps.get("nvidia"):  # Reflex 2 Frame Warp is NVIDIA's (NGX): it would do nothing here
+        print(f"refrakt framewarp: Frame Warp needs an NVIDIA GPU ({caps.get('nvidia_reason')})", file=sys.stderr)
+        return 3
     g = resolve(a.game)
     if not g["inject"]["allowed"]:
         print(f"refrakt framewarp: refused for {g['name']}: {g['inject']['reason']}", file=sys.stderr)

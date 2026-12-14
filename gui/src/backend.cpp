@@ -166,6 +166,7 @@ Backend::Backend(QObject* parent) : QObject(parent) {
     connect(chain_, &QAbstractItemModel::rowsMoved, this, &Backend::rebuildEffectGroups);
     reloadAll();
     refreshPresetAvailability();
+    refreshGpu();
     pollStats();
     // Cached game list first (instant), then a fresh scan.
     QFile cache(gamesCachePath());
@@ -234,6 +235,10 @@ void Backend::setEnabled(bool on) {
 
 void Backend::setAiDepth(bool on) {
     if (on == aiDepth()) return;
+    if (on && !caps_.aiDepth) {  // the switch is greyed out; never ask for CPU inference
+        emit toast(qs(settingUnavailableText("ai_depth", caps_)), true);
+        return;
+    }
     edit([on](IniDoc& d) { d.set("depth", "enabled", on ? "true" : "false"); }, true);
     updateStatus();
     if (panelMode() == QLatin1String("inject"))
@@ -400,6 +405,10 @@ void Backend::setEffectEnabled(const QString& name, bool on) {
 }
 
 void Backend::setEffectOn(const QString& name, bool on) {
+    if (on && gateFor(name).blocked) {  // greyed out in the Look tab; switching off always works
+        emit toast(qs(gateFor(name).note), true);
+        return;
+    }
     if (chain_->indexOf(name) >= 0) setEffectEnabled(name, on);
     else if (on) addEffect(name);
 }
@@ -465,7 +474,11 @@ void Backend::rebuildEffectGroups() {
         const bool on = r && r->enabled;
         QString cost;
         if (on && r->costMs >= 0) cost = QStringLiteral("%1 ms").arg(r->costMs, 0, 'f', r->costMs < 1 ? 2 : 1);
+        const EffectGate g = gateFor(name);
         return QVariantMap{{"name", name},
+                           {"blocked", g.blocked},
+                           {"gateBadge", qs(g.badge)},
+                           {"gateNote", qs(g.note)},
                            {"title", qs(i.title)},
                            {"description", qs(i.description)},
                            {"active", on},
@@ -553,6 +566,10 @@ void Backend::refreshDepthModel() {
 }
 
 void Backend::setDepthModel(const QString& key) {
+    if (!caps_.aiDepth) {  // `refrakt depth-model` refuses too: refraktd never starts here
+        emit toast(qs(settingUnavailableText("depth_model", caps_)), true);
+        return;
+    }
     setBusy(QStringLiteral("Switching the depth model…"));
     runCli({QStringLiteral("depth-model"), key}, [this](int code, const QByteArray&, const QByteArray& err) {
         setBusy({});
@@ -623,6 +640,12 @@ QVariantList Backend::params(const QString& effect) const {
     const QList<ParamMeta>* list = paramList(effect);
     if (!list) return out;
     const std::string sec = effSection(effect);
+    // The parameter that requests optional depth (sharpen start_depth) does nothing without it.
+    const EffectMeta* em = cat_.find(effect);
+    const QString depthGate = em && em->optionalNeeds.contains(QStringLiteral("depth")) && !caps_.aiDepth &&
+                                      panelMode() != QLatin1String("inject")
+                                  ? em->optionalNeeds.value(QStringLiteral("depth"))
+                                  : QString();
     for (const ParamMeta& p : *list) {
         double cur = p.def;
         bool set = false;
@@ -651,7 +674,10 @@ QVariantList Backend::params(const QString& effect) const {
                            {"unit", p.unit},
                            {"scale", p.scale},
                            {"group", p.group},
-                           {"choices", p.choices}};
+                           {"choices", p.choices},
+                           {"unavailable", !depthGate.isEmpty() && p.name == depthGate
+                                               ? QStringLiteral("Needs AI depth (Overlay mode): ") + qs(kAiDepthNvidiaOnly) + QLatin1Char('.')
+                                               : QString()}};
     }
     return out;
 }
@@ -1148,7 +1174,7 @@ bool Backend::settingVisible(const QString& setting) const {
 // Inject: the game's depth (the AI model is only a fallback), so depth effects
 // run whatever the AI switch says. Overlay / idle: the AI switch decides.
 bool Backend::depthUsable() const {
-    return panelMode() == QLatin1String("inject") || aiDepth();
+    return panelMode() == QLatin1String("inject") || (aiDepth() && caps_.aiDepth);
 }
 
 // Inject: engine motion when the game gives it (engine-reproject), else the
@@ -1226,7 +1252,10 @@ void Backend::updateStatus() {
     needsMotion_ = needsMotion;
     const std::string mode = live_ ? ss(stats_.mode) : std::string();
     const bool depthd = QFileInfo::exists(runtimeDir() + QStringLiteral("/depthd.sock"));
-    DepthStatus ds = depthStatus(mode, ss(stats_.depthSource), needsDepth, depthd, aiDepth(), slist(stats_.warnings));
+    DepthStatus ds = depthStatus(mode, ss(stats_.depthSource), needsDepth, depthd, aiDepth() && caps_.aiDepth,
+                                 slist(stats_.warnings));
+    if (!caps_.aiDepth && mode != "injector" && ds.detail.find("AI depth is off") != std::string::npos)
+        ds.detail = std::string("AI depth unavailable (") + kAiDepthNvidiaOnly + "): depth effects are skipped";
     depthSource_ = qs(ds.source);
     depthOk_ = ds.ok;
     depthDetail_ = qs(ds.detail);
@@ -1235,7 +1264,63 @@ void Backend::updateStatus() {
     motionOk_ = ms.ok;
     motionDetail_ = qs(ms.detail);
     updateHints();
+    if (panelMode() != gateMode_) {  // the AI-depth gate depends on the mode
+        gateMode_ = panelMode();
+        rebuildEffectGroups();
+    }
     emit statsChanged();
+}
+
+// ---- GPU capabilities ------------------------------------------------------------
+
+QVariantMap Backend::gpu() const {
+    return {{"known", caps_.known},          {"vendor", qs(caps_.vendor)},
+            {"aiDepth", caps_.aiDepth},      {"nvidia", caps_.nvidia},
+            {"aiDepthReason", qs(caps_.aiDepthReason)}, {"nvidiaReason", qs(caps_.nvidiaReason)}};
+}
+
+bool Backend::settingAvailable(const QString& s) const { return refrakt::panel::settingAvailable(ss(s), caps_); }
+
+QString Backend::unavailableText(const QString& s) const { return qs(settingUnavailableText(ss(s), caps_)); }
+
+EffectGate Backend::gateFor(const QString& name) const {
+    const EffectMeta* m = cat_.find(name);
+    const bool needs = effectNeedsDepth(ss(name), m ? slist(m->needs) : std::vector<std::string>{});
+    const bool optional = m && m->optionalNeeds.contains(QStringLiteral("depth"));
+    return effectGate(ss(name), needs, optional, ss(panelMode()), caps_);
+}
+
+void Backend::setGpuOverride(const QString& vendor) {
+    gpuOverride_ = vendor;
+    refreshGpu();
+}
+
+void Backend::refreshGpu() {
+    auto apply = [this](const GpuCaps& c) {
+        caps_ = c;
+        effectGroups_.clear();  // re-gate every effect
+        rebuildEffectGroups();
+        emit gpuChanged();
+    };
+    QString mock = gpuOverride_.isEmpty() ? qEnvironmentVariable("REFRAKT_GPU_VENDOR") : gpuOverride_;
+    if (!mock.isEmpty()) {
+        apply(mockGpuCaps(ss(mock.trimmed().toLower())));
+        return;
+    }
+    runCli({QStringLiteral("gpu"), QStringLiteral("--json")}, [this, apply](int code, const QByteArray& out, const QByteArray&) {
+        if (!gpuOverride_.isEmpty()) return;  // a mock set meanwhile (tests) wins
+        const QJsonObject o = QJsonDocument::fromJson(out).object();
+        GpuCaps c;  // unknown: everything offered
+        if (code == 0 && o.contains(QStringLiteral("ai_depth"))) {
+            c.known = true;
+            c.vendor = ss(o.value(QStringLiteral("vendor")).toString());
+            c.aiDepth = o.value(QStringLiteral("ai_depth")).toBool(true);
+            c.nvidia = o.value(QStringLiteral("nvidia")).toBool(true);
+            c.aiDepthReason = ss(o.value(QStringLiteral("ai_depth_reason")).toString());
+            c.nvidiaReason = ss(o.value(QStringLiteral("nvidia_reason")).toString());
+        }
+        apply(c);
+    }, 15000);
 }
 
 // ---- per-game hints ----------------------------------------------------------------
@@ -1342,6 +1427,21 @@ QString Backend::summary() const {
     for (const char* k : {"ai_depth", "estimated_motion", "depth_model", "frame_lead", "upscale", "engine_depth", "engine_motion"})
         if (settingVisible(QLatin1String(k))) shown << QLatin1String(k);
     out << QStringLiteral("mode settings shown: ") + shown.join(QStringLiteral(", "));
+    out << QStringLiteral("gpu: %1%2, AI depth %3, NVIDIA features %4")
+               .arg(caps_.vendor.empty() ? QStringLiteral("?") : qs(caps_.vendor), caps_.known ? QString() : QStringLiteral(" (unknown)"),
+                    caps_.aiDepth ? QStringLiteral("yes") : QStringLiteral("no"), caps_.nvidia ? QStringLiteral("yes") : QStringLiteral("no"));
+    QStringList blocked, nodepth;
+    for (const auto& m : cat_.list) {
+        const EffectGate g = gateFor(m.name);
+        if (g.blocked) blocked << m.name;
+        else if (!g.badge.empty()) nodepth << m.name + QStringLiteral(" (") + qs(g.badge) + QLatin1Char(')');
+    }
+    out << QStringLiteral("effects greyed out: ") + blocked.join(QStringLiteral(", "));
+    out << QStringLiteral("effects marked: ") + nodepth.join(QStringLiteral(", "));
+    QStringList na;
+    for (const char* k : {"ai_depth", "ai_fallback", "depth_model", "nv_sleep", "smooth_motion", "dlss5", "nvidia_files", "framewarp"})
+        if (!settingAvailable(QLatin1String(k))) na << QLatin1String(k);
+    out << QStringLiteral("settings greyed out: ") + na.join(QStringLiteral(", "));
     out << QStringLiteral("latency: ") + latencyLabel() +
                QStringLiteral(", frame lead %1 us, smooth motion %2").arg(leadUs()).arg(smoothMotion() ? "on" : "off");
     out << QStringLiteral("games: %1%2").arg(games_.size()).arg(gamesError_.isEmpty() ? QString() : QStringLiteral(" (error: ") + gamesError_ + QLatin1Char(')'));

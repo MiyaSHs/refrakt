@@ -119,6 +119,50 @@ if gui_enabled
       ['look_hints', 'look', ['--game', 'steam_10'],
        'gameHints,applyHintsButton', ''],
     ]
+    # GPU gate (user 2026-12-14): AI depth is NVIDIA-only until the Vulkan
+    # inference backend lands; NVIDIA features need an NVIDIA GPU. Mocked with
+    # --gpu-vendor: greyed out (disabled, not hidden) on AMD / no GPU, untouched
+    # on NVIDIA; Inject mode keeps engine-depth effects on every vendor.
+    _gpu_tests = [
+      # name, page, extra args, shown, hidden, disabled
+      ['look_amd_overlay', 'look', ['--gpu-vendor', 'amd', '--stats-json', files('tests/stats-overlay.json')],
+       'aiDepthUnavailableNote,aiDepthSwitch', 'overlayDepthNote',
+       'aiDepthSwitch,effectSwitch_refrakt_gtao,effectSwitch_ssao,effectSwitch_dlss5'],
+      ['look_amd_inject', 'look', ['--gpu-vendor', 'amd', '--stats-json', files('tests/stats-inject-nodepth.json')],
+       'gameInputs,engineDepthNote', 'aiDepthUnavailableNote,estimatedInputs', 'aiFallbackSwitch,effectSwitch_dlss5'],
+      ['look_none_idle', 'look', ['--gpu-vendor', 'none'],
+       'aiDepthUnavailableNote', '', 'aiDepthSwitch,effectSwitch_dlss_dlaa'],
+      ['settings_amd', 'settings', ['--gpu-vendor', 'amd', '--mode', 'overlay'],
+       'depthModelCard,depthModelUnavailable', '',
+       'smoothMotionSwitch,latLowestRadio,depthModel_quality,dlss5Refresh,nvFilesRefresh'],
+      ['settings_nvidia', 'settings', ['--gpu-vendor', 'nvidia', '--mode', 'overlay'],
+       'depthModelCard', 'depthModelUnavailable', ''],
+      ['look_nvidia', 'look', ['--gpu-vendor', 'nvidia', '--stats-json', files('tests/stats-overlay.json')],
+       'overlayDepthNote', 'aiDepthUnavailableNote', ''],
+    ]
+    foreach _t : _gpu_tests
+      _ini = configure_file(input : 'tests/modes.ini', output : 'gpu-' + _t[0] + '.ini', copy : true)
+      test('gui_panel_gpu_' + _t[0], refrakt_panel,
+        args : ['--selftest', '--page', _t[1], '--games-json', files('tests/games.json'),
+                '--screenshot', _st / 'gpu-' + _t[0] + '.png',
+                '--expect-shown', _t[3], '--expect-hidden', _t[4], '--expect-disabled', _t[5]] + _t[2],
+        env : {'QT_QPA_PLATFORM' : 'offscreen', 'REFRAKT_CONFIG' : _ini.full_path(),
+               'REFRAKT_EFFECTS_DIR' : meson.project_source_root() / 'shaders' / 'effects',
+               'XDG_RUNTIME_DIR' : _st / 'run', 'XDG_CACHE_HOME' : _st / 'cache',
+               'REFRAKT_CLI' : '/nonexistent', 'REFRAKT_PRESETS_DIR' : meson.project_source_root() / 'data' / 'presets'},
+        suite : 'gui', timeout : 60)
+    endforeach
+    # text fit with every gate note shown (AMD, Overlay mode)
+    test('gui_panel_text_fit_amd', refrakt_panel,
+      args : ['--selftest', '--page', 'look', '--check-text', '--size', '480x800', '--gpu-vendor', 'amd',
+              '--mode', 'overlay', '--screenshot', _st / 'text-fit-amd.png'],
+      env : {'QT_QPA_PLATFORM' : 'offscreen', 'REFRAKT_CONFIG' : _st / 'refrakt-textfit.ini',
+             'REFRAKT_EFFECTS_DIR' : meson.project_source_root() / 'shaders' / 'effects',
+             'XDG_RUNTIME_DIR' : _st / 'run', 'XDG_CACHE_HOME' : _st / 'cache',
+             'XDG_CONFIG_HOME' : _st / 'config',
+             'REFRAKT_CLI' : '/nonexistent', 'REFRAKT_PRESETS_DIR' : meson.project_source_root() / 'data' / 'presets'},
+      suite : 'gui', timeout : 120)
+
     foreach _t : _mode_tests
       _ini = configure_file(input : 'tests/modes.ini', output : 'modes-' + _t[0] + '.ini', copy : true)
       test('gui_panel_mode_' + _t[0], refrakt_panel,

@@ -29,6 +29,8 @@ Rectangle {
     readonly property bool hasHelp: (p.help || "") !== ""
     readonly property var choices: p.choices || []
     readonly property bool isChoice: !p.isBool && choices.length > 0
+    // "" or why this setting does nothing here (sharpen's depth start without AI depth)
+    readonly property string unavailable: p.unavailable || ""
     readonly property bool focusedInside: (sl.activeFocus || sw.activeFocus || cb.activeFocus || resetBtn.activeFocus || helpBtn.activeFocus)
     property bool showHelp: false
     readonly property real cur: p.isBool ? (sw.checked ? 1 : 0) : sl.value
@@ -130,6 +132,7 @@ Rectangle {
             Slider {
                 id: sl
                 objectName: "paramSlider"
+                enabled: pr.unavailable === ""
                 visible: !pr.p.isBool && !pr.isChoice
                 Layout.fillWidth: true
                 from: pr.p.min
@@ -143,6 +146,7 @@ Rectangle {
             Switch {
                 id: sw
                 objectName: "paramSwitch"
+                enabled: pr.unavailable === ""
                 visible: pr.p.isBool === true
                 text: checked ? "On" : "Off"
                 onToggled: rk.setParam(pr.effect, pr.p.key, checked ? 1 : 0)
@@ -152,6 +156,7 @@ Rectangle {
             ComboBox {
                 id: cb
                 objectName: "paramChoice"
+                enabled: pr.unavailable === ""
                 visible: pr.isChoice
                 model: pr.choices
                 Layout.fillWidth: true
@@ -181,6 +186,15 @@ Rectangle {
                   + "default " + (pr.p.isBool ? pr.fmtBool(pr.p.def) : pr.fmt(pr.p.def))
             wrapMode: Text.WordWrap
             color: Theme.subtext
+            font.pointSize: Theme.fCaption
+        }
+        Label {
+            objectName: "paramUnavailable"
+            Layout.fillWidth: true
+            visible: pr.unavailable !== ""
+            text: pr.unavailable
+            wrapMode: Text.WordWrap
+            color: Theme.warn
             font.pointSize: Theme.fCaption
         }
         Label {
