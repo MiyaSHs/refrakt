@@ -90,6 +90,7 @@ struct Client {
   size_t mapSize = 0;
   cu::CUexternalMemory ext = nullptr;  // VK_OPAQUE_FD
   cu::CUdeviceptr dptr = 0;
+  void* vkMem = nullptr;  // VK_OPAQUE_FD imported into the Vulkan backend
   RangeTracker range;
   uint32_t nStatus[8] = {};
   std::vector<float> okMs;
@@ -182,7 +183,9 @@ bool sendRaw(int fd, const void* p, size_t n) { return send(fd, p, n, MSG_NOSIGN
 void releaseClient(Engine& e, Client& c) {
   // Frames run synchronously, but an error path or a frame of this client still
   // draining must not outlive its memory: wait for the engine stream first.
-  if (c.map || c.ext) e.syncStream();
+  if (c.map || c.ext || c.vkMem) e.syncStream();
+  if (c.vkMem) e.vkRelease(c.vkMem);
+  c.vkMem = nullptr;
   if (c.map) munmap(c.map, c.mapSize);
   c.map = nullptr;
   if (c.ext) {
@@ -222,6 +225,17 @@ uint32_t handleHello(Engine& e, Preparer& prep, Client& c, const rdp_hello& h, s
     if (p == MAP_FAILED) return RDP_ERR_IMPORT;
     c.map = static_cast<uint8_t*>(p);
     c.mapSize = h.mem_size;
+  } else if (h.transport == RDP_TRANSPORT_VK_OPAQUE_FD && e.vulkan()) {
+    // Vulkan backend: import the layer's memory into our own Vulkan device (no CUDA).
+    uint64_t inOff[RDP_MAX_SLOTS], outOff[RDP_MAX_SLOTS];
+    const uint64_t bufSize = rdp_layout(h.width, h.height, h.slots, inOff, outOff);
+    std::string ierr;
+    c.vkMem = e.vkImport(memfd, bufSize, h.mem_size, (h.flags & RDP_HELLO_FLAG_DEDICATED) != 0, ierr);
+    if (!c.vkMem) {  // on success the driver owns the fd
+      close(memfd);
+      fprintf(stderr, "refraktd: vulkan import: %s\n", ierr.c_str());
+      return RDP_ERR_IMPORT;
+    }
   } else if (h.transport == RDP_TRANSPORT_VK_OPAQUE_FD) {
     if (!e.gpu()) {
       close(memfd);
@@ -281,7 +295,9 @@ void handleFrame(Engine& e, Preparer& prep, Watchdog& wd, Client& c, const rdp_f
     std::string err;
     bool ok;
     GpuScope gs(wd);
-    if (c.map)
+    if (c.vkMem)
+      ok = e.runVk(c.vkMem, c.hello.in_offset[f.slot], c.hello.out_offset[f.slot], c.range, err);
+    else if (c.map)
       ok = e.runHost(c.map + c.hello.in_offset[f.slot],
                      reinterpret_cast<uint16_t*>(c.map + c.hello.out_offset[f.slot]), c.range, err);
     else

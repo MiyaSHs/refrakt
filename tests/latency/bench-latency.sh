@@ -113,16 +113,17 @@ INNER
 chmod +x "$inner"
 
 sock="refrakt-bench-$$"
-kwin=(kwin_wayland --virtual --xwayland --no-lockscreen --no-global-shortcuts
-      --socket "$sock" --width "$w" --height "$h" --exit-with-session "$inner")
-# Own D-Bus session so the nested KWin never talks to the real Plasma session.
-if command -v dbus-run-session >/dev/null; then
-  kwin=(dbus-run-session -- "${kwin[@]}")
-fi
+# Hidden kwin (own D-Bus session, never the real Plasma session) through the shared helper, which
+# proves its Wayland socket + Xwayland display; the bench script then runs as its client (kwin 6.8
+# does not start --exit-with-session scripts).
+HDSH=$here/../../tools/lib/hidden-display.sh
+. "$HDSH"
 echo "running headless bench in $out (log: $out/inner.log, kwin: $out/kwin.log)"
-env -u WAYLAND_DISPLAY -u DISPLAY -u REFRAKT -u REFRAKT_MODE \
-  QT_QPA_PLATFORM=offscreen KWIN_COMPOSE=O2 \
-  timeout -s KILL $(( frames / 5 + 180 )) "${kwin[@]}" >"$out/kwin.log" 2>&1 || true
+hd_start --socket "$sock" --width "$w" --height "$h" --log "$out/kwin.log" \
+  --setenv KWIN_COMPOSE=O2 --setenv QT_QPA_PLATFORM=offscreen || exit 3
+trap hd_stop EXIT
+env -u REFRAKT -u REFRAKT_MODE WAYLAND_DISPLAY="$HD_WAYLAND_DISPLAY" DISPLAY="$HD_DISPLAY" \
+  timeout -s KILL $(( frames / 5 + 180 )) "$HDSH" exec -- bash "$inner" || true
 
 args=()
 for n in direct-wp nested-wp refrakt-wp direct-fifo nested-fifo refrakt-fifo; do

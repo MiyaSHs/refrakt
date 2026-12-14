@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: MIT-0
+// refraktd Vulkan depth backend: dense fp16 GEMM with VK_NV_cooperative_matrix2 (NVIDIA).
+//   C[M,N] = A[M,K] * B[K,N]; A fp16 row-major [M, lda], B fp16 [K, ldb] (zero padded),
+// workgroup-scope matrices + tensor layouts (the driver stages and bounds-checks tiles).
+// Epilogue flags as vkd_gemm.comp (subset: bias, ReLU, GELU, fp32 layer-scale residual,
+// fp16 residual, fp32 out).
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_NV_cooperative_matrix2 : require
+
+layout(local_size_x_id = 5) in;  // 128 or 256
+
+layout(constant_id = 0) const uint BM = 64;
+layout(constant_id = 1) const uint BN = 64;
+layout(constant_id = 2) const uint BK = 32;
+layout(constant_id = 3) const uint EPI = 0;
+
+const uint E_BIAS = 1u, E_RELU = 2u, E_GELU = 4u, E_RESF32 = 8u, E_RES1 = 16u, E_OUTF32 = 256u;
+
+layout(push_constant) uniform PC {
+  uint M, N, K, lda, ldb, ldc, outRowOff, reluIn;
+} pc;
+
+layout(std430, binding = 0) readonly buffer BufA { float16_t a[]; };
+layout(std430, binding = 1) readonly buffer BufB { float16_t b[]; };
+layout(std430, binding = 2) readonly buffer BufBias { float bias[]; };
+layout(std430, binding = 3) buffer BufO16 { float16_t o16[]; };
+layout(std430, binding = 3) buffer BufO32 { float o32[]; };
+layout(std430, binding = 4) readonly buffer BufR16 { float16_t r16[]; };
+layout(std430, binding = 5) readonly buffer BufG { float gamma[]; };
+
+float gelu(float x) {
+  float z = abs(x) * 0.70710678;
+  float t = 1.0 / (1.0 + 0.3275911 * z);
+  float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-z * z);
+  return 0.5 * x * (1.0 + sign(x) * y);
+}
+
+float epi(const in uint32_t row, const in uint32_t col, const in float v, const in uint m0, const in uint n0) {
+  uint m = m0 + row, n = n0 + col;
+  if (m >= pc.M || n >= pc.N) return 0.0;
+  float x = v;
+  if ((EPI & E_BIAS) != 0u) x += bias[n];
+  if ((EPI & E_GELU) != 0u) x = gelu(x);
+  if ((EPI & E_RELU) != 0u) x = max(x, 0.0);
+  uint idx = (m + pc.outRowOff) * pc.ldc + n;
+  if ((EPI & E_RESF32) != 0u) x = o32[idx] + gamma[n] * x;
+  if ((EPI & E_RES1) != 0u) x += float(r16[idx]);
+  return x;
+}
+
+void main() {
+  const uint m0 = gl_WorkGroupID.y * BM, n0 = gl_WorkGroupID.x * BN;
+  tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tA = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+  tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tB = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+  tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tC = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+  tA = setTensorLayoutDimensionNV(tA, pc.M, pc.K);
+  tA = setTensorLayoutStrideNV(tA, pc.lda, 1);
+  tB = setTensorLayoutDimensionNV(tB, pc.K, pc.ldb);
+  tB = setTensorLayoutStrideNV(tB, pc.ldb, 1);
+  tC = setTensorLayoutDimensionNV(tC, pc.M + pc.outRowOff, pc.N);
+  tC = setTensorLayoutStrideNV(tC, pc.ldc, 1);
+
+  coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> acc =
+      coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(0.0);
+  for (uint k = 0; k < pc.K; k += BK) {
+    coopmat<float16_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> ma;
+    coopmat<float16_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> mb;
+    coopMatLoadTensorNV(ma, a, 0, sliceTensorLayoutNV(tA, m0, BM, k, BK));
+    coopMatLoadTensorNV(mb, b, 0, sliceTensorLayoutNV(tB, k, BK, n0, BN));
+    acc = coopMatMulAdd(ma, mb, acc);
+  }
+  coopMatPerElementNV(acc, acc, epi, m0, n0);
+  if ((EPI & (E_RESF32 | E_OUTF32)) != 0u) {
+    coopMatStoreTensorNV(acc, o32, 0, sliceTensorLayoutNV(tC, m0 + pc.outRowOff, BM, n0, BN));
+  } else {
+    coopmat<float16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> h =
+        coopmat<float16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(acc);
+    coopMatStoreTensorNV(h, o16, 0, sliceTensorLayoutNV(tC, m0 + pc.outRowOff, BM, n0, BN));
+  }
+}

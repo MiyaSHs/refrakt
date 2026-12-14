@@ -237,7 +237,7 @@ int main() {
             CHECK(settingVisible(k, "inject") && settingVisible(k, "overlay"));
     }
 
-    {   // GPU gate: AI depth NVIDIA-only for now; NVIDIA features (mocked NVIDIA / AMD / none / unknown)
+    {   // GPU gate: AI depth (CUDA or Vulkan); NVIDIA features (mocked NVIDIA / AMD / none / unknown)
         const GpuCaps nv = mockGpuCaps("nvidia"), amd = mockGpuCaps("amd"), none = mockGpuCaps("none");
         const GpuCaps unknown;  // CLI not answered: nothing greyed out
         CHECK(nv.aiDepth && nv.nvidia && !amd.aiDepth && !amd.nvidia && !none.aiDepth && none.vendor == "none");
@@ -253,7 +253,7 @@ int main() {
         // post (overlay) mode: depth effects disabled with the reason; optional depth runs without
         EffectGate g = effectGate("refrakt_gtao", true, false, "overlay", amd);
         CHECK(g.blocked && g.badge == "needs AI depth");
-        CHECK(g.note == "Needs AI depth: NVIDIA GPU required for now (Vulkan backend in progress).");
+        CHECK(g.note == "Needs AI depth: needs a Vulkan 1.3 GPU with fp16 compute (or NVIDIA with CUDA).");
         g = effectGate("sharpen", false, true, "overlay", amd);
         CHECK(!g.blocked && g.badge == "runs without depth" && g.note.find("Runs without depth") == 0);
         // injector: engine depth, everything available on every vendor
@@ -278,8 +278,24 @@ int main() {
         for (const char* k : {"latency", "frame_lead", "upscale", "shaders", "engine_depth"})
             CHECK(settingAvailable(k, amd) && settingAvailable(k, none));
         CHECK(settingUnavailableText("ai_depth", amd) ==
-              "AI depth unavailable: NVIDIA GPU required for now (Vulkan backend in progress).");
+              "AI depth unavailable: needs a Vulkan 1.3 GPU with fp16 compute (or NVIDIA with CUDA).");
         CHECK(settingUnavailableText("nv_sleep", amd).find("queue limiter") != std::string::npos);
+        CHECK(aiDepthNote(nv).empty() && aiDepthNote(amd).empty());
+        // AMD / Intel with Vulkan cooperative matrix: AI depth available (experimental note)
+        const GpuCaps amdCm = mockGpuCaps("amd:coopmat"), intelFma = mockGpuCaps("intel:fma");
+        CHECK(amdCm.aiDepth && !amdCm.nvidia && amdCm.aiDepthExperimental && !amdCm.aiDepthSlow);
+        CHECK(aiDepthNote(amdCm) == "AI depth via Vulkan (experimental on AMD/Intel: untested hardware)");
+        CHECK(!effectGate("refrakt_gtao", true, false, "overlay", amdCm).blocked);
+        CHECK(effectGate("dlss_dlaa", false, true, "overlay", amdCm).blocked);  // still NVIDIA-only
+        for (const char* k : {"ai_depth", "ai_fallback", "depth_model"}) CHECK(settingAvailable(k, amdCm));
+        CHECK(!settingAvailable("nv_sleep", amdCm));
+        // FMA-only: available (slow), off: depth effects greyed with the reason, model choice allowed
+        CHECK(!intelFma.aiDepth && intelFma.aiDepthSlow && intelFma.aiDepthMs > 0);
+        CHECK(aiDepthNote(intelFma).find("available (slow)") != std::string::npos &&
+              aiDepthNote(intelFma).find("~22 ms") != std::string::npos);
+        g = effectGate("refrakt_gtao", true, false, "overlay", intelFma);
+        CHECK(g.blocked && g.note.find("available (slow)") != std::string::npos);
+        CHECK(!settingAvailable("ai_depth", intelFma) && settingAvailable("depth_model", intelFma));
     }
 
     {   // preset availability (rule owned by `refrakt preset list --json --all`)
@@ -292,6 +308,43 @@ int main() {
         CHECK(presetVisible(a, "Film", "Film"));  // the active look stays
         CHECK(presetVisible(a, "Natural", ""));
         CHECK(presetVisible(a, "MyNew", ""));  // unknown to the CLI (just saved): shown
+    }
+
+    {   // effect order: drag & drop / Alt+Up/Down (moveEnabledTo); switched-off rows keep their slots
+        auto names = [](const std::vector<OrderRow>& r) {
+            std::string out;
+            for (const auto& x : r) out += (out.empty() ? "" : ",") + x.name + (x.enabled ? "" : "-");
+            return out;
+        };
+        const std::vector<OrderRow> base = {{"taa"}, {"bloom", false}, {"sharpen"}, {"vignette"}, {"lut", false}, {"film_grain"}};
+        auto r = base;
+        CHECK(moveEnabledTo(r, "film_grain", 0));  // last -> first
+        CHECK(names(r) == "film_grain,bloom-,taa,sharpen,lut-,vignette");
+        r = base;
+        CHECK(moveEnabledTo(r, "taa", 3));  // first -> last
+        CHECK(names(r) == "sharpen,bloom-,vignette,film_grain,lut-,taa");
+        r = base;
+        CHECK(moveEnabledTo(r, "taa", 99));  // clamped to the last enabled slot
+        CHECK(names(r) == "sharpen,bloom-,vignette,film_grain,lut-,taa");
+        r = base;
+        CHECK(moveEnabledTo(r, "sharpen", 2));  // middle
+        CHECK(names(r) == "taa,bloom-,vignette,sharpen,lut-,film_grain");
+        r = base;
+        CHECK(moveEnabledTo(r, "vignette", -5));  // clamped to the first
+        CHECK(names(r) == "vignette,bloom-,taa,sharpen,lut-,film_grain");
+        r = base;
+        CHECK(!moveEnabledTo(r, "sharpen", 1));  // already there
+        CHECK(!moveEnabledTo(r, "bloom", 0));    // switched off: not in the order
+        CHECK(!moveEnabledTo(r, "nope", 0));
+        CHECK(names(r) == names(base));
+        std::vector<OrderRow> one = {{"taa"}};
+        CHECK(!moveEnabledTo(one, "taa", 0));
+        // order warnings land on the effect they are about
+        const std::vector<std::string> n = {"taa", "sharpen", "film_grain", "film"};
+        CHECK(orderWarningSubject("sharpen should run after taa", n) == "sharpen");
+        CHECK(orderWarningSubject("film_grain before taa (Temporal)", n) == "film_grain");
+        CHECK(orderWarningSubject("film_grainy: no metadata", n).empty());
+        CHECK(orderWarningSubject("split_view should be last", n).empty());
     }
 
     if (failures) std::fprintf(stderr, "%d failure(s)\n", failures);

@@ -1792,16 +1792,24 @@ def warn_secure_mode(gs_path: str) -> None:
 # --------------------------------------------------------------------------
 # GPU capabilities: AI depth and the NVIDIA-only features (`refrakt gpu`)
 # --------------------------------------------------------------------------
-# AI depth runs in refraktd on ONNX Runtime's CUDA / TensorRT provider, so it
-# needs an NVIDIA GPU with its driver. On AMD / Intel it would fall back to CPU
-# inference, which is far too slow: until a Vulkan inference backend exists,
-# AI depth is reported unavailable there (user decision 2026-12-14). One check
-# for everything: `refrakt status`, `refrakt gpu --json`, refrakt run, the
-# depth-model switch and refrakt-panel (which runs `refrakt gpu --json`).
+# AI depth runs in refraktd: on NVIDIA through ONNX Runtime's CUDA / TensorRT
+# provider, elsewhere (and on NVIDIA without that runtime) on refraktd's own
+# Vulkan backend (docs/vulkan-depth.md). `refraktd --providers` says whether the
+# GPU has cooperative matrix ("vulkan-coopmat": the fast path, AI depth is
+# available) or only the plain FMA path ("vulkan-fma": several times slower, so
+# reported "available (slow)" and left off until the user starts refraktd).
+# CPU inference is never offered. One check for everything: `refrakt status`,
+# `refrakt gpu --json`, refrakt run, the depth-model switch and refrakt-panel
+# (which runs `refrakt gpu --json`).
 
 GPU_VENDOR_VAR = "REFRAKT_GPU_VENDOR"  # tests / QA: pretend nvidia | amd | intel | none
+# tests / QA: the `refraktd --providers` JSON to assume (the JSON text or a file with it)
+PROVIDERS_VAR = "REFRAKT_PROVIDERS_JSON"
 PCI_VENDORS = {"0x10de": "nvidia", "0x1002": "amd", "0x8086": "intel"}
-AI_DEPTH_NVIDIA_ONLY = "NVIDIA GPU required for now (Vulkan backend in progress)"
+AI_DEPTH_NO_GPU = "needs a Vulkan 1.3 GPU with fp16 compute (or NVIDIA with CUDA)"
+AI_DEPTH_VULKAN_EXPERIMENTAL = "AI depth via Vulkan (experimental on AMD/Intel: untested hardware)"
+# FMA path vs cooperative matrix, measured on the RTX 5060 Ti (22.6 vs 5.2 ms at 518x294)
+FMA_SLOWDOWN = 4
 # Set for the game session when AI depth is unavailable: the layer then never
 # reaches a refraktd that would run on the CPU.
 DEPTH_SOCKET_VAR = "REFRAKT_DEPTH_SOCKET"
@@ -1883,21 +1891,113 @@ def daemon_provider() -> str | None:
         return None
 
 
+def refraktd_exe() -> Path | None:
+    """The refraktd the user service runs: $REFRAKT_REFRAKTD, ~/.local/bin, $PATH, a build dir."""
+    if os.environ.get("REFRAKT_REFRAKTD"):
+        return Path(os.environ["REFRAKT_REFRAKTD"])
+    p = install_paths()["bin"] / "refraktd"
+    if p.is_file():
+        return p
+    w = shutil.which("refraktd")
+    if w:
+        return Path(w)
+    for b in build_dirs():
+        f = _find(b, ["refraktd"])
+        if f:
+            return f
+    return None
+
+
+def _measure_cache() -> Path:
+    return _xdg("XDG_CACHE_HOME", ".cache") / "refrakt" / "vulkan-depth-ms.json"
+
+
+def refraktd_providers(*, measure: bool = False) -> dict | None:
+    """`refraktd --providers` as a dict ({"providers": [...], "auto": ...}); None when refraktd
+    is missing or fails. $REFRAKT_PROVIDERS_JSON mocks it. measure: also time the Vulkan
+    backend on the current depth model (cached per refraktd binary + model: "ms")."""
+    mock = os.environ.get(PROVIDERS_VAR)
+    if mock:
+        try:
+            return json.loads(mock if mock.lstrip().startswith("{") else Path(mock).read_text())
+        except (OSError, ValueError):
+            return None
+    exe = refraktd_exe()
+    if exe is None:
+        return None
+    model = str(data_home() / "refrakt/models" / current_depth_model()[1])
+    try:
+        key = f"{exe}:{exe.stat().st_mtime_ns}:{model}"
+    except OSError:
+        return None
+    cached = None
+    try:
+        c = json.loads(_measure_cache().read_text())
+        if c.get("key") == key:
+            cached = c
+    except (OSError, ValueError):
+        pass
+    cmd = [str(exe), "--providers"]
+    if measure and cached is None:
+        cmd += ["--measure", "--model", model]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120 if "--measure" in cmd else 20,
+                           env=dict(os.environ, REFRAKT_DEPTH_MODEL=model))
+        d = json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 and r.stdout.strip() else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    if not isinstance(d, dict):
+        return None
+    vk = vulkan_provider(d)
+    if vk is not None:
+        if "ms" in vk:
+            try:
+                _measure_cache().parent.mkdir(parents=True, exist_ok=True)
+                _measure_cache().write_text(json.dumps({"key": key, "ms": vk["ms"], "ms_size": vk.get("ms_size"),
+                                                        "path": vk.get("path")}) + "\n")
+            except OSError:
+                pass
+        elif cached is not None and cached.get("path") == vk.get("path"):
+            vk["ms"], vk["ms_size"] = cached.get("ms"), cached.get("ms_size")
+    return d
+
+
+def vulkan_provider(providers: dict | None) -> dict | None:
+    """The available "vulkan" entry of a `refraktd --providers` dict, else None."""
+    for p in (providers or {}).get("providers") or []:
+        if isinstance(p, dict) and p.get("name") == "vulkan" and p.get("available"):
+            return p
+    return None
+
+
+def _slow_text(ms) -> str:
+    if isinstance(ms, (int, float)) and ms > 0:
+        return f"~{ms:.0f} ms per frame"
+    return f"roughly {FMA_SLOWDOWN}x slower than with cooperative matrix; `refrakt gpu --measure` times it"
+
+
 def gpu_capabilities(*, vendor: str | None = None, vendors: list[str] | None = None,
                      driver: str | None = None, ort: list[str] | None = None,
-                     daemon: str | None = None) -> dict:
+                     daemon: str | None = None, providers: dict | None = None,
+                     measure: bool = False) -> dict:
     """{vendor, vendors, nvidia_driver, onnx_gpu_providers, daemon_provider, ai_depth,
-    ai_depth_reason, nvidia, nvidia_reason}. `vendor` (or $REFRAKT_GPU_VENDOR) mocks
-    the machine: "nvidia" = GPU + driver + ORT CUDA provider, "amd" / "intel" / "none"
-    = that GPU only. Without a mock the other arguments default to the real checks.
-    AI depth: a running refraktd reports a GPU provider, or an NVIDIA GPU with its
-    driver loaded plus an ONNX Runtime with the CUDA / TensorRT provider."""
+    ai_depth_reason, ai_depth_provider, ai_depth_slow, ai_depth_ms, ai_depth_experimental,
+    nvidia, nvidia_reason}. `vendor` (or $REFRAKT_GPU_VENDOR) mocks the machine:
+    "nvidia" = GPU + driver + ORT CUDA provider, "amd" / "intel" / "none" = that GPU
+    only; `providers` (or $REFRAKT_PROVIDERS_JSON) mocks `refraktd --providers`.
+    Without a mock the other arguments default to the real checks.
+    AI depth: a running refraktd reports a GPU provider; an NVIDIA GPU with its driver
+    plus ONNX Runtime's CUDA / TensorRT provider; or refraktd's Vulkan backend with
+    cooperative matrix. Vulkan without it (FMA path) is "available (slow)": ai_depth
+    stays False (off by default) with ai_depth_slow True, until refraktd runs on it."""
     mock = (vendor or os.environ.get(GPU_VENDOR_VAR) or "").strip().lower()
     if mock:
         vendors = [] if mock == "none" else [mock]
         driver = "mock" if mock == "nvidia" else None
         ort = ["cuda"] if mock == "nvidia" else []
         daemon = None
+        if providers is None and os.environ.get(PROVIDERS_VAR):
+            providers = refraktd_providers()
     else:
         vendors = pci_display_vendors() if vendors is None else vendors
         driver = nvidia_driver_version() if driver is None else driver
@@ -1907,16 +2007,42 @@ def gpu_capabilities(*, vendor: str | None = None, vendors: list[str] | None = N
     has_nv = "nvidia" in vendors
     primary = "nvidia" if has_nv else (vendors[0] if vendors else "none")
     nvidia = has_nv and bool(driver)
+    cuda_ok = has_nv and bool(driver) and bool(ort)
+    # refraktd's Vulkan backend: asked only when the CUDA route is not there
+    if providers is None and not mock and not cuda_ok and not (daemon and daemon != "cpu"):
+        providers = refraktd_providers(measure=measure)
+    vk = vulkan_provider(providers)
+    vk_path = (vk or {}).get("path") or ("vulkan-coopmat" if (vk or {}).get("coopmat") else "vulkan-fma")
+    vk_vendor = (vk or {}).get("vendor") or primary
+    slow, ms, prov = False, (vk or {}).get("ms"), None
+    experimental = False
     if daemon and daemon != "cpu":
-        ai, why = True, f"refraktd runs on {daemon}"
-    elif not has_nv:
-        ai, why = False, AI_DEPTH_NVIDIA_ONLY
-    elif not driver:
+        prov = daemon
+        slow = daemon == "vulkan-fma"
+        experimental = daemon.startswith("vulkan") and primary != "nvidia"
+        ai = True
+        why = f"refraktd runs on {daemon}" + (f" (slow: {_slow_text(ms)})" if slow else "")
+        if experimental and not slow:
+            why = f"{AI_DEPTH_VULKAN_EXPERIMENTAL}; refraktd runs on {daemon}"
+    elif cuda_ok:
+        ai, why, prov = True, f"NVIDIA driver {driver}, ONNX Runtime {'/'.join(ort)}", ort[0]
+    elif vk is not None and vk_path != "vulkan-fma":
+        ai, prov = True, vk_path
+        experimental = vk_vendor != "nvidia"
+        why = (AI_DEPTH_VULKAN_EXPERIMENTAL if experimental
+               else "AI depth via Vulkan (no ONNX Runtime with the CUDA provider)")
+    elif vk is not None:
+        ai, slow, prov = False, True, vk_path
+        experimental = vk_vendor != "nvidia"
+        why = (f"available (slow): this GPU has no cooperative matrix, so AI depth runs on the plain "
+               f"Vulkan path ({_slow_text(ms)}); off by default, `systemctl --user enable --now refraktd` "
+               "turns it on")
+    elif has_nv and not driver:
         ai, why = False, "the NVIDIA driver is not loaded (nouveau?): install the NVIDIA driver"
-    elif not ort:
+    elif has_nv:
         ai, why = False, "no ONNX Runtime with the CUDA provider (re-run install.sh)"
     else:
-        ai, why = True, f"NVIDIA driver {driver}, ONNX Runtime {'/'.join(ort)}"
+        ai, why = False, AI_DEPTH_NO_GPU
     if nvidia:
         nv_why = f"NVIDIA driver {driver}"
     elif has_nv:
@@ -1925,7 +2051,9 @@ def gpu_capabilities(*, vendor: str | None = None, vendors: list[str] | None = N
         nv_why = "NVIDIA GPU required"
     return {"vendor": primary, "vendors": vendors, "nvidia_driver": driver,
             "onnx_gpu_providers": ort, "daemon_provider": daemon,
-            "ai_depth": ai, "ai_depth_reason": why,
+            "ai_depth": ai, "ai_depth_reason": why, "ai_depth_provider": prov,
+            "ai_depth_slow": slow, "ai_depth_ms": ms if slow else None,
+            "ai_depth_experimental": experimental,
             "nvidia": nvidia, "nvidia_reason": nv_why}
 
 
@@ -1983,8 +2111,10 @@ def no_ai_depth_env(env_add: dict[str, str], caps: dict) -> None:
 def gpu_lines(caps: dict) -> list[str]:
     v = caps.get("vendor", "none")
     lines = [f"gpu            {v}" + (f" (driver {caps['nvidia_driver']})" if caps.get("nvidia_driver") else "")]
-    lines.append(f"AI depth       {'available' if caps.get('ai_depth') else 'unavailable'}: "
-                 f"{caps.get('ai_depth_reason')}")
+    state = ("available" if caps.get("ai_depth") else "unavailable") if not caps.get("ai_depth_slow") else \
+        ("available (slow)" if caps.get("ai_depth") else "available (slow, off)")
+    reason = caps.get("ai_depth_reason") or ""
+    lines.append(f"AI depth       {state}: {reason.removeprefix('available (slow): ')}")
     if not caps.get("nvidia"):
         lines.append("NVIDIA-only    DLSS/DLAA, DLSS5, NVIDIA low-latency sleep, Smooth Motion, "
                      f"Frame Warp: unavailable ({caps.get('nvidia_reason')})")
@@ -1992,7 +2122,7 @@ def gpu_lines(caps: dict) -> list[str]:
 
 
 def cmd_gpu(a: argparse.Namespace) -> int:
-    caps = gpu_capabilities()
+    caps = gpu_capabilities(measure=getattr(a, "measure", False))
     if a.json:
         print(json.dumps(caps))
     else:
@@ -2037,12 +2167,12 @@ def cmd_depth_model(a: argparse.Namespace) -> int:
         caps = gpu_capabilities()
         if a.json:
             print(json.dumps({"current": k, "file": f, "models": models, "available": caps["ai_depth"],
-                              "reason": caps["ai_depth_reason"]}))
+                              "slow": caps.get("ai_depth_slow", False), "reason": caps["ai_depth_reason"]}))
         else:
             print(f"{k} ({f})" + ("" if caps["ai_depth"] else f" - AI depth unavailable: {caps['ai_depth_reason']}"))
         return 0
     caps = gpu_capabilities()
-    if not caps["ai_depth"]:
+    if not caps["ai_depth"] and not caps.get("ai_depth_slow"):
         # never write a setting that would (re)start refraktd on a CPU-only path
         print(f"refrakt: AI depth is unavailable here: {caps['ai_depth_reason']}", file=sys.stderr)
         return 3
@@ -2775,9 +2905,11 @@ def make_parser() -> argparse.ArgumentParser:
     sub.add_parser("off", help="disable processing (config)")
     s = sub.add_parser("status", help="show live stats and what this GPU supports")
     s.add_argument("--json", action="store_true", help="stats.json plus \"capabilities\" (refrakt gpu --json)")
-    g = sub.add_parser("gpu", help="what this machine supports: AI depth (NVIDIA only for now) and the "
+    g = sub.add_parser("gpu", help="what this machine supports: AI depth (CUDA/TensorRT or Vulkan) and the "
                                    "NVIDIA-only features (DLSS, low-latency sleep, Smooth Motion, Frame Warp)")
     g.add_argument("--json", action="store_true")
+    g.add_argument("--measure", action="store_true",
+                   help="time refraktd's Vulkan backend on this GPU (a few seconds; cached)")
 
     c = sub.add_parser("config", help="get/set/edit the config")
     c.add_argument("action", choices=("get", "set", "edit", "path"))

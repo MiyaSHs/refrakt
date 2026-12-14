@@ -222,6 +222,7 @@ public:
     Q_INVOKABLE void resetPresetToDefault(const QString& name);
     // All ReShade techniques (`refrakt fx list`), listed in the Look tab on demand.
     Q_INVOKABLE void listReshadeEffects();
+    void relistReshadeEffects();
     Q_INVOKABLE void refreshDepthModel();
     Q_INVOKABLE void setDepthModel(const QString& key);
     Q_INVOKABLE QVariantMap presetInfo(const QString& name) const;
@@ -239,8 +240,17 @@ public:
     // Look tab switch: adds the effect to the look if needed (off keeps its settings).
     Q_INVOKABLE void setEffectOn(const QString& name, bool on);
     Q_INVOKABLE void moveEffect(int from, int to);
-    // Move an enabled effect one place up (-1) or down (+1) among the enabled ones (manual order).
+    // Move an enabled effect one place up (-1) or down (+1) among the enabled ones (Alt+Up/Down).
     Q_INVOKABLE void moveEnabled(const QString& name, int delta);
+    // Drag & drop: make `name` the index-th enabled effect (clamped); switched-off
+    // rows keep their places. In auto order this switches the look to your own
+    // order. One config write (order + chain together). false: nothing changed.
+    Q_INVOKABLE bool moveTo(const QString& name, int index);
+    // Order warnings for an enabled order (the saved one, or a row being dragged):
+    // {rows: {name: [text]}, other: [text]}. rows = "X should run after Y" style
+    // warnings on the effect they are about, with effect titles; other = the rest
+    // (catalog problems). Live during a drag: nothing is saved.
+    Q_INVOKABLE QVariantMap orderWarnings(const QStringList& enabledOrder) const;
     // [{key, label, isBool, isInt, min, max, def, value, step, changed, desc, help, unit, scale, group, choices}]
     Q_INVOKABLE QVariantList params(const QString& effect) const;
     // Longer overview of an effect from effects.json ("" if none).
@@ -272,6 +282,7 @@ public:
     Q_INVOKABLE void close();
 
     QString summary() const;  // --selftest text
+    int configWrites() const { return configWrites_; }  // refrakt.ini writes so far (--selftest --drag)
     // Load games from a JSON file instead of running the CLI (tests/screenshots).
     void setGamesJsonFile(const QString& f) { gamesJsonFile_ = f; }
     // Tests/screenshots: read stats from this file and treat it as live; force the mode.
@@ -306,6 +317,7 @@ private:
     void reloadAll();
     void rebuildChain();
     void writeChainFromRows();
+    QStringList lookWarnings(const QStringList& enabled) const;  // validateChain, look problems only
     void refreshPresets();
     void refreshWarnings();
     void rebuildEffectGroups();
@@ -331,6 +343,7 @@ private:
     bool depthOk_ = true, motionOk_ = true, needsDepth_ = false, needsMotion_ = false;
     QString statsFile_, modeOverride_;
     QStringList warnings_, chainWarnings_;
+    int configWrites_ = 0;
     std::vector<std::function<void(IniDoc&)>> pending_;
     QTimer* flushTimer_ = nullptr;
     ChainModel* chain_ = nullptr;

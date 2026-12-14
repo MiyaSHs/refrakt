@@ -18,8 +18,12 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "lib"))
+from hidden_display import guarded_env  # noqa: E402
+
 ENV = dict(os.environ, DISPLAY=os.environ["KDISP"])
 ENV.pop("WAYLAND_DISPLAY", None)
+ENV = guarded_env(ENV)  # exits 3 unless KDISP is a hidden kwin's Xwayland: XTest never reaches the user
 REC = os.environ.get("REC", os.path.expanduser("~/.cache/refrakt/palworld-scratch/rec"))
 SCENES = os.environ.get("SCENES", os.path.expanduser("~/.cache/refrakt/palworld-scratch/scenes.jsonl"))
 

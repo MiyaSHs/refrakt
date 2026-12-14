@@ -216,6 +216,9 @@ class MvTracker {
 // Images worth snapshotting: same bits as the swapchain format (identical, or the
 // UNORM/SRGB twin), same extent.
 bool preUiCompatible(VkFormat image, VkFormat swapchain);
+// The UI image is a 10-bit UNORM backbuffer (vkd3d-proton / D3D12 games: UE5 Palworld) while the
+// swapchain is 8-bit: the snapshot needs a converting blit instead of a copy.
+bool preUiNeedsBlit(VkFormat image, VkFormat swapchain);
 
 // Draw classification on the recording side.
 enum class PreDraw : uint8_t { Other, Scene, Candidate };
@@ -244,6 +247,19 @@ class PreUiTracker {
   static constexpr int kCooldown = 600;     // presents before the search restarts
   // GPU result for a present that had a snapshot taken at boundary `k`.
   void feed(int k, double diffFrac);
+  // Engine profile with a structural boundary (Source): the boundary is known, the share check only
+  // has to reject menus / loading screens, and real HUDs with soft panel shadows reach 15 % (TF2).
+  static constexpr double kGoodMaxProfile = 0.25;
+  void setGoodMax(double g) { goodMax_ = g; }
+  // Engine profile: the boundary is known up to a few draws (UE: k 1 = after the Slate viewport
+  // composite), so the search must not wander further after a transient menu / popup.
+  void setMaxK(int k) { maxK_ = k < 0 ? 0 : (k > kMaxK ? kMaxK : k); }
+  // and starts there (UE: k 0 is before the viewport composite, S would hold no scene)
+  void setMinK(int k) {
+    minK_ = k < 0 ? 0 : (k > kMaxK ? kMaxK : k);
+    if (k_ < minK_) k_ = minK_;
+  }
+  double goodMax() const { return goodMax_; }
   // A present without a snapshot (no scene draw / boundary not reached).
   void miss();
   int target() const { return cooldown_ > 0 ? -1 : k_; }  // -1: do not snapshot
@@ -256,6 +272,8 @@ class PreUiTracker {
 
  private:
   int k_ = 0, good_ = 0, bad_ = 0, miss_ = 0, cooldown_ = 0, searches_ = 0;
+  double goodMax_ = kGoodMax;
+  int maxK_ = kMaxK, minK_ = 0;
   bool locked_ = false;
 };
 

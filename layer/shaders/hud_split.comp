@@ -25,7 +25,8 @@ layout(push_constant) uniform PC {
   uint lutBase;  // uint index of the tone-LUT region in cnt.n
   uint it;       // mode 2/3: fit iteration (0 all pixels, 1 inliers of fit 0)
   uint lutOn;    // modes 0/2(it 1): map S through the fitted LUT
-  uint pad;
+  uint hard;     // mode 1: every pixel the UI touched (a > kCount) stays the game's own (engine profile:
+                 // the snapshot is the finished scene, so F == S outside the UI)
 } pc;
 
 // Global tone fit: engines often grade/tonemap the whole frame between the scene
@@ -81,7 +82,8 @@ void main() {
     // small a and the effect would show through it. Composite with a gained bound, so any pixel the
     // UI clearly touched stays the game's own (HUD untouched; translucent panels keep the
     // unprocessed scene behind them rather than a ghost of the processed one).
-    float a = min(imageLoad(uAlpha, p).r * kAlphaGain, 1.0);
+    float a0 = imageLoad(uAlpha, p).r;
+    float a = pc.hard != 0u ? (a0 > kCount ? 1.0 : 0.0) : min(a0 * kAlphaGain, 1.0);
     imageStore(uColor, p, vec4(f + (1.0 - a) * (c.rgb - s), c.a));
     return;
   }

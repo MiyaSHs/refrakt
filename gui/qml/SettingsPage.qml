@@ -13,9 +13,11 @@ Item {
     // GPU gate (rk.gpu, `refrakt gpu --json`): unknown counts as available.
     readonly property bool nv: rk.gpu.nvidia !== false
     readonly property bool ai: rk.gpu.aiDepth !== false
-    readonly property string aiWhy: rk.gpu.vendor === "nvidia" && (rk.gpu.aiDepthReason || "") !== ""
+    // the model choice also works for the slow Vulkan path (it never starts refraktd)
+    readonly property bool aiModel: ai || rk.gpu.aiDepthSlow === true
+    readonly property string aiWhy: (rk.gpu.aiDepthReason || "") !== ""
                                     ? rk.gpu.aiDepthReason
-                                    : "NVIDIA GPU required for now (Vulkan backend in progress)"
+                                    : "needs a Vulkan 1.3 GPU with fp16 compute (or NVIDIA with CUDA)"
 
     ScrollView {
         id: sv
@@ -183,8 +185,16 @@ Item {
                     objectName: "depthModelUnavailable"
                     visible: !sp.ai
                     kind: "info"
-                    title: "AI depth unavailable on this GPU"
-                    text: sp.aiWhy + ". The depth service (refraktd) is not started here; Inject mode uses the game's own depth."
+                    title: rk.gpu.aiDepthSlow === true ? "AI depth available (slow) on this GPU" : "AI depth unavailable on this GPU"
+                    text: rk.gpu.aiDepthSlow === true
+                          ? rk.gpu.aiDepthNote
+                          : sp.aiWhy + ". The depth service (refraktd) is not started here; Inject mode uses the game's own depth."
+                }
+                InlineMessage {
+                    objectName: "depthModelVulkanNote"
+                    visible: sp.ai && rk.gpu.aiDepthExperimental === true
+                    kind: "info"
+                    text: rk.gpu.aiDepthNote || ""
                 }
                 Label {
                     Layout.fillWidth: true
@@ -209,7 +219,7 @@ Item {
                         RadioButton {
                             objectName: "depthModel_" + modelData.key
                             text: modelData.title + (info.installed === false ? "  (not installed)" : "")
-                            enabled: sp.ai && info.installed !== false && rk.busyText === ""
+                            enabled: sp.aiModel && info.installed !== false && rk.busyText === ""
                             checked: dmCard.cur === modelData.key
                             ButtonGroup.group: dmGroup
                             onClicked: if (dmCard.cur !== modelData.key) rk.setDepthModel(modelData.key)

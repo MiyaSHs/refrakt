@@ -24,21 +24,19 @@ EOF
 [ -n "${INI_EXTRA:-}" ] && printf '%b\n' "$INI_EXTRA" >> "$OUT/refrakt.ini"
 unset DISPLAY WAYLAND_DISPLAY
 export PULSE_SERVER=unix:/nonexistent SDL_AUDIODRIVER=dummy PIPEWIRE_REMOTE=none
-export SOCK=refrakt-replay-$$ OUT GS HOOK FXD SEQ EXTRA="$*" FPS=${FPS:-60} DUMP_AT=${DUMP_AT:-240} SECS=${SECS:-40}
-cat > "$OUT/inner.sh" <<'EOF'
-kwin_wayland --virtual --no-lockscreen --socket $SOCK --width 1920 --height 1080 > "$OUT/kwin.log" 2>&1 &
-KW=$!
-for i in $(seq 60); do [ -S "$XDG_RUNTIME_DIR/$SOCK" ] && break; sleep 0.5; done
+EXTRA="$*" FPS=${FPS:-60} DUMP_AT=${DUMP_AT:-240} SECS=${SECS:-40}
+# hidden kwin (own D-Bus session) through the shared helper, which proves its socket is ours
+HDSH=$(cd "$(dirname "$0")/../lib" && pwd)/hidden-display.sh
+. "$HDSH"
+hd_start --no-xwayland --socket refrakt-replay-$$ --log "$OUT/kwin.log" || exit 3
+trap hd_stop EXIT
 sleep 1
-env WAYLAND_DISPLAY=$SOCK REFRAKT_GS_HOOK=$HOOK REFRAKT_CONFIG="$OUT/refrakt.ini" REFRAKT_LOG_FILE="$OUT/refrakt.log" \
+# shellcheck disable=SC2086
+env WAYLAND_DISPLAY=$HD_WAYLAND_DISPLAY REFRAKT_GS_HOOK=$HOOK REFRAKT_CONFIG="$OUT/refrakt.ini" REFRAKT_LOG_FILE="$OUT/refrakt.log" \
   REFRAKT_STATS_DIR="$OUT" REFRAKT_EFFECTS_DIR=$FXD REFRAKT_LOG_LEVEL=info \
   REFRAKT_GS_DUMP="$OUT/dump" REFRAKT_GS_DUMP_AT=$DUMP_AT $EXTRA \
-  timeout -s INT $SECS $GS --backend wayland -w 1920 -h 1080 -W 1920 -H 1080 -- \
+  timeout -s INT $SECS "$HDSH" exec -- $GS --backend wayland -w 1920 -h 1080 -W 1920 -H 1080 -- \
   mpv --no-config --no-audio --really-quiet --fs --loop-playlist=inf --mf-fps=$FPS --image-display-duration=0 \
       "mf://$SEQ/*.png" > "$OUT/gamescope.log" 2>&1
 echo "gs_exit=$?" >> "$OUT/gamescope.log"
-kill $KW
-wait
-EOF
-dbus-run-session -- sh "$OUT/inner.sh"
 ls "$OUT/dump"

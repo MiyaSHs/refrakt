@@ -19,6 +19,8 @@
 # Output: OUTDIR/{source.png,processed.png,*.npy,info.json,layer.log,stats.json}
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+HDSH=$ROOT/tools/lib/hidden-display.sh
+. "$HDSH"
 BUILD=$ROOT/build DEPTH="" EXTRA="" SECS=8 GEOM=1920x1080 VIDEO=0
 while getopts "b:d:x:s:g:v" o; do
   case $o in b) BUILD=$OPTARG ;; d) DEPTH=$OPTARG ;; x) EXTRA=$OPTARG ;; s) SECS=$OPTARG ;; g) GEOM=$OPTARG ;; v) VIDEO=1 ;; *) exit 2 ;; esac
@@ -38,12 +40,10 @@ printf '[general]\nenabled = true\norder = manual\nchain = %s\n' "$CHAIN" >"$W/r
 [ -n "$EXTRA" ] && cat "$EXTRA" >>"$W/refrakt.ini"
 cp "$W/refrakt.ini" "$OUT/refrakt.ini"
 sock=rfx-static-$$
-env -u DISPLAY -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$W/rt" \
-  kwin_wayland --virtual --width "${GEOM%x*}" --height "${GEOM#*x}" --socket $sock >"$W/kwin.log" 2>&1 &
-kw=$!
 app=
-trap 'kill -KILL $app $kw 2>/dev/null; rm -rf "$W"' EXIT
-for _ in $(seq 100); do [ -S "$W/rt/$sock" ] && break; sleep 0.1; done
+trap 'kill -KILL $app 2>/dev/null; hd_stop; rm -rf "$W"' EXIT
+hd_start --no-xwayland --width "${GEOM%x*}" --height "${GEOM#*x}" --socket $sock --runtime-dir "$W/rt" \
+  --log "$W/kwin.log" || exit 3
 dep=()
 [ -n "$DEPTH" ] && dep=(REFRAKT_DEPTH_FILE="$DEPTH")
 play=(--image-display-duration=inf --vf=lavfi="[loop=loop=-1:size=1,setpts=N/60/TB]")
@@ -56,7 +56,7 @@ env -u DISPLAY -u VK_INSTANCE_LAYERS -u VK_LOADER_LAYERS_ENABLE XDG_RUNTIME_DIR=
   VK_ADD_IMPLICIT_LAYER_PATH="$W/layer" "${dep[@]}" \
   REFRAKT_DUMP="$W/dump" REFRAKT_DUMP_EVERY="${QA_DUMP_EVERY:-30}" REFRAKT_DUMP_MAX=100 \
   ${QA_ENV:-} \
-  mpv --no-config --no-audio --vo=gpu-next --gpu-api=vulkan --gpu-context=waylandvk --fullscreen \
+  "$HDSH" exec -- mpv --no-config --no-audio --vo=gpu-next --gpu-api=vulkan --gpu-context=waylandvk --fullscreen \
   "${play[@]}" --no-osc --no-input-default-bindings --video-unscaled=yes \
   "$IMG" >"$W/mpv.log" 2>&1 &
 app=$!

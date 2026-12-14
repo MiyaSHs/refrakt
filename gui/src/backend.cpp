@@ -15,12 +15,14 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
 #include <QStandardPaths>
 #include <QTimer>
 #include <QUrl>
 
+#include <algorithm>
 #include <cmath>
 #include <csignal>
 #include <cstdlib>
@@ -194,6 +196,7 @@ void Backend::flush() {
         return;
     }
     doc_ = d;
+    ++configWrites_;
     QFileInfo fi(cfgPath_);
     cfgMtime_ = fi.lastModified();
     cfgSize_ = fi.size();
@@ -331,6 +334,25 @@ void Backend::rebuildChain() {
 }
 
 void Backend::writeChainFromRows() {
+    // Auto order: every add/remove/toggle re-sorts the enabled effects before
+    // they are written, so the saved chain (what the layer runs and what the
+    // warnings check) is always in automatic order, not click order.
+    if (!manualOrder() && haveCoreOrdering()) {
+        QStringList en;
+        for (const auto& r : chain_->rows())
+            if (r.enabled) en << r.name;
+        OrderOutcome o = en.size() > 1 ? autoOrder(en, cat_) : OrderOutcome{};
+        if (o.ok && o.order.size() == en.size()) {
+            QList<ChainModel::Row> rows = chain_->rows();
+            int k = 0;
+            for (auto& r : rows)
+                if (r.enabled) {
+                    const QString n = o.order[k++];
+                    r = {n, true, -1};
+                }
+            chain_->setRows(rows);
+        }
+    }
     QStringList enabled, all;
     for (const auto& r : chain_->rows()) {
         all << r.name;
@@ -414,16 +436,79 @@ void Backend::setEffectOn(const QString& name, bool on) {
 }
 
 void Backend::moveEnabled(const QString& name, int delta) {
-    const int from = chain_->indexOf(name);
-    if (from < 0 || delta == 0) return;
-    const auto& rows = chain_->rows();
-    int to = from;
-    for (int i = from + (delta > 0 ? 1 : -1); i >= 0 && i < rows.size(); i += delta > 0 ? 1 : -1)
-        if (rows[i].enabled) {
-            to = i;
-            break;
+    if (delta == 0) return;
+    int at = -1, k = 0;
+    for (const auto& r : chain_->rows()) {
+        if (!r.enabled) continue;
+        if (r.name == name) at = k;
+        ++k;
+    }
+    if (at >= 0) moveTo(name, at + delta);
+}
+
+bool Backend::moveTo(const QString& name, int index) {
+    std::vector<OrderRow> r;
+    QHash<QString, double> cost;
+    for (const auto& x : chain_->rows()) {
+        r.push_back({ss(x.name), x.enabled});
+        cost.insert(x.name, x.costMs);
+    }
+    if (!moveEnabledTo(r, ss(name), index)) return false;
+    QList<ChainModel::Row> rows;
+    for (const auto& x : r) rows.push_back({qs(x.name), x.enabled, cost.value(qs(x.name), -1)});
+    // Dragging in auto order means "my own order": switched in the same write
+    // (edit() changes doc_ at once, so writeChainFromRows no longer re-sorts).
+    if (!manualOrder()) edit([](IniDoc& d) { d.set("general", "order", "manual"); });
+    chain_->setRows(rows);
+    writeChainFromRows();
+    return true;
+}
+
+QStringList Backend::lookWarnings(const QStringList& enabled) const {
+    QStringList w;
+    for (const auto& x : validateChain(enabled, cat_))
+        // ReShade effects have no metadata, and providers (depth, motion) only
+        // exist inside a running game: neither is a problem of the look itself.
+        if (!x.contains(QLatin1String("no metadata")) && !x.contains(QLatin1String("unavailable provider"))) w << x;
+    // "A should run before B" says the same as "B should run after A": keep the latter.
+    static const QRegularExpression before(QStringLiteral("^(\\S+) should run before (\\S+)$"));
+    for (qsizetype i = w.size() - 1; i >= 0; --i) {
+        const auto m = before.match(w[i]);
+        if (m.hasMatch() && w.contains(m.captured(2) + QStringLiteral(" should run after ") + m.captured(1))) w.removeAt(i);
+    }
+    return w;
+}
+
+QVariantMap Backend::orderWarnings(const QStringList& enabledOrder) const {
+    std::vector<std::string> names = slist(enabledOrder);
+    // longest names first, so "film_grain" is replaced before a "film" prefix could be
+    QStringList byLen = enabledOrder;
+    std::sort(byLen.begin(), byLen.end(), [](const QString& a, const QString& b) { return a.size() > b.size(); });
+    auto pretty = [&](QString t) {
+        for (const auto& n : byLen) {
+            const QString title = qs(effectInfo(ss(n)).title);
+            if (title == n) continue;
+            t.replace(QRegularExpression(QStringLiteral("(?<![\\w:])") + QRegularExpression::escape(n) +
+                                         QStringLiteral("(?![\\w])")),
+                      title);
         }
-    if (to != from) moveEffect(from, to);
+        return t;
+    };
+    QVariantMap rows;
+    QStringList other;
+    for (const auto& x : lookWarnings(enabledOrder)) {
+        const QString who = qs(orderWarningSubject(ss(x), names));
+        if (who.isEmpty()) {
+            other << pretty(x);
+            continue;
+        }
+        QStringList l = rows.value(who).toStringList();
+        l << pretty(x);
+        rows.insert(who, l);
+    }
+    for (const auto& e : cat_.errors) other << e;
+    if (cat_.sources.isEmpty()) other << QStringLiteral("Effect list (effects.json) not found: run `refrakt install`.");
+    return {{QStringLiteral("rows"), rows}, {QStringLiteral("other"), other}};
 }
 
 void Backend::moveEffect(int from, int to) {
@@ -541,6 +626,12 @@ void Backend::rebuildEffectGroups() {
     emit effectsChanged();
 }
 
+void Backend::relistReshadeEffects() {
+    fxListed_ = false;
+    fxAll_.clear();
+    listReshadeEffects();
+}
+
 void Backend::listReshadeEffects() {
     if (fxListed_) return;
     runCli({QStringLiteral("fx"), QStringLiteral("list")}, [this](int code, const QByteArray& out, const QByteArray&) {
@@ -566,7 +657,7 @@ void Backend::refreshDepthModel() {
 }
 
 void Backend::setDepthModel(const QString& key) {
-    if (!caps_.aiDepth) {  // `refrakt depth-model` refuses too: refraktd never starts here
+    if (!settingAvailable(QStringLiteral("depth_model"))) {  // `refrakt depth-model` refuses too
         emit toast(qs(settingUnavailableText("depth_model", caps_)), true);
         return;
     }
@@ -676,7 +767,10 @@ QVariantList Backend::params(const QString& effect) const {
                            {"group", p.group},
                            {"choices", p.choices},
                            {"unavailable", !depthGate.isEmpty() && p.name == depthGate
-                                               ? QStringLiteral("Needs AI depth (Overlay mode): ") + qs(kAiDepthNvidiaOnly) + QLatin1Char('.')
+                                               ? QStringLiteral("Needs AI depth (Overlay mode): ") +
+                                                     qs(caps_.aiDepthReason.empty() ? std::string(kAiDepthNoGpu)
+                                                                                    : caps_.aiDepthReason) +
+                                                     QLatin1Char('.')
                                                : QString()}};
     }
     return out;
@@ -946,6 +1040,7 @@ void Backend::updateShaders() {
                QString msg = QString::fromLocal8Bit(out).trimmed().section(QLatin1Char('\n'), -1);
                emit toast(msg.isEmpty() ? QStringLiteral("Shaders are up to date") : msg, false);
                reloadAll();
+               relistReshadeEffects();       // new .fx techniques show up without a panel restart
                refreshPresetAvailability();  // newly fetched effects unhide their presets
            }, 300000);
 }
@@ -979,6 +1074,7 @@ void Backend::fetchAuthorPack(const QString& pack) {
                }
                refreshAuthorPacks();
                reloadAll();
+               relistReshadeEffects();
            }, 300000);
 }
 
@@ -1255,7 +1351,8 @@ void Backend::updateStatus() {
     DepthStatus ds = depthStatus(mode, ss(stats_.depthSource), needsDepth, depthd, aiDepth() && caps_.aiDepth,
                                  slist(stats_.warnings));
     if (!caps_.aiDepth && mode != "injector" && ds.detail.find("AI depth is off") != std::string::npos)
-        ds.detail = std::string("AI depth unavailable (") + kAiDepthNvidiaOnly + "): depth effects are skipped";
+        ds.detail = std::string(caps_.aiDepthSlow ? "AI depth off (slow on this GPU): depth effects are skipped"
+                                                  : "AI depth unavailable on this GPU: depth effects are skipped");
     depthSource_ = qs(ds.source);
     depthOk_ = ds.ok;
     depthDetail_ = qs(ds.detail);
@@ -1276,6 +1373,8 @@ void Backend::updateStatus() {
 QVariantMap Backend::gpu() const {
     return {{"known", caps_.known},          {"vendor", qs(caps_.vendor)},
             {"aiDepth", caps_.aiDepth},      {"nvidia", caps_.nvidia},
+            {"aiDepthSlow", caps_.aiDepthSlow}, {"aiDepthExperimental", caps_.aiDepthExperimental},
+            {"aiDepthMs", caps_.aiDepthMs},  {"aiDepthNote", qs(aiDepthNote(caps_))},
             {"aiDepthReason", qs(caps_.aiDepthReason)}, {"nvidiaReason", qs(caps_.nvidiaReason)}};
 }
 
@@ -1303,6 +1402,8 @@ void Backend::refreshGpu() {
         emit gpuChanged();
     };
     QString mock = gpuOverride_.isEmpty() ? qEnvironmentVariable("REFRAKT_GPU_VENDOR") : gpuOverride_;
+    // a mocked `refraktd --providers` too: the CLI (same environment) evaluates both
+    if (gpuOverride_.isEmpty() && qEnvironmentVariableIsSet("REFRAKT_PROVIDERS_JSON")) mock.clear();
     if (!mock.isEmpty()) {
         apply(mockGpuCaps(ss(mock.trimmed().toLower())));
         return;
@@ -1317,6 +1418,9 @@ void Backend::refreshGpu() {
             c.aiDepth = o.value(QStringLiteral("ai_depth")).toBool(true);
             c.nvidia = o.value(QStringLiteral("nvidia")).toBool(true);
             c.aiDepthReason = ss(o.value(QStringLiteral("ai_depth_reason")).toString());
+            c.aiDepthSlow = o.value(QStringLiteral("ai_depth_slow")).toBool(false);
+            c.aiDepthExperimental = o.value(QStringLiteral("ai_depth_experimental")).toBool(false);
+            c.aiDepthMs = o.value(QStringLiteral("ai_depth_ms")).toDouble(0);
             c.nvidiaReason = ss(o.value(QStringLiteral("nvidia_reason")).toString());
         }
         apply(c);
@@ -1372,11 +1476,7 @@ void Backend::refreshWarnings() {
     QStringList enabled;
     for (const auto& r : chain_->rows())
         if (r.enabled) enabled << r.name;
-    QStringList w;
-    for (const auto& x : validateChain(enabled, cat_))
-        // ReShade effects have no metadata, and providers (depth, motion) only
-        // exist inside a running game: neither is a problem of the look itself.
-        if (!x.contains(QLatin1String("no metadata")) && !x.contains(QLatin1String("unavailable provider"))) w << x;
+    QStringList w = lookWarnings(enabled);
     for (const auto& e : cat_.errors) w << e;
     if (cat_.sources.isEmpty()) w << QStringLiteral("Effect list (effects.json) not found: run `refrakt install`.");
     chainWarnings_ = w;

@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: MIT-0
+// refraktd Vulkan depth backend: LayerNorm over the last axis, fp32 in -> fp16 out.
+// One workgroup per row; rows [inRow0, inRow0 + rows) -> out rows [outRow0, outRow0 + rows).
+// C <= 1536 (3 x 128 x vec4).
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC { uint C, inRow0, outRow0; float eps; } pc;
+layout(std430, binding = 0) readonly buffer BufX { vec4 x4[]; };
+layout(std430, binding = 1) readonly buffer BufW { vec4 w4[]; };
+layout(std430, binding = 2) readonly buffer BufB { vec4 b4[]; };
+layout(std430, binding = 3) writeonly buffer BufO { uvec2 o2[]; };
+shared float red[2][128];
+void main() {
+  const uint t = gl_LocalInvocationIndex, r = gl_WorkGroupID.x;
+  const uint c4 = pc.C / 4u, base = (pc.inRow0 + r) * c4, obase = (pc.outRow0 + r) * c4;
+  vec4 v[3];
+  float s = 0.0, s2 = 0.0;
+  [[unroll]] for (uint i = 0; i < 3; ++i) {
+    uint c = t + i * 128u;
+    v[i] = c < c4 ? x4[base + c] : vec4(0.0);
+    s += v[i].x + v[i].y + v[i].z + v[i].w;
+  }
+  red[0][t] = s;
+  barrier();
+  for (uint k = 64u; k > 0u; k >>= 1) {
+    if (t < k) red[0][t] += red[0][t + k];
+    barrier();
+  }
+  const float mean = red[0][0] / float(pc.C);
+  [[unroll]] for (uint i = 0; i < 3; ++i) {
+    uint c = t + i * 128u;
+    if (c < c4) {
+      vec4 d = v[i] - mean;
+      s2 += dot(d, d);
+    }
+  }
+  red[1][t] = s2;
+  barrier();
+  for (uint k = 64u; k > 0u; k >>= 1) {
+    if (t < k) red[1][t] += red[1][t + k];
+    barrier();
+  }
+  const float rstd = inversesqrt(red[1][0] / float(pc.C) + pc.eps);
+  [[unroll]] for (uint i = 0; i < 3; ++i) {
+    uint c = t + i * 128u;
+    if (c < c4) {
+      vec4 y = (v[i] - mean) * rstd * w4[c] + b4[c];
+      o2[obase + c] = uvec2(packHalf2x16(y.xy), packHalf2x16(y.zw));
+    }
+  }
+}

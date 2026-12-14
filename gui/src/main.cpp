@@ -8,6 +8,7 @@
 #include <QCommandLineParser>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QLocalServer>
@@ -19,6 +20,8 @@
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QIcon>
+#include <QKeyEvent>
+#include <QMouseEvent>
 #include <QQuickWindow>
 #include <QScreen>
 #include <QSettings>
@@ -295,6 +298,99 @@ static int checkAllEffectTexts(QQuickWindow* win) {
     return bad;
 }
 
+// ---- --drag NAME:INDEX: a real mouse drag of an Enabled row (offscreen) ------------
+// Presses the row's handle, moves in small steps (frames for a GIF), drops, then
+// checks: NAME is the INDEX-th enabled effect, exactly one refrakt.ini write, and
+// (INDEX > 0) Alt+Up on the row moves it back one place.
+static QQuickItem* findShown(QQuickWindow* win, const QString& name) {
+    QList<QQuickItem*> all;
+    collectItems(win->contentItem(), &all);
+    for (QQuickItem* c : all)
+        if (c->objectName() == name && effectivelyVisible(c)) return c;
+    return nullptr;
+}
+
+static QStringList enabledNames(const Backend& b) {
+    QStringList out;
+    for (const QVariant& v : b.enabledEffects()) out << v.toMap().value(QStringLiteral("name")).toString();
+    return out;
+}
+
+static void sendMouse(QQuickWindow* win, QEvent::Type t, const QPointF& p, Qt::MouseButtons buttons) {
+    const Qt::MouseButton button = t == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton;  // else a move reads as a press
+    QMouseEvent ev(t, p, p, win->mapToGlobal(p), button, buttons, Qt::NoModifier);
+    QCoreApplication::sendEvent(win, &ev);
+}
+
+static int simulateDrag(QQuickWindow* win, const Backend& backend, const QString& spec, const QString& framesBase) {
+    const int colon = static_cast<int>(spec.lastIndexOf(QLatin1Char(':')));
+    const QString name = spec.left(colon);
+    const int to = spec.mid(colon + 1).toInt();
+    const QStringList before = enabledNames(backend);
+    const int from = static_cast<int>(before.indexOf(name));
+    QQuickItem* handle = findShown(win, QStringLiteral("dragHandle_") + name);
+    QQuickItem* row = findShown(win, QStringLiteral("orderRow_") + name);
+    QQuickItem* target = findShown(win, QStringLiteral("orderRow_") + before.value(to));
+    QTextStream out(stdout);
+    if (from < 0 || !handle || !row || !target || to < 0 || to >= before.size()) {
+        QTextStream(stderr) << "drag: " << spec << " not found in the Enabled list (" << before.join(QLatin1Char(',')) << ")\n";
+        return 5;
+    }
+    int frame = 0;
+    auto grab = [&] {
+        if (framesBase.isEmpty()) return;
+        win->grabWindow().save(QStringLiteral("%1-drag-%2.png").arg(framesBase).arg(frame++, 2, 10, QLatin1Char('0')));
+    };
+    const int writes0 = backend.configWrites();
+    const QPointF a = handle->mapToScene(QPointF(handle->width() / 2, handle->height() / 2));
+    const qreal rowMid = row->mapToScene(QPointF(0, row->height() / 2)).y();
+    const qreal tgtMid = target->mapToScene(QPointF(0, target->height() / 2)).y();
+    const QPointF b(a.x() + 6, a.y() + (tgtMid - rowMid) + (to > from ? 0.15 : -0.15) * target->height());
+    grab();
+    sendMouse(win, QEvent::MouseButtonPress, a, Qt::LeftButton);
+    spin(60);
+    grab();
+    const int steps = 24;
+    for (int i = 1; i <= steps; ++i) {
+        const qreal t = static_cast<qreal>(i) / steps;
+        const qreal e = t * t * (3 - 2 * t);  // ease in/out, like a hand
+        sendMouse(win, QEvent::MouseMove, a + (b - a) * e, Qt::LeftButton);
+        spin(30);
+        if (i % 2 == 0) grab();
+    }
+    spin(250);  // the others finish sliding
+    grab();
+    sendMouse(win, QEvent::MouseButtonRelease, b, Qt::NoButton);
+    spin(80);
+    grab();
+    spin(500);  // drop animation + the debounced config write
+    grab();
+    const QStringList after = enabledNames(backend);
+    const int writes = backend.configWrites() - writes0;
+    out << "drag: " << before.join(QLatin1Char(',')) << " -> " << after.join(QLatin1Char(',')) << ", " << writes
+        << " config write(s), order " << (backend.manualOrder() ? "manual" : "auto") << '\n';
+    if (after.indexOf(name) != to || writes != (from == to ? 0 : 1)) {
+        QTextStream(stderr) << "drag: expected " << name << " at " << to << " with one config write\n";
+        return 5;
+    }
+    if (to > 0) {  // keyboard: Alt+Up on the dragged row moves it back one place
+        if (QQuickItem* h = findShown(win, QStringLiteral("dragHandle_") + name)) h->forceActiveFocus();
+        QKeyEvent press(QEvent::KeyPress, Qt::Key_Up, Qt::AltModifier);
+        QKeyEvent release(QEvent::KeyRelease, Qt::Key_Up, Qt::AltModifier);
+        QCoreApplication::sendEvent(win, &press);
+        QCoreApplication::sendEvent(win, &release);
+        spin(500);
+        grab();
+        const QStringList k = enabledNames(backend);
+        out << "alt+up: " << k.join(QLatin1Char(',')) << '\n';
+        if (k.indexOf(name) != to - 1) {
+            QTextStream(stderr) << "drag: Alt+Up did not move " << name << " up\n";
+            return 5;
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     // Software scene graph by default: the panel sits next to a running game and
     // must not create a GPU context (or pull Vulkan layers into itself).
@@ -361,9 +457,18 @@ int main(int argc, char** argv) {
     QCommandLineOption expectDisabled(QStringLiteral("expect-disabled"),
                                       QStringLiteral("With --selftest: fail unless these objectNames are visible and disabled (comma list)."),
                                       QStringLiteral("names"));
+    QCommandLineOption dragOpt(QStringLiteral("drag"),
+                               QStringLiteral("With --selftest --page look: drag this Enabled effect to place INDEX with the "
+                                              "mouse, then Alt+Up (exit 5 if the order or the single config write is wrong; "
+                                              "frames next to --screenshot)."),
+                               QStringLiteral("NAME:INDEX"));
+    QCommandLineOption configFrom(QStringLiteral("config-from"),
+                                  QStringLiteral("With --selftest: start from a copy of this refrakt.ini ($REFRAKT_CONFIG is "
+                                                 "overwritten; tests that change the config)."),
+                                  QStringLiteral("file"));
     for (auto* o : {&selftest, &shot, &page, &gameOpt, &theme, &gamesJson, &window, &size, &noLayer, &noToggle, &gpuOpt, &style,
                     &statsJson, &modeOpt, &expectShown, &expectHidden, &effectOpt, &openAll, &checkText, &gpuVendor,
-                    &expectDisabled})
+                    &expectDisabled, &dragOpt, &configFrom})
         cli.addOption(*o);
     cli.process(app);
 
@@ -388,6 +493,16 @@ int main(int argc, char** argv) {
         QGuiApplication::setPalette(themedPalette(QGuiApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark));
     }
 
+    if (test && cli.isSet(configFrom)) {
+        const QString dst = qEnvironmentVariable("REFRAKT_CONFIG");
+        QDir().mkpath(QFileInfo(dst).absolutePath());
+        QFile::remove(dst);
+        if (dst.isEmpty() || !QFile::copy(cli.value(configFrom), dst) ||
+            !QFile::setPermissions(dst, QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
+            QTextStream(stderr) << "refrakt-panel: --config-from needs $REFRAKT_CONFIG (could not copy)\n";
+            return 1;
+        }
+    }
     Backend backend;
     if (cli.isSet(gamesJson)) backend.setGamesJsonFile(cli.value(gamesJson));
     if (cli.isSet(statsJson)) backend.setStatsFile(cli.value(statsJson));
@@ -468,6 +583,17 @@ int main(int argc, char** argv) {
             const int bad = checkAllEffectTexts(win);
             QTextStream(stdout) << "text check: " << bad << " problem(s)\n";
             if (bad > 0 && rc == 0) rc = 4;
+        }
+        if (cli.isSet(dragOpt)) {
+            if (!cli.isSet(shot)) {
+                win->resize(sz);
+                win->show();
+                spin(300);
+            }
+            QString base = cli.value(shot);
+            if (base.endsWith(QLatin1String(".png"))) base.chop(4);
+            const int d = simulateDrag(win, backend, cli.value(dragOpt), base);
+            if (d != 0 && rc == 0) rc = d;
         }
         checkVisible(cli.value(expectShown), true);
         checkVisible(cli.value(expectHidden), false);

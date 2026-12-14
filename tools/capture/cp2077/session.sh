@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT-0
 # Cyberpunk 2077 depth capture session (refrakt injector, GE-Proton, no Steam client window).
 #
-#   session.sh kwin                 start the hidden kwin (dbus-run-session, socket rfx-cp2077);
-#                                   writes $R/display (Xwayland DISPLAY) and $R/kwin.pid
+#   session.sh kwin                 start the hidden kwin (tools/lib/hidden-display.sh, socket rfx-cp2077);
+#                                   writes $R/display (proven Xwayland DISPLAY), $R/kwin.pid (group leader)
 #   session.sh game REC_DIR [EVERY] launch the game muted with refrakt inject --record into the kwin
 #   session.sh kill                 stop the game (wineserver -k + our processes) and the kwin
 #   session.sh restore BACKUP       restore saves + settings from a save-backups snapshot
@@ -20,25 +20,18 @@ UD="$S/userdata/${STEAM_ACCOUNT:?no Steam userdata dir found; set STEAM_ACCOUNT}
 U="$PFX/drive_c/users/steamuser"
 PROTON="$S/compatibilitytools.d/GE-Proton11-11-x86_64/proton"
 HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/../../lib/hidden-display.sh"
 mkdir -p "$R/logs" "$R/rt" && chmod 700 "$R/rt"
 
 case $1 in
 kwin)
-  cat > "$R/inner.sh" <<EOF
-#!/bin/sh
-echo "\$DISPLAY" > "$R/display"
-exec sleep infinity
-EOF
-  chmod +x "$R/inner.sh"; rm -f "$R/display"
+  rm -f "$R/display"
   # own config dir (never the user's kwinrc): let Xwayland's XTest (xdotool) through EIS without
   # the permission prompt, which nobody can answer in a hidden session
-  mkdir -p "$R/xdgconfig"; printf '[Xwayland]\nXwaylandEisNoPrompt=true\n' > "$R/xdgconfig/kwinrc"
-  env -u DISPLAY -u WAYLAND_DISPLAY XDG_CONFIG_HOME="$R/xdgconfig" setsid dbus-run-session -- kwin_wayland --virtual --xwayland \
-    --no-lockscreen --no-global-shortcuts --socket rfx-cp2077 --width 1920 --height 1080 \
-    --exit-with-session "$R/inner.sh" > "$R/logs/kwin.log" 2>&1 &
-  echo $! > "$R/kwin.pid"
-  for _ in $(seq 40); do [ -s "$R/display" ] && break; sleep 0.5; done
-  echo "kwin pid $(cat "$R/kwin.pid") display $(cat "$R/display")"
+  hd_start --socket rfx-cp2077 --kwin-config "$R/xdgconfig" --log "$R/logs/kwin.log" || exit 3
+  echo "$HD_PID" > "$R/kwin.pid"
+  echo "$HD_DISPLAY" > "$R/display"
+  echo "kwin pid $HD_PID display $HD_DISPLAY"
   ;;
 game)
   rec=${2:?rec dir}; every=${3:-1}
@@ -62,6 +55,7 @@ game)
   [ -f "$R/refrakt.ini" ] || printf '; SPDX-License-Identifier: MIT-0\n[general]\nenabled = true\nchain =\n' > "$R/refrakt.ini"
   # REUSE-IgnoreEnd
   cd "$G/bin/x64"
+  guard_env  # exits 3 unless $R/display is a hidden kwin's Xwayland
   exec refrakt inject --record "$rec" --record-every "$every" -- \
     "$PROTON" waitforexitandrun "$G/bin/x64/Cyberpunk2077.exe" --launcher-skip -skipStartScreen -nosound
   ;;

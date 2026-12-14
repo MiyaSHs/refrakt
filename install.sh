@@ -169,8 +169,8 @@ if [ "$NVIDIA" = 1 ]; then
     fi
   fi
 else
-  warn "no NVIDIA GPU found: the layer, effects, panel and gamescope still install;"
-  warn "depth (refraktd, CUDA/TensorRT) and its service are skipped (NVIDIA only for now)"
+  say "no NVIDIA GPU: no CUDA/TensorRT download; AI depth uses refraktd's Vulkan backend"
+  say "(enabled when the GPU has cooperative matrix; checked after the build)"
 fi
 
 # Vulkan ICDs (no Vulkan instance is created here)
@@ -365,13 +365,41 @@ else
 fi
 
 # ---------------------------------------------------------------- 10. refraktd service
-if [ "$NVIDIA" = 0 ]; then
-  say "refraktd service: skipped (no NVIDIA GPU with a loaded driver)"
+# Without the CUDA route (no NVIDIA GPU / driver, or no ONNX Runtime) refraktd runs its own
+# Vulkan backend: enabled when the GPU has cooperative matrix ("vulkan-coopmat"); the plain
+# FMA path is several times slower, so there the service stays off (the user's choice).
+local VK_PATH=""
+if [ "$DRY" = 0 ] && { [ "$NVIDIA" = 0 ] || [ -z "$(find_ort)" ]; } && [ -x "$BIN/refraktd" ]; then
+  VK_PATH="$("$BIN/refraktd" --providers 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read().strip().splitlines()[-1])
+except Exception:
+    sys.exit(0)
+for p in d.get("providers", []):
+    if p.get("name") == "vulkan" and p.get("available"):
+        print(p.get("path") or ("vulkan-coopmat" if p.get("coopmat") else "vulkan-fma"))
+' || true)"
+fi
+if [ "$NVIDIA" = 0 ] || { [ "$DRY" = 0 ] && [ -z "$(find_ort)" ]; }; then
+  case "$VK_PATH" in
+    vulkan-coopmat*) ok "AI depth: Vulkan with cooperative matrix ($VK_PATH)"
+                     [ "$NVIDIA" = 0 ] && say "  experimental on AMD/Intel: untested hardware" ;;
+    vulkan-fma) warn "AI depth: available (slow): this GPU has no cooperative matrix, only the plain Vulkan path"
+                [ "$NO_SERVICE" = 1 ] || run $REFRAKT gpu --measure | grep -E '^AI depth' || true
+                say "  off by default; to use it anyway: systemctl --user enable --now refraktd" ;;
+    *) [ "$DRY" = 1 ] || warn "AI depth: unavailable (no Vulkan 1.3 GPU with fp16 compute, and no CUDA route)" ;;
+  esac
+fi
+if [ "$NVIDIA" = 0 ] && [ "$DRY" = 1 ]; then
+  say "refraktd service: decided after the build (Vulkan cooperative matrix check: refraktd --providers)"
+elif [ "$NVIDIA" = 0 ] && [ "${VK_PATH#vulkan-coopmat}" = "$VK_PATH" ]; then
+  say "refraktd service: not enabled (no Vulkan cooperative matrix on this GPU)"
 elif [ "$NO_SERVICE" = 1 ]; then
   say "refraktd service: skipped (--no-service); later: systemctl --user enable --now refraktd"
 elif ! systemctl --user show-environment >/dev/null 2>&1; then
   say "refraktd service: skipped (no systemd user session here); later: systemctl --user enable --now refraktd"
-elif [ "$DRY" = 0 ] && [ -z "$(find_ort)" ]; then
+elif [ "$NVIDIA" = 1 ] && [ "$DRY" = 0 ] && [ -z "$(find_ort)" ] && [ "${VK_PATH#vulkan-coopmat}" = "$VK_PATH" ]; then
   warn "refraktd service: not enabled, no ONNX Runtime found (install onnxruntime-cuda or re-run without --no-trt)"
 else
   step "refraktd (systemd user service)"
@@ -459,7 +487,8 @@ Manual install (any distro):
   1. Install: git, meson (>= 1.1), ninja, a C++20 compiler, pkg-config, python3,
      glslang (glslangValidator) or shaderc (glslc), Vulkan headers + loader,
      Qt 6 (base + declarative), libpng; for depth: NVIDIA driver >= 580 and
-     ONNX Runtime with CUDA (or pip onnxruntime-gpu in ~/.local/share/refrakt/venv);
+     ONNX Runtime with CUDA (or pip onnxruntime-gpu in ~/.local/share/refrakt/venv),
+     or on AMD/Intel a Vulkan 1.3 driver with cooperative matrix (refraktd --providers);
      for the patched gamescope: gamescope's own build dependencies.
   2. git clone https://github.com/MiyaSHs/refrakt.git && cd refrakt
      meson setup build && meson compile -C build

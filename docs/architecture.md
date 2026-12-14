@@ -134,6 +134,9 @@ vkQueuePresentKHR(swapchain image i)
   per-API variant or runtime choice is needed. ReShade .fx code is generated
   at runtime and also emitted as SPIR-V 1.0 (the lowest version each module
   needs; `[fx] spirv` / `$REFRAKT_FX_SPIRV` can force 1.1-1.3).
+  Exception: refraktd's Vulkan depth backend (`daemon/shaders/vkd_*.comp`) targets
+  `vulkan1.3`; it runs on its own VkDevice, not inside a game's instance
+  (docs/vulkan-depth.md).
 - Shared Vulkan objects: core `ResourcePool`/`ShaderCache` serve GenericComputeEffect,
   LowResPass and the C++ effects. motion, analysis, depth, temporal and fx keep
   their own images, layouts and function tables (they need things the pool does

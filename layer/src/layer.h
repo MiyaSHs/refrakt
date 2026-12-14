@@ -60,6 +60,7 @@ struct InstanceData {
   Mode mode = Mode::Off;
   bool belowGamescopeWsi = false;  // layer_order.h: app colour space hidden from us
   std::string engineName;          // VkApplicationInfo::pEngineName ("mesa zink" = OpenGL on Zink)
+  std::string appName;             // VkApplicationInfo::pApplicationName (DXVK / vkd3d-proton: the .exe name)
   PFN_vkGetInstanceProcAddr gipa = nullptr;
   PFN_vkDestroyInstance DestroyInstance = nullptr;
   PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties = nullptr;

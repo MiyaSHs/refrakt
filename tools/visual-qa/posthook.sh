@@ -22,6 +22,8 @@ shift $((OPTIND - 1))
 [ $# -eq 3 ] && [ -n "$BUILD" ] || { echo "usage: $0 -b BUILD [-s SECS] [-g WxH] [-a N] MEDIA INI OUTDIR" >&2; exit 2; }
 MEDIA=$1 INI=$2 OUT=$3
 GS=${GS:-$HOME/.local/lib/refrakt/gamescope/bin/gamescope}  # env GS= overrides (test builds)
+HDSH=$(cd "$(dirname "$0")/../lib" && pwd)/hidden-display.sh
+. "$HDSH"
 W=$(mktemp -d "${TMPDIR:-/tmp}/refrakt-posthook.XXXXXX")
 mkdir -p "$W/rt/refrakt" "$W/cfg/refrakt" "$OUT"
 chmod 700 "$W/rt"
@@ -32,27 +34,25 @@ xids() { journalctl -k -b 2>/dev/null | grep -c "NVRM: Xid"; }
 X0=$(xids)
 export PULSE_SERVER=unix:/nonexistent SDL_AUDIODRIVER=dummy PIPEWIRE_REMOTE=none
 sock=rk-posthook-$$
-env -u DISPLAY -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$W/rt" \
-  kwin_wayland --virtual --width "${GEOM%x*}" --height "${GEOM#*x}" --socket $sock >"$W/kwin.log" 2>&1 &
-kw=$!
 dpid="" gp=""
 cleanup() {
   [ -n "$gp" ] && kill "$gp" 2>/dev/null
   sleep 1
   [ -n "$gp" ] && kill -KILL "$gp" 2>/dev/null
   [ -n "$dpid" ] && kill "$dpid" 2>/dev/null
-  kill -KILL $kw 2>/dev/null
+  hd_stop
   cp "$W/gamescope.log" "$W/refraktd.log" "$OUT/" 2>/dev/null
   cp "$W"/rt/refrakt/*.log "$OUT/" 2>/dev/null
   rm -rf "$W"
 }
 trap cleanup EXIT
+hd_start --no-xwayland --width "${GEOM%x*}" --height "${GEOM#*x}" --socket $sock --runtime-dir "$W/rt" \
+  --log "$W/kwin.log" || exit 3
 if [ -z "${NODEPTH:-}" ]; then
   XDG_RUNTIME_DIR="$W/rt" REFRAKT_DEPTH_MODEL=${DEPTH_MODEL:-$HOME/.local/share/refrakt/models/refrakt-depth-v6.onnx} \
     nice "${REFRAKTD:-$HOME/.local/bin/refraktd}" --no-trt --socket "$W/rt/refrakt/depthd.sock" >"$W/refraktd.log" 2>&1 &
   dpid=$!
 fi
-for _ in $(seq 100); do [ -S "$W/rt/$sock" ] && break; sleep 0.1; done
 case "$MEDIA" in
   *.png|*.jpg) app=(mpv --no-config --no-audio --vo=gpu-next --gpu-api=vulkan --fs --image-display-duration=inf
                     --vf=lavfi="[loop=loop=-1:size=1,setpts=N/60/TB]" "$MEDIA") ;;
@@ -63,7 +63,7 @@ env -u DISPLAY XDG_RUNTIME_DIR="$W/rt" WAYLAND_DISPLAY=$sock XDG_CONFIG_HOME="$W
   REFRAKT_BACKGROUND=1 REFRAKT_STATS_DIR="$W/rt/refrakt" \
   REFRAKT_GS_HOOK="$BUILD/gshook/librefrakt_gamescope.so" REFRAKT_EFFECTS_DIR="$BUILD/shaders/effects" \
   REFRAKT_GS_DUMP="$OUT" REFRAKT_GS_DUMP_AT="$DUMP_AT" ${GS_ENV:-} \
-  "$GS" --backend wayland -W "${GEOM%x*}" -H "${GEOM#*x}" -w "${GEOM%x*}" -h "${GEOM#*x}" -- "${app[@]}" \
+  "$HDSH" exec -- "$GS" --backend wayland -W "${GEOM%x*}" -H "${GEOM#*x}" -w "${GEOM%x*}" -h "${GEOM#*x}" -- "${app[@]}" \
   >"$W/gamescope.log" 2>&1 &
 gp=$!
 read -r -a cyc <<<"${CYCLE_INIS:-}"

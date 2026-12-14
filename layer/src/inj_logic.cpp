@@ -520,7 +520,13 @@ VkFormat unormTwin(VkFormat f) {
 
 bool preUiCompatible(VkFormat image, VkFormat swapchain) {
   if (image == VK_FORMAT_UNDEFINED || isDepthFormat(image)) return false;
-  return unormTwin(image) == unormTwin(swapchain);
+  return unormTwin(image) == unormTwin(swapchain) || preUiNeedsBlit(image, swapchain);
+}
+
+bool preUiNeedsBlit(VkFormat image, VkFormat swapchain) {
+  const bool ten = image == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || image == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+  const VkFormat sw = unormTwin(swapchain);
+  return ten && (sw == VK_FORMAT_B8G8R8A8_UNORM || sw == VK_FORMAT_R8G8B8A8_UNORM);
 }
 
 PreDraw classifyPreDraw(bool inPass, bool onMain, int depthTest, bool hasDepth, bool candidate) {
@@ -533,7 +539,7 @@ PreDraw classifyPreDraw(bool inPass, bool onMain, int depthTest, bool hasDepth, 
 void PreUiTracker::feed(int k, double f) {
   miss_ = 0;
   if (k != k_) return;  // result of an older boundary
-  if (f <= kGoodMax) {
+  if (f <= goodMax_) {
     bad_ = 0;
     if (++good_ >= kGoodToLock) locked_ = true;
     return;
@@ -551,8 +557,8 @@ void PreUiTracker::feed(int k, double f) {
   }
   if (bad_ >= kBadToNext) {
     bad_ = 0;
-    if (++k_ > kMaxK) {
-      k_ = 0;
+    if (++k_ > maxK_) {
+      k_ = minK_;
       cooldown_ = kCooldown;
       ++searches_;
     }
@@ -568,7 +574,7 @@ void PreUiTracker::miss() {
   // searching: boundary k is never reached (fewer non-scene draws after the scene)
   // -> later ones are not either: give up for a while
   if (!locked_ && k_ > 0 && miss_ >= kMissToGiveUp) {
-    k_ = 0;
+    k_ = minK_;
     bad_ = good_ = miss_ = 0;
     cooldown_ = kCooldown;
     ++searches_;

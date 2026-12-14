@@ -14,6 +14,7 @@
 
 #include "model_registry.h"
 #include "onnxruntime_c_api.h"
+#include "vk_depth.h"
 
 #ifndef REFRAKT_ORT_DIR
 #define REFRAKT_ORT_DIR ""
@@ -126,9 +127,196 @@ std::vector<std::string> ortLibCandidates(const std::string& explicitPath) {
 
 Engine::~Engine() { shutdown(0.0); }
 
+const char* Engine::providerName() const {
+  if (vk_) return vk_->providerName();
+  return useTrt() ? trtProvider_.c_str() : provider_.c_str();
+}
+
+bool Engine::initVulkan(const EngineOptions& o, std::string& err) {
+#ifdef REFRAKT_HAVE_VK_DEPTH
+  auto vk = std::make_unique<VkDepth>();
+  VkDepthOptions vo;
+  vo.model = o.model;
+  memcpy(vo.uuid, o.uuid, 16);
+  vo.verbose = o.verbose;
+  if (!vk->init(vo, err)) return false;
+  shape_ = vk->modelShape();
+  vk_ = std::move(vk);
+  return true;
+#else
+  (void)o;
+  err = "this refraktd was built without the Vulkan backend";
+  return false;
+#endif
+}
+
+void* Engine::vkImport(int fd, uint64_t bufSize, uint64_t allocSize, bool dedicated, std::string& err) {
+#ifdef REFRAKT_HAVE_VK_DEPTH
+  if (vk_) return vk_->importFd(fd, bufSize, allocSize, dedicated, err);
+#else
+  (void)fd, (void)bufSize, (void)allocSize, (void)dedicated;
+#endif
+  err = "no Vulkan backend";
+  return nullptr;
+}
+
+void Engine::vkRelease(void* h) {
+#ifdef REFRAKT_HAVE_VK_DEPTH
+  if (vk_) vk_->releaseImport(h);
+#else
+  (void)h;
+#endif
+}
+
+bool Engine::runVk(void* h, uint64_t inOff, uint64_t outOff, RangeTracker& rt, std::string& err) {
+#ifdef REFRAKT_HAVE_VK_DEPTH
+  if (vk_) {
+    bool ok = vk_->runImported(h, inOff, outOff, rt, err);
+    if (ok) lastFarRatio_ = vk_->lastFarRatio();
+    return ok;
+  }
+#else
+  (void)h, (void)inOff, (void)outOff, (void)rt;
+#endif
+  err = "no Vulkan backend";
+  return false;
+}
+
+bool Engine::lastRaw(std::vector<float>& out) const {
+#ifdef REFRAKT_HAVE_VK_DEPTH
+  if (vk_) {
+    out = vk_->lastRaw();
+    return true;
+  }
+#endif
+  (void)out;
+  return false;
+}
+
+std::string Engine::profileReport() const {
+#ifdef REFRAKT_HAVE_VK_DEPTH
+  if (vk_) return vk_->profileReport();
+#endif
+  return {};
+}
+
+namespace {
+std::string jsonEsc(const std::string& s) {
+  std::string o;
+  for (char c : s) {
+    if (c == '"' || c == '\\') o += '\\';
+    if (uint8_t(c) >= 0x20) o += c;
+  }
+  return o;
+}
+}  // namespace
+
+std::string Engine::probeProviders(const EngineOptions& o, bool measureVk) {
+  // ONNX Runtime + CUDA (NVIDIA) / TensorRT.
+  bool ort = false, trt = false, cuda = false;
+  std::string ortWhy = "libonnxruntime not found", cudaWhy;
+  for (auto& c : ortLibCandidates(o.ortLib)) {
+    bool t = false;
+    if (c.find('/') != std::string::npos) preloadCudaLibs(c, false, t);
+    if (void* lib = dlopen(c.c_str(), RTLD_NOW | RTLD_LOCAL)) {
+      ort = true;
+      trt = t;
+      ortWhy = c;
+      dlclose(lib);
+      break;
+    }
+  }
+  {
+    cu::Api api;
+    int n = 0;
+    if (!api.load(cudaWhy)) {
+    } else if (api.Init(0) != 0) {
+      cudaWhy = "cuInit failed";
+    } else if (api.DeviceGetCount(&n) != 0 || n <= 0) {
+      cudaWhy = "no CUDA device";
+    } else {
+      cuda = true;
+      char name[128] = {};
+      cu::CUdevice d;
+      if (api.DeviceGet(&d, 0) == 0) api.DeviceGetName(name, sizeof name, d);
+      cudaWhy = name;
+    }
+  }
+  std::string vkWhy = "built without the Vulkan backend", vkExtra;
+  bool vk = false;
+#ifdef REFRAKT_HAVE_VK_DEPTH
+  {
+    const VkDepthProbe p = vkDepthProbe();
+    vk = p.ok;
+    vkWhy = p.device;
+    if (vk) {
+      const char* vendor = p.vendorId == 0x10de ? "nvidia" : p.vendorId == 0x1002 ? "amd" : p.vendorId == 0x8086 ? "intel" : "";
+      char vid[16];
+      snprintf(vid, sizeof vid, "0x%04x", p.vendorId);
+      vkExtra = std::string(",\"path\":\"") + (p.coopmat ? "vulkan-coopmat" : "vulkan-fma") + "\",\"coopmat\":" +
+                (p.coopmat ? "true" : "false") + ",\"vendor\":\"" + (*vendor ? vendor : vid) + "\",\"device\":\"" +
+                jsonEsc(p.device) + "\"";
+    }
+    if (vk && measureVk) {
+      // Time the real network: model load, 2 warm-up frames, median of 10.
+      VkDepth d;
+      VkDepthOptions vo;
+      vo.model = o.model;
+      std::string err;
+      if (d.init(vo, err)) {
+        const ModelShape s = d.modelShape();
+        const uint32_t w = s.fixed() ? s.w : 518, h = s.fixed() ? s.h : 294;
+        if (d.prepare(w, h, err)) {
+          std::vector<uint8_t> img(size_t(w) * h * 4);
+          for (size_t i = 0; i < img.size(); ++i) img[i] = uint8_t((i * 2654435761u) >> 24);
+          std::vector<uint16_t> out(size_t(w) * h);
+          RangeTracker rt;
+          std::vector<double> ms;
+          for (int i = 0; i < 12; ++i) {
+            auto t0 = std::chrono::steady_clock::now();
+            if (!d.runHost(img.data(), out.data(), rt, err)) break;
+            if (i >= 2) ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+          }
+          if (!ms.empty()) {
+            std::sort(ms.begin(), ms.end());
+            char b[96];
+            snprintf(b, sizeof b, ",\"ms\":%.2f,\"ms_size\":\"%ux%u\"", ms[ms.size() / 2], w, h);
+            vkExtra += b;
+          }
+        }
+        d.shutdown();
+      }
+      if (!err.empty()) vkExtra += ",\"ms_error\":\"" + jsonEsc(err) + "\"";
+    }
+  }
+#else
+  (void)measureVk;
+#endif
+  const bool hasCuda = ort && cuda;
+  const char* autoP = hasCuda ? (trt ? "tensorrt" : "cuda") : vk ? "vulkan" : ort ? "cpu" : "none";
+  std::string j = "{\"providers\":[";
+  auto add = [&](const char* n, bool ok, const std::string& why, bool last = false, const std::string& extra = {}) {
+    j += std::string("{\"name\":\"") + n + "\",\"available\":" + (ok ? "true" : "false") +
+         ",\"detail\":\"" + jsonEsc(why) + "\"" + extra + "}" + (last ? "" : ",");
+  };
+  add("tensorrt", hasCuda && trt, !ort ? ortWhy : !cuda ? cudaWhy : trt ? cudaWhy : "TensorRT libraries not found");
+  add("cuda", hasCuda, !ort ? ortWhy : cudaWhy);
+  add("vulkan", vk, vkWhy, false, vkExtra);
+  add("cpu", ort, ortWhy, true);
+  j += std::string("],\"auto\":\"") + autoP + "\"}";
+  return j;
+}
+
 bool Engine::shutdown(double maxWaitTrt) {
   if (shutDown_) return true;
   shutDown_ = true;
+#ifdef REFRAKT_HAVE_VK_DEPTH
+  if (vk_) {
+    vk_->shutdown();
+    vk_.reset();
+    return true;
+  }
+#endif
   const bool haveCtx = cu_.lib && ctx_;
   if (trtThread_.joinable()) {
     auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(maxWaitTrt);
@@ -189,6 +377,12 @@ bool Engine::cuOk(cu::CUresult r, std::string& err, const char* what) {
 }
 
 bool Engine::syncStream() {
+#ifdef REFRAKT_HAVE_VK_DEPTH
+  if (vk_) {
+    vk_->idle();
+    return true;
+  }
+#endif
   if (!cu_.lib || !ctx_ || !stream_) return true;
   cu_.CtxSetCurrent(ctx_);
   std::string err;
@@ -196,6 +390,12 @@ bool Engine::syncStream() {
 }
 
 void Engine::syncContext() {
+#ifdef REFRAKT_HAVE_VK_DEPTH
+  if (vk_) {
+    vk_->idle();
+    return;
+  }
+#endif
   if (!cu_.lib || !ctx_) return;
   cu_.CtxSetCurrent(ctx_);
   std::string err;
@@ -301,6 +501,9 @@ bool Engine::initCuda(const EngineOptions& o, std::string& err) {
 }
 
 bool Engine::deviceMatches(const uint8_t uuid[16]) const {
+#ifdef REFRAKT_HAVE_VK_DEPTH
+  if (vk_) return vk_->deviceMatches(uuid);
+#endif
   bool any = false;
   for (int i = 0; i < 16; ++i) any |= uuid[i] != 0;
   if (!any || !gpu_) return true;
@@ -349,6 +552,9 @@ bool Engine::probeInput(const EngineOptions& o, std::string& name, ModelShape& s
 }
 
 bool Engine::sizeOk(uint32_t w, uint32_t h) const {
+#ifdef REFRAKT_HAVE_VK_DEPTH
+  if (vk_) return vk_->sizeOk(w, h);
+#endif
   if (!shape_.fixed() && (w < 14 || h < 14 || w % 14 || h % 14)) return false;
   return w >= 1 && h >= 1 && w <= 4096 && h <= 4096;
 }
@@ -592,7 +798,37 @@ bool Engine::init(const EngineOptions& o, std::string& err) {
     err = "model not found: " + o.model + " (run `refrakt install` or pass --model)";
     return false;
   }
-  if (!loadOrt(o, err)) return false;
+  std::string prov = o.provider;
+  if (const char* e = getenv("REFRAKT_DEPTH_PROVIDER"); e && *e) prov = e;
+  if (prov == "vulkan") return initVulkan(o, err);
+  if (prov != "auto" && prov != "tensorrt" && prov != "cuda" && prov != "cpu") {
+    err = "unknown depth provider '" + prov + "' (auto, tensorrt, cuda, cpu, vulkan)";
+    return false;
+  }
+  if (prov == "auto" && !o.cpu) {
+    // No CUDA device (AMD / Intel, or NVIDIA without the CUDA driver): ONNX Runtime could only
+    // run on the CPU, so the Vulkan backend goes first (same choice as probeProviders' "auto").
+    cu::Api api;
+    std::string cerr;
+    int n = 0;
+    const bool cuda = api.load(cerr) && api.Init(0) == 0 && api.DeviceGetCount(&n) == 0 && n > 0;
+    std::string verr;
+    if (!cuda && initVulkan(o, verr)) {
+      if (o.verbose) fprintf(stderr, "refraktd: no CUDA device; using the Vulkan backend\n");
+      return true;
+    }
+  }
+  if (!loadOrt(o, err)) {
+    // auto: no ONNX Runtime (e.g. AMD/Intel without onnxruntime-cuda): the Vulkan backend.
+    std::string verr;
+    if (prov == "auto" && initVulkan(o, verr)) {
+      fprintf(stderr, "refraktd: ONNX Runtime unavailable (%s); using the Vulkan backend\n", err.c_str());
+      err.clear();
+      return true;
+    }
+    if (prov == "auto") err += "; Vulkan backend: " + verr;
+    return false;
+  }
   auto envMB = [](const char* name, uint64_t def) {
     const char* e = getenv(name);
     return (e && *e ? strtoull(e, nullptr, 10) : def) << 20;
@@ -634,6 +870,16 @@ void Engine::freeBuffers() {
 
 bool Engine::prepare(uint32_t w, uint32_t h, std::string& err) {
   if (w == w_ && h == h_) return true;
+#ifdef REFRAKT_HAVE_VK_DEPTH
+  if (vk_) {
+    if (!vk_->prepare(w, h, err)) {
+      w_ = h_ = 0;
+      return false;
+    }
+    w_ = w, h_ = h, mw_ = vk_->modelWidth(), mh_ = vk_->modelHeight();
+    return true;
+  }
+#endif
   if (!sizeOk(w, h)) {
     err = shape_.fixed() ? "frame resolution must be in 1..4096"
                          : "model resolution must be a multiple of 14 in 14..4096";
@@ -764,6 +1010,13 @@ bool Engine::runDevice(cu::CUdeviceptr rgba, cu::CUdeviceptr outHalf, RangeTrack
 }
 
 bool Engine::runHost(const uint8_t* rgba, uint16_t* outHalf, RangeTracker& rt, std::string& err) {
+#ifdef REFRAKT_HAVE_VK_DEPTH
+  if (vk_) {
+    bool ok = vk_->runHost(rgba, outHalf, rt, err);
+    if (ok) lastFarRatio_ = vk_->lastFarRatio();
+    return ok;
+  }
+#endif
   const size_t n = size_t(w_) * h_;
   if (gpu_) {
     if (poisoned()) {

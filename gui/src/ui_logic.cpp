@@ -414,23 +414,46 @@ bool settingVisible(const std::string& setting, const std::string& mode) {
 
 // ---- GPU capabilities ------------------------------------------------------------
 
-const char* const kAiDepthNvidiaOnly = "NVIDIA GPU required for now (Vulkan backend in progress)";
+const char* const kAiDepthNoGpu = "needs a Vulkan 1.3 GPU with fp16 compute (or NVIDIA with CUDA)";
+const char* const kAiDepthVulkanExperimental = "AI depth via Vulkan (experimental on AMD/Intel: untested hardware)";
 
-GpuCaps mockGpuCaps(const std::string& vendor) {
+GpuCaps mockGpuCaps(const std::string& vendorSpec) {
     GpuCaps c;
     c.known = true;
+    const auto colon = vendorSpec.find(':');
+    const std::string vendor = vendorSpec.substr(0, colon);
+    const std::string vk = colon == std::string::npos ? "" : vendorSpec.substr(colon + 1);
     c.vendor = vendor.empty() ? "none" : vendor;
     c.nvidia = c.aiDepth = c.vendor == "nvidia";
-    c.aiDepthReason = c.aiDepth ? "NVIDIA driver (mock), ONNX Runtime cuda" : kAiDepthNvidiaOnly;
+    c.aiDepthReason = c.aiDepth ? "NVIDIA driver (mock), ONNX Runtime cuda" : kAiDepthNoGpu;
+    if (!c.nvidia && vk == "coopmat") {
+        c.aiDepth = true;
+        c.aiDepthExperimental = true;
+        c.aiDepthReason = kAiDepthVulkanExperimental;
+    } else if (!c.nvidia && vk == "fma") {
+        c.aiDepthSlow = true;
+        c.aiDepthExperimental = true;
+        c.aiDepthMs = 22;
+        c.aiDepthReason = "available (slow): this GPU has no cooperative matrix, so AI depth runs on the plain Vulkan "
+                          "path (~22 ms per frame); off by default, `systemctl --user enable --now refraktd` turns it on";
+    }
     c.nvidiaReason = c.nvidia ? "NVIDIA driver (mock)" : "NVIDIA GPU required";
     return c;
 }
 
 bool effectNvidiaOnly(const std::string& name) { return name == "dlss_dlaa" || name == "dlss5"; }
 
-// Why AI depth is missing: the NVIDIA-only rule, or the real reason on an NVIDIA GPU.
-static std::string aiWhy(const GpuCaps& c) {
-    return c.vendor == "nvidia" && !c.aiDepthReason.empty() ? c.aiDepthReason : kAiDepthNvidiaOnly;
+// Why AI depth is missing: the CLI's reason (it knows the machine), else the generic one.
+static std::string aiWhy(const GpuCaps& c) { return !c.aiDepthReason.empty() ? c.aiDepthReason : kAiDepthNoGpu; }
+
+std::string aiDepthNote(const GpuCaps& caps) {
+    if (caps.aiDepthSlow) {
+        std::string t = "AI depth available (slow): this GPU has no cooperative matrix";
+        if (caps.aiDepthMs > 0) t += ", ~" + std::to_string(int(caps.aiDepthMs + 0.5)) + " ms per frame";
+        return t + ". Off by default: `systemctl --user enable --now refraktd` turns it on.";
+    }
+    if (caps.aiDepth && caps.aiDepthExperimental) return kAiDepthVulkanExperimental;
+    return "";
 }
 
 EffectGate effectGate(const std::string& name, bool needsDepth, bool optionalDepth, const std::string& mode,
@@ -466,6 +489,8 @@ static bool nvidiaSetting(const std::string& s) {
 }
 
 bool settingAvailable(const std::string& setting, const GpuCaps& caps) {
+    // the model choice is only a setting: allowed for the slow path too (never starts refraktd)
+    if (setting == "depth_model") return caps.aiDepth || caps.aiDepthSlow;
     if (aiDepthSetting(setting)) return caps.aiDepth;
     if (nvidiaSetting(setting)) return caps.nvidia;
     return true;
@@ -479,6 +504,36 @@ std::string settingUnavailableText(const std::string& setting, const GpuCaps& ca
         return "NVIDIA GPU only. Automatic uses refrakt's own queue limiter instead.";
     if (setting == "smooth_motion") return "NVIDIA driver feature: needs an NVIDIA GPU.";
     return "Needs an NVIDIA GPU: not available on this GPU.";
+}
+
+bool moveEnabledTo(std::vector<OrderRow>& rows, const std::string& name, int index) {
+    std::vector<std::string> en;
+    std::vector<size_t> slots;
+    for (size_t i = 0; i < rows.size(); ++i)
+        if (rows[i].enabled) {
+            en.push_back(rows[i].name);
+            slots.push_back(i);
+        }
+    auto it = std::find(en.begin(), en.end(), name);
+    if (it == en.end()) return false;
+    const int from = static_cast<int>(it - en.begin());
+    const int to = std::clamp(index, 0, static_cast<int>(en.size()) - 1);
+    if (from == to) return false;
+    en.erase(it);
+    en.insert(en.begin() + to, name);
+    for (size_t k = 0; k < slots.size(); ++k) rows[slots[k]].name = en[k];
+    return true;
+}
+
+std::string orderWarningSubject(const std::string& warning, const std::vector<std::string>& names) {
+    std::string best;
+    for (const auto& n : names) {
+        if (n.empty() || n.size() <= best.size() || warning.size() <= n.size()) continue;
+        if (warning.compare(0, n.size(), n) != 0) continue;
+        const char c = warning[n.size()];
+        if (c == ' ' || c == ':') best = n;
+    }
+    return best;
 }
 
 }  // namespace refrakt::panel

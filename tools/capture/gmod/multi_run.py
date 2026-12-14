@@ -26,6 +26,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from plan_and_run import user_gaming  # noqa: E402
 from gmod_drive import free_vram, xid_since  # noqa: E402
+sys.path.insert(0, os.path.join(HERE, "..", "..", "lib"))
+import hidden_display  # noqa: E402
 
 H = os.path.expanduser("~")
 R = f"{H}/.cache/refrakt/train-gmod"
@@ -68,25 +70,21 @@ def kwin_display(it):
            "env", "-u", "DISPLAY", "-u", "WAYLAND_DISPLAY", "dbus-run-session", "--", "kwin_wayland", "--virtual",
            "--xwayland", "--no-lockscreen", "--no-global-shortcuts", "--width", "1920", "--height", "1080",
            "--socket", it["sock"])
-    for _ in range(60):
-        time.sleep(0.5)
+
+    def tree():  # every process of the kwin unit (dbus-run-session, kwin, Xwayland)
         cg = sh("systemctl", "--user", "show", "-p", "ControlGroup", "--value", it["kwin"]).stdout.strip()
         try:
-            pids = open(f"/sys/fs/cgroup{cg}/cgroup.procs").read().split()
-        except OSError:
-            continue
-        kp = [p for p in pids if open(f"/proc/{p}/comm").read().strip() == "kwin_wayland"]
-        if not kp:
-            continue
-        ss = sh("ss", "-xlH").stdout.splitlines()
-        ino = [l.split()[5] for l in ss if f"kwin-xwayland-eis-socket.{kp[0]}" in l]
-        if not ino:
-            continue
-        xs = sorted((int(l.split()[5]), l.split()[4]) for l in ss
-                    if l.split()[4].startswith("/tmp/.X11-unix/X") and int(l.split()[5]) > int(ino[0]))
-        if xs:
-            return ":" + xs[0][1].rsplit("X", 1)[1]
-    return None
+            with open(f"/sys/fs/cgroup{cg}/cgroup.procs") as f:
+                return hidden_display.descendants({int(p) for p in f.read().split()})
+        except (OSError, ValueError):
+            return set()
+    # Proven ownership (tools/lib/hidden_display.py): the Wayland socket's lock and the X lock file
+    # belong to this unit's processes; never an inode-order guess (2026-12-14: that picked the user's :0).
+    try:
+        return hidden_display.wait_owned(tree, wayland=it["sock"], want_x=True, timeout=60)[1]
+    except hidden_display.HiddenDisplayRefused as e:
+        log("instance", it["n"], "hidden display refused:", e)
+        return None
 
 
 def main():

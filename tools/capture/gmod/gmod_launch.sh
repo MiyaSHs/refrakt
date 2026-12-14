@@ -8,6 +8,7 @@
 #      REC_EVERY (s, default 0.3; 0 = every presented frame), REFRAKT_BIN (refrakt CLI, default `refrakt`).
 #      REFRAKT_RECORD_TRIGGER (optional, clip mode): inherited by the layer as is; the recorder only
 #      records while that file exists and does not start with '0'.
+. "$(dirname "$0")/../../lib/hidden-display.sh"
 set -u
 mode=$1; map=$2; shift 2
 S=$HOME/.local/share/Steam
@@ -42,6 +43,7 @@ if [ -n "$GM_LAYER_DIR" ] && [ -f "$GM_LAYER_DIR/VkLayer_refrakt_gmod.json" ]; t
   export VK_ADD_IMPLICIT_LAYER_PATH=$GM_LAYER_DIR
 fi
 cd "$GM_ROOT/bin/win64"
+guard_env  # exits 3 unless DISPLAY is a hidden kwin's Xwayland (never the user's :0)
 GAME=("$PROTON" waitforexitandrun "$GM_ROOT/bin/win64/gmod.exe" -game garrysmod -insecure -nosound -noworkshop
       -multirun -windowed -noborder -w 1920 -h 1080 -novid -nojoy -nop4 -condebug -dxlevel 95
       +gamemode sandbox +sv_lan 1 +sv_cheats 1 +maxplayers 1 +mat_antialias 0

@@ -7,8 +7,11 @@
 #include <string>
 #include <vector>
 
+#include <memory>
+
 #include "cuda_api.h"
 #include "depth_math.h"
+#include "vk_depth.h"
 
 struct OrtApi;
 struct OrtEnv;
@@ -19,8 +22,13 @@ struct OrtStatus;
 
 namespace refrakt::depthd {
 
+
+
 struct EngineOptions {
   std::string model;    // .onnx path
+  // Inference backend: auto | tensorrt | cuda | cpu | vulkan (env REFRAKT_DEPTH_PROVIDER).
+  // vulkan = the cross-vendor Vulkan compute backend (vk_depth.h, no ONNX Runtime/CUDA).
+  std::string provider = "auto";
   std::string ortLib;   // explicit libonnxruntime.so path (optional)
   bool cpu = false;     // force CPU execution provider
   int trt = -1;         // TensorRT EP: 1 = try first, 0 = never, -1 = auto (when libnvinfer loads)
@@ -67,9 +75,24 @@ class Engine {
   bool vramInfo(size_t& freeB, size_t& totalB) const;
   bool init(const EngineOptions& o, std::string& err);
   bool gpu() const { return gpu_; }
+  // Vulkan compute backend in use (no CUDA): client memory is imported into Vulkan.
+  bool vulkan() const { return vk_ != nullptr; }
+  void* vkImport(int fd, uint64_t bufSize, uint64_t allocSize, bool dedicated, std::string& err);
+  void vkRelease(void* h);
+  bool runVk(void* h, uint64_t inOff, uint64_t outOff, RangeTracker& rt, std::string& err);
+  // Vulkan backend only: raw model output of the last run (false otherwise), per-op GPU times
+  // (REFRAKT_VK_PROFILE=1; empty otherwise).
+  bool lastRaw(std::vector<float>& out) const;
+  std::string profileReport() const;
+  // Capability check without loading a model: which providers this machine can run, as JSON
+  // ({"providers":[{"name":..,"available":..,"detail":..}],"auto":..}). For the GUI/CLI.
+  // The vulkan entry also has "path" (vulkan-coopmat | vulkan-fma), "coopmat", "vendor" and
+  // "device"; with `measureVk` it loads o.model on the Vulkan backend and adds "ms" (median
+  // per frame at 518x294 or the model's fixed size; ~1-3 s).
+  static std::string probeProviders(const EngineOptions& o, bool measureVk = false);
   // Provider of the session frames run on now ("tensorrt-fp16" once the
   // background TensorRT session is ready and the size is in its profile).
-  const char* providerName() const { return useTrt() ? trtProvider_.c_str() : provider_.c_str(); }
+  const char* providerName() const;
   // TensorRT: the CUDA EP session serves at once; the TensorRT session (engine
   // build ~25-70 s the first time, cache load ~1-3 s after) is created on a
   // background thread and used for every frame size in its profile once ready.
@@ -143,6 +166,9 @@ class Engine {
   bool shutDown_ = false;
   uint64_t reserveB_ = 0, gpuMemB_ = 0, trtWsB_ = 0, modelB_ = 0;
   int ortDevice_ = 0;  // ORT/CUDA runtime device id
+
+  bool initVulkan(const EngineOptions& o, std::string& err);
+  std::unique_ptr<VkDepth> vk_;
 
   cu::Api cu_;
   cu::CUdevice dev_ = 0;

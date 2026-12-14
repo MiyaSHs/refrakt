@@ -821,11 +821,34 @@ class GpuCapabilities(unittest.TestCase):
 
     def setUp(self):
         self.old = os.environ.pop("REFRAKT_GPU_VENDOR", None)
+        self.oldp = os.environ.pop("REFRAKT_PROVIDERS_JSON", None)
+        self.oldr = os.environ.get("REFRAKT_REFRAKTD")
+        os.environ["REFRAKT_REFRAKTD"] = "/nonexistent/refraktd"  # never run the real one here
 
     def tearDown(self):
         os.environ.pop("REFRAKT_GPU_VENDOR", None)
+        os.environ.pop("REFRAKT_PROVIDERS_JSON", None)
         if self.old is not None:
             os.environ["REFRAKT_GPU_VENDOR"] = self.old
+        if self.oldp is not None:
+            os.environ["REFRAKT_PROVIDERS_JSON"] = self.oldp
+        if self.oldr is None:
+            os.environ.pop("REFRAKT_REFRAKTD", None)
+        else:
+            os.environ["REFRAKT_REFRAKTD"] = self.oldr
+
+    @staticmethod
+    def providers(path: str | None, vendor: str = "amd", ms: float | None = None) -> dict:
+        """A `refraktd --providers` answer: Vulkan on `path` (None = no Vulkan device)."""
+        vk = {"name": "vulkan", "available": path is not None, "detail": "Mock GPU"}
+        if path:
+            vk.update(path=path, coopmat=path == "vulkan-coopmat", vendor=vendor, device="Mock GPU")
+            if ms is not None:
+                vk["ms"] = ms
+        return {"providers": [{"name": "tensorrt", "available": False, "detail": "libonnxruntime not found"},
+                              {"name": "cuda", "available": False, "detail": "libonnxruntime not found"},
+                              vk, {"name": "cpu", "available": False, "detail": "libonnxruntime not found"}],
+                "auto": "vulkan" if path else "none"}
 
     def test_mock_vendors(self):
         nv = R.gpu_capabilities(vendor="nvidia")
@@ -833,7 +856,7 @@ class GpuCapabilities(unittest.TestCase):
         amd = R.gpu_capabilities(vendor="amd")
         self.assertFalse(amd["ai_depth"] or amd["nvidia"])
         self.assertEqual(amd["vendor"], "amd")
-        self.assertIn("NVIDIA GPU required for now (Vulkan backend in progress)", amd["ai_depth_reason"])
+        self.assertIn("Vulkan 1.3", amd["ai_depth_reason"])
         none = R.gpu_capabilities(vendor="none")
         self.assertEqual((none["vendor"], none["ai_depth"], none["nvidia"]), ("none", False, False))
         os.environ["REFRAKT_GPU_VENDOR"] = "intel"
@@ -857,6 +880,84 @@ class GpuCapabilities(unittest.TestCase):
         self.assertFalse(c["nvidia"])
         c = R.gpu_capabilities(vendors=["amd"], driver="", ort=[], daemon="cpu")
         self.assertFalse(c["ai_depth"])
+
+    def test_vulkan_providers(self):
+        # AMD / Intel with cooperative matrix: AI depth via Vulkan, experimental
+        for v in ("amd", "intel"):
+            c = R.gpu_capabilities(vendor=v, providers=self.providers("vulkan-coopmat", v))
+            self.assertTrue(c["ai_depth"])
+            self.assertFalse(c["ai_depth_slow"] or c["nvidia"])
+            self.assertTrue(c["ai_depth_experimental"])
+            self.assertEqual(c["ai_depth_reason"], R.AI_DEPTH_VULKAN_EXPERIMENTAL)
+            self.assertEqual(c["ai_depth_provider"], "vulkan-coopmat")
+        # FMA only: available (slow), off by default, with the measured ms (or the estimate)
+        c = R.gpu_capabilities(vendor="amd", providers=self.providers("vulkan-fma", ms=21.7))
+        self.assertFalse(c["ai_depth"])
+        self.assertTrue(c["ai_depth_slow"])
+        self.assertEqual(c["ai_depth_ms"], 21.7)
+        self.assertIn("available (slow)", c["ai_depth_reason"])
+        self.assertIn("~22 ms per frame", c["ai_depth_reason"])
+        self.assertIn("available (slow, off)", "\n".join(R.gpu_lines(c)))
+        c = R.gpu_capabilities(vendor="amd", providers=self.providers("vulkan-fma"))
+        self.assertIn("slower than with cooperative matrix", c["ai_depth_reason"])
+        # no Vulkan device: unavailable
+        c = R.gpu_capabilities(vendor="amd", providers=self.providers(None))
+        self.assertFalse(c["ai_depth"] or c["ai_depth_slow"])
+        # refraktd already running on the FMA path (the user enabled it): on, but slow
+        c = R.gpu_capabilities(vendors=["amd"], driver="", ort=[], daemon="vulkan-fma", providers={})
+        self.assertTrue(c["ai_depth"] and c["ai_depth_slow"])
+        c = R.gpu_capabilities(vendors=["amd"], driver="", ort=[], daemon="vulkan-coopmat", providers={})
+        self.assertTrue(c["ai_depth"] and c["ai_depth_experimental"])
+        self.assertIn("experimental on AMD/Intel", c["ai_depth_reason"])
+        # NVIDIA without ONNX Runtime but with Vulkan cooperative matrix: Vulkan, not experimental
+        c = R.gpu_capabilities(vendors=["nvidia"], driver="620.85", ort=[], daemon="",
+                               providers=self.providers("vulkan-coopmat", "nvidia"))
+        self.assertTrue(c["ai_depth"] and c["nvidia"])
+        self.assertFalse(c["ai_depth_experimental"])
+        # the env mock (panel / QA): $REFRAKT_GPU_VENDOR + $REFRAKT_PROVIDERS_JSON (text or file)
+        os.environ["REFRAKT_GPU_VENDOR"] = "intel"
+        os.environ["REFRAKT_PROVIDERS_JSON"] = json.dumps(self.providers("vulkan-coopmat", "intel"))
+        self.assertTrue(R.gpu_capabilities()["ai_depth"])
+        with tempfile.TemporaryDirectory() as t:
+            f = Path(t) / "providers.json"
+            f.write_text(json.dumps(self.providers("vulkan-fma", "intel", 30.0)))
+            os.environ["REFRAKT_PROVIDERS_JSON"] = str(f)
+            c = R.gpu_capabilities()
+            self.assertTrue(c["ai_depth_slow"] and not c["ai_depth"])
+            self.assertEqual(c["ai_depth_ms"], 30.0)
+
+    def test_depth_model_on_vulkan(self):
+        import contextlib
+        import io
+        os.environ["REFRAKT_GPU_VENDOR"] = "amd"
+        os.environ["REFRAKT_PROVIDERS_JSON"] = json.dumps(self.providers("vulkan-coopmat"))
+        with tempfile.TemporaryDirectory() as t:
+            old = {k: os.environ.get(k) for k in ("XDG_DATA_HOME", "XDG_CONFIG_HOME")}
+            os.environ["XDG_DATA_HOME"] = str(Path(t) / "data")
+            os.environ["XDG_CONFIG_HOME"] = str(Path(t) / "config")
+            try:
+                models = Path(t) / "data/refrakt/models"
+                models.mkdir(parents=True)
+                (models / R.DEPTH_MODELS["fast"][0]).write_text("")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(R.main(["depth-model", "fast", "--no-restart"]), 0)
+                self.assertIn("refrakt-depth-fast.onnx", R._depth_dropin().read_text())
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(R.main(["depth-model", "--json"]), 0)
+                d = json.loads(out.getvalue())
+                self.assertTrue(d["available"])
+                self.assertEqual(d["current"], "fast")
+                # FMA only: the choice is still allowed (it never starts refraktd)
+                os.environ["REFRAKT_PROVIDERS_JSON"] = json.dumps(self.providers("vulkan-fma"))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(R.main(["depth-model", "fast", "--no-restart"]), 0)
+            finally:
+                for k, v in old.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
     def test_pci_and_driver(self):
         with tempfile.TemporaryDirectory() as t:

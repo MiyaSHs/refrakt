@@ -38,6 +38,32 @@ depthd_math = static_library('refraktd_math',
   include_directories : depthd_inc,
 )
 
+# Vulkan compute backend (src/vk_depth.cpp, docs/vulkan-depth.md): needs the Vulkan headers +
+# loader and glslangValidator (SPIR-V headers generated at build time, none committed).
+depthd_vk_src = []
+depthd_vk_deps = []
+depthd_glslang = find_program('glslangValidator', required : false)
+if vulkan_dep.found() and depthd_glslang.found()
+  # [header name, source shader, extra glslang args]
+  foreach _s : [['vkd_gemm', 'vkd_gemm', []], ['vkd_gemm16', 'vkd_gemm', ['-DACC_F16']],
+                ['vkd_gemm_fma', 'vkd_gemm', ['-DNO_COOPMAT']], ['vkd_gemm_cm2', 'vkd_gemm_cm2', []],
+                ['vkd_attn', 'vkd_attn', []],
+                ['vkd_attn_fma', 'vkd_attn', ['-DNO_COOPMAT']], ['vkd_layernorm', 'vkd_layernorm', []],
+                ['vkd_patch', 'vkd_patch', []], ['vkd_resize', 'vkd_resize', []],
+                ['vkd_minmax', 'vkd_minmax', []], ['vkd_norm', 'vkd_norm', []]]
+    depthd_vk_src += custom_target(_s[0] + '_spv',
+      input : 'shaders/' + _s[1] + '.comp',
+      output : _s[0] + '.spv.h',
+      command : [depthd_glslang, '-V', '--target-env', 'vulkan1.3'] + _s[2] +
+                ['--vn', _s[0] + '_spv', '-o', '@OUTPUT@', '@INPUT@'])
+  endforeach
+  depthd_vk_src += files('src/vk_depth.cpp', 'src/onnx_lite.cpp')
+  depthd_vk_deps += vulkan_dep
+  depthd_args += '-DREFRAKT_HAVE_VK_DEPTH=1'
+else
+  message('refraktd: Vulkan depth backend disabled (needs Vulkan headers + glslangValidator)')
+endif
+
 refraktd = executable('refraktd',
   'src/main.cpp',
   'src/engine.cpp',
@@ -45,10 +71,12 @@ refraktd = executable('refraktd',
   'src/server.cpp',
   'src/image_io.cpp',
   'src/dlss5_agent.cpp',
+  depthd_vk_src,
   include_directories : [depthd_inc, depthd_ort_inc],
   cpp_args : depthd_args,
   link_with : depthd_math,
-  dependencies : [depthd_png, cpp.find_library('dl', required : false), dependency('threads')] + depthd_agent_deps,
+  dependencies : [depthd_png, cpp.find_library('dl', required : false), dependency('threads')] + depthd_agent_deps
+                 + depthd_vk_deps,
   install : true,
 )
 

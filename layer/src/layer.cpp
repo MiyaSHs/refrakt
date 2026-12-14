@@ -297,6 +297,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo*
                        ? ci->pApplicationInfo->apiVersion
                        : VK_API_VERSION_1_0;
   if (ci->pApplicationInfo && ci->pApplicationInfo->pEngineName) id->engineName = ci->pApplicationInfo->pEngineName;
+  if (ci->pApplicationInfo && ci->pApplicationInfo->pApplicationName) id->appName = ci->pApplicationInfo->pApplicationName;
 #define LOAD(name) id->name = reinterpret_cast<PFN_vk##name>(gipa(*out, "vk" #name));
   LOAD(DestroyInstance)
   LOAD(EnumerateDeviceExtensionProperties)

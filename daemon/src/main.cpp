@@ -30,6 +30,9 @@ void usage() {
           "                    default da2-small, see refrakt-fetch-model --list)\n"
           "  --ort-lib PATH    libonnxruntime.so to load (also REFRAKT_ORT_LIB / REFRAKT_ORT_DIR)\n"
           "  --socket PATH     socket (default $XDG_RUNTIME_DIR/refrakt/depthd.sock)\n"
+          "  --provider P      auto | tensorrt | cuda | cpu | vulkan (also REFRAKT_DEPTH_PROVIDER; default auto)\n"
+          "  --providers       print the usable providers as JSON and exit (capability check)\n"
+          "  --measure         with --providers: also time the Vulkan backend on --model (\"ms\")\n"
           "  --cpu             CPU execution provider only\n"
           "  --trt / --no-trt  force / disable the TensorRT EP (default: auto when libnvinfer is found;\n"
           "                    engines cached in ~/.cache/refrakt/trt; REFRAKT_DEPTH_NO_TRT=1 disables)\n"
@@ -38,15 +41,33 @@ void usage() {
           "  --size WxH        model resolution (multiples of 14; bench default 518 wide, server warm-up 518x294)\n"
           "  --iters N         bench iterations (default 50)\n"
           "  --out FILE        bench: write normalised inverse depth as 16-bit PNG/PGM\n"
+          "  --raw-out FILE    bench, vulkan: write the raw model output (float32, model size)\n"
+          "                    (bench IMAGE may be a raw .rgba file of exactly --size WxH)\n"
           "  --no-dlss5-agent  do not auto-start/stop the DLSS5 helper (dlssnr-helper) for the dlss5 effect\n"
           "  --dlss5-agent-only  run only the DLSS5 helper agent (no depth model, no socket)\n"
           "  -v, --verbose\n");
 }
 
-int bench(Engine& e, const std::string& path, uint32_t w, uint32_t h, int iters, const std::string& out) {
+int bench(Engine& e, const std::string& path, uint32_t w, uint32_t h, int iters, const std::string& out,
+          const std::string& rawOut) {
   Image img;
   std::string err;
-  if (path == "synthetic") {  // no image needed: a smooth gradient with some structure
+  if (path.size() > 5 && path.ends_with(".rgba")) {  // raw RGBA8 at exactly --size
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f || !w || !h) {
+      fprintf(stderr, "refraktd: %s: cannot read (raw .rgba needs --size WxH)\n", path.c_str());
+      if (f) fclose(f);
+      return 1;
+    }
+    img.w = w, img.h = h;
+    img.rgba.resize(size_t(w) * h * 4);
+    size_t got = fread(img.rgba.data(), 1, img.rgba.size(), f);
+    fclose(f);
+    if (got != img.rgba.size()) {
+      fprintf(stderr, "refraktd: %s: short file\n", path.c_str());
+      return 1;
+    }
+  } else if (path == "synthetic") {  // no image needed: a smooth gradient with some structure
     img.w = 1280;
     img.h = 720;
     img.rgba.resize(size_t(img.w) * img.h * 4);
@@ -97,8 +118,30 @@ int bench(Engine& e, const std::string& path, uint32_t w, uint32_t h, int iters,
     }
     printf("wrote %s\n", out.c_str());
   }
+  if (!rawOut.empty()) {
+    std::vector<float> raw;
+    if (!e.lastRaw(raw)) {
+      fprintf(stderr, "refraktd: --raw-out needs the vulkan provider\n");
+      return 1;
+    }
+    FILE* f = fopen(rawOut.c_str(), "wb");
+    if (!f || fwrite(raw.data(), 4, raw.size(), f) != raw.size()) {
+      fprintf(stderr, "refraktd: cannot write %s\n", rawOut.c_str());
+      if (f) fclose(f);
+      return 1;
+    }
+    fclose(f);
+    printf("wrote %s (%ux%u float32)\n", rawOut.c_str(), e.modelWidth(), e.modelHeight());
+  }
+  const std::string prof = e.profileReport();
+  if (!prof.empty()) printf("per-op GPU time (last run):\n%s", prof.c_str());
   return 0;
 }
+int printProviders(const EngineOptions& o, bool measure) {
+  printf("%s\n", Engine::probeProviders(o, measure).c_str());
+  return 0;
+}
+
 volatile sig_atomic_t g_agentStop = 0;
 void onAgentSignal(int) { g_agentStop = 1; }
 
@@ -120,7 +163,8 @@ int runAgentOnly() {
 
 int main(int argc, char** argv) {
   EngineOptions o;
-  std::string socketPath = defaultSocketPath(), benchImg, out;
+  std::string socketPath = defaultSocketPath(), benchImg, out, rawOut;
+  bool listProviders = false, measure = false;
   uint32_t w = 0, h = 0;
   int iters = 50;
   bool agent = true, agentOnly = false;
@@ -137,6 +181,10 @@ int main(int argc, char** argv) {
     else if (a == "--ort-lib") o.ortLib = next();
     else if (a == "--socket") socketPath = next();
     else if (a == "--cpu") o.cpu = true;
+    else if (a == "--provider") o.provider = next();
+    else if (a == "--providers") listProviders = true;
+    else if (a == "--measure") measure = true;
+    else if (a == "--raw-out") rawOut = next();
     else if (a == "--trt") o.trt = 1;
     else if (a == "--no-trt") o.trt = 0;
     else if (a == "--no-fp16") o.fp16 = false;
@@ -165,9 +213,10 @@ int main(int argc, char** argv) {
   // depth engine; stopped (and the helper it started maybe stopped) on exit.
   std::unique_ptr<Dlss5AgentThread> dlss5Agent;
   if (agentOnly) return runAgentOnly();
-  if (agent && benchImg.empty()) dlss5Agent = std::make_unique<Dlss5AgentThread>(AgentOptions::fromEnv());
   if (o.model.empty()) o.model = defaultModelPath();
   else o.model = resolveModel(o.model);
+  if (listProviders) return printProviders(o, measure);
+  if (agent && benchImg.empty()) dlss5Agent = std::make_unique<Dlss5AgentThread>(AgentOptions::fromEnv());
   if (w && h) o.optW = w, o.optH = h;
   Engine engine;
   std::string err;
@@ -177,7 +226,7 @@ int main(int argc, char** argv) {
   }
   if (!benchImg.empty()) {
     engine.waitTrt();  // bench times the TensorRT session when there is one
-    return bench(engine, benchImg, w, h, iters, out);
+    return bench(engine, benchImg, w, h, iters, out, rawOut);
   }
   if (!w && engine.modelShape().fixed()) w = engine.modelShape().w, h = engine.modelShape().h;
   return runServer(engine, socketPath, w ? w : 518, h ? h : 294, o.verbose);

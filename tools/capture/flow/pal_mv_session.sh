@@ -13,6 +13,7 @@ D=$(cd "$(dirname "$0")/../palworld" && pwd)
 case $1 in
 up)
   KWIN_LOG=$M/logs KWIN_CFG=$M/xdgconfig bash "$D/kwin_up.sh" rfx-motion | tee "$M/kwin.txt"
+  [ -n "$(awk '{print $2}' "$M/kwin.txt")" ] || { echo "no hidden display" >&2; exit 3; }
   awk '{print $2}' "$M/kwin.txt" > "$M/display"
   ;;
 game)
@@ -30,7 +31,7 @@ down)
   systemctl --user stop refrakt-motion-pal 2>/dev/null
   bash "$D/pal_kill.sh"
   pid=$(awk '{print $1}' "$M/kwin.txt" 2>/dev/null)
-  [ -n "$pid" ] && kill "$pid" 2>/dev/null
+  [ -n "$pid" ] && kill -- -"$pid" 2>/dev/null  # kwin_up.sh: pid = process-group leader
   [ -n "${BACKUP:-}" ] && bash "$D/pal_restore_mods.sh" "$BACKUP"
   ;;
 esac

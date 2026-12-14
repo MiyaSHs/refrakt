@@ -29,9 +29,13 @@ import sys
 import time
 
 R = os.environ.get("R", os.path.expanduser("~/.cache/refrakt/cp2077-run"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "lib"))
+from hidden_display import guarded_env  # noqa: E402
+
 DISPLAY = open(os.path.join(R, "display")).read().strip()
 ENV = dict(os.environ, DISPLAY=DISPLAY)
 ENV.pop("WAYLAND_DISPLAY", None)
+ENV = guarded_env(ENV)  # exits 3 unless $R/display is a hidden kwin's Xwayland: XTest never reaches the user
 
 
 def xdo(*a):

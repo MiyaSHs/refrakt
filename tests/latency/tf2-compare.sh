@@ -22,6 +22,7 @@ done
 [ -n "$BUILD" ] && [ -x "$GS" ] || { echo "usage: $0 -b BUILD -g GAMESCOPE" >&2; exit 2; }
 BUILD=$(realpath "$BUILD")
 HERE=${REFRAKT_SRC:-$(cd "$(dirname "$0")/../.." && pwd)}
+HDSH=$HERE/tools/lib/hidden-display.sh  # `"$HDSH" exec -- CMD`: refuses unless the env is a hidden display
 G="$HOME/.local/share/Steam/steamapps/common/Team Fortress 2"
 SLR="$HOME/.local/share/Steam/steamapps/common/SteamLinuxRuntime_sniper/_v2-entry-point"
 CLOUD=$(ls -d "$HOME"/.local/share/Steam/userdata/*/440/remote/cfg/config.cfg 2>/dev/null | head -1)
@@ -48,7 +49,7 @@ killgame() {
 }
 cleanup() {
   killgame
-  kill "$kpid" 2>/dev/null
+  kill -- -"$kpid" 2>/dev/null
   cp -p "$OUT/cfgbak/config.cfg" "$G/tf/cfg/config.cfg"
   [ -n "$CLOUD" ] && cp -p "$OUT/cfgbak/cloud.cfg" "$CLOUD"
 }
@@ -98,9 +99,9 @@ for rd in $(seq "$ROUNDS"); do
                 exec env -u DISPLAY WAYLAND_DISPLAY="$sock" REFRAKT_GS_HOOK="$BUILD/gshook/librefrakt_gamescope.so" \
                   REFRAKT_CONFIG="$OUT/$ini.ini" REFRAKT_STATS_DIR="$OUT/rt" gamescope_refrakt_present_log=1 \
                   gamescope_refrakt_output_gbm=1 PULSE_SERVER=unix:/nonexistent SDL_AUDIODRIVER=dummy \
-                  nice -n 5 "$GS" --backend wayland -f -W 1920 -H 1080 -w 1920 -h 1080 -- \
+                  "$HDSH" exec -- nice -n 5 "$GS" --backend wayland -f -W 1920 -H 1080 -w 1920 -h 1080 -- \
                   env -u REFRAKT_GS_HOOK -u REFRAKT_CONFIG "${env[@]}" "${game[@]}" ;;
-        *) exec env -u WAYLAND_DISPLAY DISPLAY="$disp" "${env[@]}" nice -n 5 "${game[@]}" ;;
+        *) exec env -u WAYLAND_DISPLAY DISPLAY="$disp" "${env[@]}" "$HDSH" exec -- nice -n 5 "${game[@]}" ;;
       esac
     ) >"$base.game.out" 2>"$base.gs.log" 9>&- &
     gpid=$!

@@ -33,6 +33,8 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(ROOT, "tools", "lib"))
+import hidden_display  # noqa: E402
 GS = os.path.expanduser("~/.local/lib/refrakt/gamescope/bin/gamescope")
 PAN = os.path.expanduser("~/.cache/refrakt/dlss5ghost-test/pan.mkv")
 MUTE = {"PULSE_SERVER": "unix:/nonexistent", "SDL_AUDIODRIVER": "dummy", "PIPEWIRE_REMOTE": "none",
@@ -178,14 +180,14 @@ def main():
     sock = f"rfx-vksoak-{os.getpid()}"
     env0 = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "VK_INSTANCE_LAYERS",
                                                              "VK_LOADER_LAYERS_ENABLE", "REFRAKT_GS_HOOK")}
-    kw = subprocess.Popen(["nice", "-n", "10", "kwin_wayland", "--virtual", "--width", "1280", "--height", "720",
-                           "--socket", sock], env={**env0, "XDG_RUNTIME_DIR": rt},
-                          stdout=open(os.path.join(O, "kwin.log"), "w"), stderr=subprocess.STDOUT)
+    try:  # verified hidden kwin (tools/lib/hidden_display.py): never the user's session
+        hd = hidden_display.start(width=1280, height=720, xwayland=False, socket=sock, runtime_dir=rt,
+                                  log=os.path.join(O, "kwin.log"), nice=10, dbus=False)
+    except hidden_display.HiddenDisplayRefused as e:
+        ts(f"no hidden display: {e}")
+        return 3
+    kw = hd.proc
     mine.append(kw)
-    for _ in range(100):
-        if os.path.exists(os.path.join(rt, sock)):
-            break
-        time.sleep(0.1)
     mpvsock = os.path.join(O, "mpv.sock")
     env = {**env0, **MUTE, "XDG_RUNTIME_DIR": rt, "WAYLAND_DISPLAY": sock, "XDG_CONFIG_HOME": os.path.join(O, "cfg"),
            "REFRAKT_CONFIG": ini, "REFRAKT_EFFECTS_DIR": os.path.join(a.build, "shaders", "effects"),
@@ -218,6 +220,7 @@ def main():
         if a.no_hook:  # control run: plain gamescope, to attribute growth to gamescope/Xwayland vs the hook
             env.pop("REFRAKT_GS_HOOK")
     mpv.append(PAN)
+    env = hidden_display.guarded_env(env)  # exits 3 unless WAYLAND_DISPLAY is our hidden kwin
 
     # The "game": a restart loop, so killing mpv is a game restart (gamescope stays in hook mode).
     loop = ["sh", "-c", 'trap "exit 0" TERM; while :; do "$@"; sleep 1; done', "loop"] + mpv

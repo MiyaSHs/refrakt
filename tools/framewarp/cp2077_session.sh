@@ -21,6 +21,7 @@ DL=$HOME/.cache/refrakt/framewarp/dl
 CAP=${CAP:-$(cd "$(dirname "$0")/../capture/cp2077" && pwd)}
 mkdir -p "$R/logs" "$R/rt" && chmod 700 "$R/rt"
 export R
+. "$CAP/../../lib/hidden-display.sh"
 
 case $1 in
 kwin) exec "$CAP/session.sh" kwin ;;
@@ -93,6 +94,7 @@ game)
   export PROTON_ENABLE_NVAPI=1 WINEDEBUG=${FW_WINEDEBUG:--all} DXVK_LOG_LEVEL=none VKD3D_DEBUG=none
   export PROTON_LOG=${PROTON_LOG:-0}
   cd "$BIN"
+  guard_env  # exits 3 unless $R/display is a hidden kwin's Xwayland
   # own scope (not the terminal's cgroup), capped, OOM-preferred, low priority; never the user's display
   exec systemd-run --user --scope -q -p MemoryMax="${FW_MEM:-7G}" choom -n 900 -- nice -n 19 \
     env -u WAYLAND_DISPLAY DISPLAY="$DISPLAY" XDG_RUNTIME_DIR="$R/rt" \

@@ -69,11 +69,12 @@ there and runs the effect chain on that clean scene; the HUD goes back on top af
   (a is a lower bound: an opaque menu close to the scene colour would otherwise let the effect through).
   HUD pixels stay the game's own; translucent panels show the unprocessed scene behind them; where
   nothing was drawn it is fx(S').
-- **Per game (2026-12-14)**: GMod (DXVK via Proton): splits fine, but Source adds bloom after the last
-  depth draw on every boundary tried (share 11-17 % after the tone fit: bright surfaces) -> falls back to
-  the hud_mask (would need the Source post pass recognised: engine-profile work). TF2 native: splits
-  fine; the start MOTD/team menu is correctly refused (29 % on k 0-4, no lock); gameplay HUD not reached
-  (no input injection into kwin's Xwayland, rcon runs server side). Cyberpunk, Palworld: not run.
+- **Per game (2026-12-14, engine profiles, docs/engine-profiles.md)**: GMod (DXVK via Proton) and TF2
+  native gameplay lock at k 0 with the Source profile (structural post rule, frame end at the present
+  blit, hard UI mask): 0 bad frames, HUD pixels unchanged. Palworld (UE5, vkd3d) locks at k 1 with the
+  Unreal rules (tonemap + Slate) and a converting blit from its 10-bit backbuffer. Without a profile
+  (generic search) GMod fell back to the hud_mask (bloom after the last depth draw: 11-17 % share).
+  Cyberpunk: not run (REDengine research only). Start MOTDs / menus are correctly refused.
 - `REFRAKT_PREUI_K=n` forces boundary n (no composite; the mask provider keeps seeing F): diagnosis and
   GT for the post-mode HUD mask. `REFRAKT_DUMP` then also writes `preui_pre.png` (S), `preui_final.png`
   (F) and `preui_alpha.npy`; `tools/visual-qa/hud_gt_injector.py DUMPS` turns them into GT alpha and

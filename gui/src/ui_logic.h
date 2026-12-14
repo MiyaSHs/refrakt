@@ -90,18 +90,24 @@ bool settingVisible(const std::string& setting, const std::string& panelMode);
 std::string modeTitle(const std::string& statsMode);
 
 // ---- GPU capabilities (`refrakt gpu --json`, cli/refrakt.py gpu_capabilities) ----
-// AI depth runs on ONNX Runtime's CUDA / TensorRT provider: NVIDIA only until a
-// Vulkan inference backend exists (user decision 2026-12-14). Not known yet (CLI
-// not answered / missing): everything is offered, nothing greyed out.
-extern const char* const kAiDepthNvidiaOnly;  // "NVIDIA GPU required for now (Vulkan backend in progress)"
+// AI depth runs in refraktd: ONNX Runtime CUDA / TensorRT on NVIDIA, refraktd's Vulkan
+// backend elsewhere. Vulkan with cooperative matrix = available (experimental on AMD /
+// Intel); without it (FMA path) = "available (slow)", off until refraktd runs. Not known
+// yet (CLI not answered / missing): everything is offered, nothing greyed out.
+extern const char* const kAiDepthNoGpu;  // no CUDA route and no usable Vulkan GPU
+extern const char* const kAiDepthVulkanExperimental;  // "AI depth via Vulkan (experimental on AMD/Intel: untested hardware)"
 struct GpuCaps {
     bool known = false;
     std::string vendor;        // "nvidia", "amd", "intel", "none", ""
     bool aiDepth = true;       // AI depth (refraktd on a GPU provider)
+    bool aiDepthSlow = false;  // Vulkan FMA path only: available (slow), off by default
+    bool aiDepthExperimental = false;  // Vulkan on AMD / Intel (untested hardware)
+    double aiDepthMs = 0;      // measured ms per frame of the slow path (0 = not measured)
     bool nvidia = true;        // NVIDIA GPU + driver: DLSS, NV low-latency sleep, Smooth Motion, Frame Warp
     std::string aiDepthReason, nvidiaReason;
 };
-// Same mock as the CLI's $REFRAKT_GPU_VENDOR: nvidia | amd | intel | none.
+// Same mock as the CLI's $REFRAKT_GPU_VENDOR: nvidia | amd | intel | none, optionally with
+// the Vulkan path the mocked `refraktd --providers` would report: "amd:coopmat", "intel:fma".
 GpuCaps mockGpuCaps(const std::string& vendor);
 // Effects that need NVIDIA hardware (NGX): dlss_dlaa, dlss5.
 bool effectNvidiaOnly(const std::string& name);
@@ -123,7 +129,26 @@ EffectGate effectGate(const std::string& name, bool needsDepth, bool optionalDep
 // "depth_model" (AI depth); "nv_sleep", "smooth_motion", "dlss5",
 // "nvidia_files", "framewarp" (NVIDIA). Anything else is always available.
 bool settingAvailable(const std::string& setting, const GpuCaps& caps);
+// The one-line note under the AI depth switch ("" = none): the Vulkan experimental note,
+// or "available (slow)" with the ms.
+std::string aiDepthNote(const GpuCaps& caps);
 // Why it is greyed out ("" when available).
 std::string settingUnavailableText(const std::string& setting, const GpuCaps& caps);
+
+// ---- effect order (Look tab: drag & drop, Alt+Up/Down) ----------------------------
+// The Look rows: the enabled chain plus switched-off effects the user keeps.
+struct OrderRow {
+    std::string name;
+    bool enabled = true;
+};
+// Move enabled row `name` so it becomes the `index`-th *enabled* row (clamped to
+// the enabled range). Switched-off rows keep their slots; the enabled rows fill
+// the enabled slots in the new order. false (rows unchanged) when `name` is not
+// an enabled row or the order would not change.
+bool moveEnabledTo(std::vector<OrderRow>& rows, const std::string& name, int index);
+// The effect an order warning is about: the longest of `names` the warning
+// starts with, followed by a space or ':' ("sharpen should run after taa" ->
+// "sharpen", "film_grain before taa (Temporal)" -> "film_grain"); "" if none.
+std::string orderWarningSubject(const std::string& warning, const std::vector<std::string>& names);
 
 }  // namespace refrakt::panel

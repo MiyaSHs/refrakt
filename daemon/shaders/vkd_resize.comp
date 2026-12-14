@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: MIT-0
+// refraktd Vulkan depth backend: bilinear resize, align_corners, NHWC fp16 (C multiple of 8).
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint IH, IW, OH, OW, C; } pc;
+layout(std430, binding = 0) readonly buffer BufI { uvec4 i4[]; };
+layout(std430, binding = 1) writeonly buffer BufO { uvec4 o4[]; };
+void main() {
+  const uint c8 = pc.C / 8u, g = gl_GlobalInvocationID.x;
+  const uint pix = g / c8, c = g - pix * c8;
+  if (pix >= pc.OH * pc.OW) return;
+  const uint oy = pix / pc.OW, ox = pix - oy * pc.OW;
+  float fy = pc.OH > 1u ? float(oy) * float(pc.IH - 1u) / float(pc.OH - 1u) : 0.0;
+  float fx = pc.OW > 1u ? float(ox) * float(pc.IW - 1u) / float(pc.OW - 1u) : 0.0;
+  uint y0 = min(uint(fy), pc.IH - 1u), x0 = min(uint(fx), pc.IW - 1u);
+  uint y1 = min(y0 + 1u, pc.IH - 1u), x1 = min(x0 + 1u, pc.IW - 1u);
+  float ty = fy - float(y0), tx = fx - float(x0);
+  uvec4 a = i4[(y0 * pc.IW + x0) * c8 + c], b = i4[(y0 * pc.IW + x1) * c8 + c];
+  uvec4 d = i4[(y1 * pc.IW + x0) * c8 + c], e = i4[(y1 * pc.IW + x1) * c8 + c];
+  uvec4 r;
+  [[unroll]] for (uint k = 0; k < 4; ++k) {
+    vec2 t0 = mix(unpackHalf2x16(a[k]), unpackHalf2x16(b[k]), tx);
+    vec2 t1 = mix(unpackHalf2x16(d[k]), unpackHalf2x16(e[k]), tx);
+    r[k] = packHalf2x16(mix(t0, t1, ty));
+  }
+  o4[g] = r;
+}

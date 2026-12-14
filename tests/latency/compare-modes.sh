@@ -36,6 +36,8 @@ done
 BUILD=$(realpath "$BUILD")
 APP="$BUILD/tests/latency/refrakt-latency-app"
 HOOK="$BUILD/gshook/librefrakt_gamescope.so"
+HDSH=$(cd "$(dirname "$0")/../.." && pwd)/tools/lib/hidden-display.sh
+. "$HDSH"
 mkdir -p "$OUT/layer" "$OUT/rt"
 chmod 700 "$OUT/rt"
 OUT=$(realpath "$OUT")
@@ -115,12 +117,9 @@ echo "running in $OUT (inner.log)"
 # kwin 6.8 here did not start --exit-with-session scripts (2026-12-14): run the
 # clients from outside on its socket instead (no Xwayland needed: the direct app
 # is native Wayland, gamescope brings its own Xwayland).
-env -u DISPLAY -u WAYLAND_DISPLAY kwin_wayland --virtual --no-lockscreen --no-global-shortcuts \
-  --socket "$sock" --width $W --height $H >"$OUT/kwin.log" 2>&1 &
-kw=$!
-trap 'kill $kw 2>/dev/null; sleep 1; kill -KILL $kw 2>/dev/null' EXIT
-for _ in $(seq 100); do [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/$sock" ] && break; sleep 0.1; done
-env -u DISPLAY WAYLAND_DISPLAY="$sock" bash "$inner"
+hd_start --no-xwayland --socket "$sock" --width $W --height $H --log "$OUT/kwin.log" || exit 3
+trap hd_stop EXIT
+env -u DISPLAY WAYLAND_DISPLAY="$HD_WAYLAND_DISPLAY" "$HDSH" exec -- bash "$inner"
 rc=$?
 [ "$(xids)" != "$X0" ] && { echo "Xid during the run" >&2; exit 9; }
 exit $rc

@@ -186,7 +186,7 @@ struct SwapchainState {
     struct Push {  // hud_split.comp push constants
       uint32_t mode, use, slot;
       float eps;
-      uint32_t lutBase, it, lutOn, pad;
+      uint32_t lutBase, it, lutOn, hard;  // hard: mode 1 composites with a hard UI mask
     };
     static constexpr uint32_t kAccUints = 2 * 3 * 256 * 2, kLutUints = kAccUints + 3 * 256;
     uint32_t lutBase = 0;
@@ -657,7 +657,7 @@ struct SwapchainState {
   // separate submits (same-frame NVOF, see motion_layer.h).
   bool record(uint32_t idx, bool splitOk) {
     Frame& f = frames[idx];
-    bool preUse = false;
+    bool preUse = false, preHard = false;
     const auto& v = vk();
     if (v.ResetCommandBuffer(f.cmd, 0) != VK_SUCCESS) return false;
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -737,6 +737,7 @@ struct SwapchainState {
         const inj::PreUiFrame pf = inj::preUiFrame(dd);
         if (pf.slot >= 0 && pf.slot < int(inj::kPreRing)) {
           preUse = pf.use;
+          preHard = pf.hard;
           f.preK = pf.k;
           v.CmdFillBuffer(pc, pre.buf, 16 * idx, 16, 0);
           memoryBarrier(v, pc, CS | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -785,7 +786,7 @@ struct SwapchainState {
 
       memoryBarrier(v, f.cmd, ALL, VK_ACCESS_MEMORY_WRITE_BIT, CS, VK_ACCESS_SHADER_READ_BIT);
       if (ok && preUse) {  // HUD back over the effects: F + (1 - a) * (fx(S) - S)
-        PreUi::Push spc{1u, 1u, idx, 0.0f, pre.lutBase, 0u, 0u, 0u};
+        PreUi::Push spc{1u, 1u, idx, 0.0f, pre.lutBase, 0u, 0u, preHard ? 1u : 0u};
         v.CmdBindPipeline(f.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pre.pipe);
         v.CmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pre.pl, 0, 1, &pre.set[parity], 0, nullptr);
         v.CmdPushConstants(f.cmd, pre.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc), &spc);

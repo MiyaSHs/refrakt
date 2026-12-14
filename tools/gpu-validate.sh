@@ -15,6 +15,8 @@
 # Output: $WORK/out/NAME/{gs.log,layer.log,stats.json}; prints VUID counts + GPU ms.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+HDSH=$ROOT/tools/lib/hidden-display.sh
+. "$HDSH"
 BUILD=$ROOT/build SECS=10 APP="vkcube"
 WORK=${WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/refrakt/gpu-validate}
 while getopts "b:s:a:" o; do
@@ -55,10 +57,7 @@ for spec in "$@"; do
   printf '[general]\nenabled = true\norder = manual\nchain = %s\n' "$chain" >"$out/refrakt.ini"
   sock=refrakt-gv-$$-$name
   rm -f "$WORK/rt/$sock" "$WORK/rt/$sock.lock"
-  env -u DISPLAY -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$WORK/rt" \
-    kwin_wayland --virtual --xwayland --width 1920 --height 1080 --socket $sock >"$out/kwin.log" 2>&1 &
-  kw=$!
-  for _ in $(seq 50); do [ -S "$WORK/rt/$sock" ] && break; sleep 0.1; done
+  hd_start --socket $sock --runtime-dir "$WORK/rt" --log "$out/kwin.log" || { echo "== $name: no hidden display"; continue; }
   rm -f "$WORK/rt/refrakt/stats.json" "$WORK/rt/refrakt/layer.log"
   # shellcheck disable=SC2086
   env -u DISPLAY XDG_RUNTIME_DIR="$WORK/rt" WAYLAND_DISPLAY=$sock SDL_VIDEODRIVER=wayland \
@@ -66,7 +65,7 @@ for spec in "$@"; do
     REFRAKT_EFFECTS_DIR="$BUILD/shaders/effects" VK_ADD_LAYER_PATH="$WORK/layers" VK_INSTANCE_LAYERS=$LAYERS \
     VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true VK_KHRONOS_VALIDATION_DUPLICATE_MESSAGE_LIMIT=20 \
     VK_KHRONOS_VALIDATION_MESSAGE_ID_FILTER=$FILTER ${EXTRAENV:-} \
-    gamescope --backend sdl -W 1920 -H 1080 -w 1920 -h 1080 -r 60 -- \
+    "$HDSH" exec -- gamescope --backend sdl -W 1920 -H 1080 -w 1920 -h 1080 -r 60 -- \
     env -u REFRAKT -u REFRAKT_MODE -u REFRAKT_CONFIG -u VK_INSTANCE_LAYERS -u VK_ADD_LAYER_PATH \
     -u REFRAKT_EFFECTS_DIR $APP >"$out/gs.log" 2>&1 &
   gs=$!
@@ -74,7 +73,8 @@ for spec in "$@"; do
   cp "$WORK/rt/refrakt/stats.json" "$WORK/rt/refrakt/layer.log" "$out/" 2>/dev/null
   kids=$(pgrep -P $gs)
   kill -TERM $gs 2>/dev/null; sleep 1.5          # never SIGINT gamescope (driver segfault)
-  kill -KILL $gs $kids $kw 2>/dev/null
+  kill -KILL $gs $kids 2>/dev/null
+  hd_stop
   rm -f "$WORK/rt/$sock" "$WORK/rt/$sock.lock"
   wait 2>/dev/null
   echo "== $name: $(grep -c 'Validation Error' "$out/gs.log") validation errors"

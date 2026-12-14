@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: MIT-0
+// refraktd Vulkan depth backend: fp16 GEMM / implicit-GEMM convolution.
+//   C[M,N] = A[M,K] * B[K,N]  (A fp16 activations, B fp16 weights, fp32 or fp16 accumulate)
+// A modes (AMODE):
+//   0 dense row-major [M, lda]
+//   1 conv, NHWC fp16 input [IH, IW, Cin]; m = output pixel, k = (ky*KW + kx)*Cin + ci
+//   2 conv over a bilinear align_corners upsample of the input (source IH x IW, virtual VH x VW)
+//   3 no GEMM: the C tile is read from an fp32 [M, lda] buffer (split-K partial sums), then the
+//     normal epilogue runs; the partial sums are cleared (binding 6 = the same workspace)
+//   4 LayerNorm fused into the load: A = LN(X) with X the fp32 residual stream [M, lda] (rows from
+//     IH on), gamma / beta at bindings 4 / 5, eps = b3. Each workgroup computes the mean / rstd of
+//     its BM rows first (one pass, shifted by the row's first value), so the LN kernel and its
+//     barrier disappear.
+// Split-K (SPLITK > 1): each z slice adds its partial sum with fp32 atomics, either straight into
+// the fp32 residual stream (E_RESF32) or into a zeroed fp32 workspace (binding 3) that an
+// AMODE 3 pass finishes.
+// Epilogue (EPI bit flags, specialisation constant): see the E_* constants.
+// Build variants: default = VK_KHR_cooperative_matrix 16x16x16 (one 32x32 tile per subgroup,
+// 4 subgroups of 32 lanes), -DACC_F16 = fp16 accumulators, -DNO_COOPMAT = plain FMA fallback.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_atomic_float : enable
+#ifndef NO_COOPMAT
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#endif
+
+layout(local_size_x = 128) in;
+
+layout(constant_id = 0) const uint WM = 2;     // subgroups along M (WM * WN = 4)
+layout(constant_id = 1) const uint WN = 2;
+layout(constant_id = 2) const uint AMODE = 0;
+layout(constant_id = 3) const uint EPI = 0;
+layout(constant_id = 4) const uint SPLITK = 1;  // > 1: K split over gl_WorkGroupID.z, fp32 atomics
+#ifndef BK_
+#define BK_ 32
+#endif
+const uint BM = WM * 32, BN = WN * 32, BK = BK_;
+const uint ASTR = BK / 8 + 1;     // uvec4 per A row in shared memory (padded)
+const uint BSTR = BN / 8 + 1;     // uvec4 per B row
+const uint ASZ = BM * ASTR, BSZ = BK * BSTR;
+const uint CSTR = BN + 4;         // floats per C row
+const uint STAGE = ASZ + BSZ;
+const uint SMEM_AB = 2 * STAGE, SMEM_C = BM * CSTR / 4;
+const uint SMEM = SMEM_AB > SMEM_C ? SMEM_AB : SMEM_C;
+
+const uint E_BIAS = 1u, E_RELU = 2u, E_GELU = 4u;
+const uint E_RESF32 = 8u;     // out(f32) = res(f32) + gamma[n] * v       (ViT layer-scale residual)
+const uint E_RES1 = 16u;      // v += r1[m, n] (fp16)
+const uint E_RES2 = 32u;      // v += r2[m, n] (fp16)
+const uint E_SHUFFLE = 64u;   // ConvTranspose k = stride: n = (ky*KS + kx)*COUT + co -> pixel shuffle store
+const uint E_HEAD = 128u;     // out(f32)[m] = relu(sum_n relu(v[n]) * w3[n] + b3)   (needs N <= BN)
+const uint E_OUTF32 = 256u;   // fp32 output (else fp16)
+
+layout(push_constant) uniform PC {
+  uint M, N, K, lda, ldb, ldc, outRowOff, reluIn;
+  uint IH, IW, Cin, OW, KW, stride, pad, VH;
+  uint VW, KS, COUT, GW;
+  float b3;
+} pc;
+
+layout(std430, binding = 0) readonly buffer BufA { uvec4 a4[]; };
+layout(std430, binding = 1) readonly buffer BufB { uvec4 b4[]; };
+layout(std430, binding = 2) readonly buffer BufBias { float bias[]; };
+layout(std430, binding = 3) writeonly buffer BufO16 { uvec2 o16[]; };
+layout(std430, binding = 3) writeonly buffer BufO32 { vec4 o32[]; };
+layout(std430, binding = 3) writeonly buffer BufO1 { float o1[]; };
+layout(std430, binding = 3) buffer BufOA { float oa[]; };  // split-K atomics
+layout(std430, binding = 4) readonly buffer BufR32 { vec4 r32[]; };
+layout(std430, binding = 4) readonly buffer BufR1 { uvec2 r1[]; };
+layout(std430, binding = 5) readonly buffer BufG { vec4 gamma4[]; };
+layout(std430, binding = 5) readonly buffer BufG1 { float gamma1[]; };
+layout(std430, binding = 5) readonly buffer BufR2 { uvec2 r2[]; };
+layout(std430, binding = 6) writeonly buffer BufWZ { uvec4 wz[]; };  // AMODE 3: workspace to clear
+
+shared uvec4 smem[SMEM];
+const uint LNS = AMODE == 4 ? BM : 1u, LNP = AMODE == 4 ? 128u : 1u;
+shared vec2 lnStat[LNS];  // AMODE 4: mean, rstd per tile row
+shared vec2 lnPart[LNP];
+
+vec4 h4(uvec2 u) { return vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y)); }
+uvec2 p4(vec4 v) { return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw)); }
+
+uvec4 reluH8(uvec4 u) {
+  // max(x, 0) on 8 packed halves: clear lanes whose sign bit is set
+  uvec4 neg = (u >> 15) & 1u, negh = (u >> 31) & 1u;
+  uvec4 mlo = (1u - neg) * 0xffffu, mhi = (1u - negh) * 0xffff0000u;
+  return u & (mlo | mhi);
+}
+
+uvec4 lerpH8(uvec4 a, uvec4 b, float t) {
+  uvec4 r;
+  [[unroll]] for (uint i = 0; i < 4; ++i) {
+    vec2 x = unpackHalf2x16(a[i]), y = unpackHalf2x16(b[i]);
+    r[i] = packHalf2x16(mix(x, y, t));
+  }
+  return r;
+}
+
+// AMODE 4 prologue: mean / rstd of rows m0 .. m0 + BM - 1 of X into lnStat.
+void lnStats(uint tid, uint m0) {
+  const uint TPR = 128u / BM, row = tid / TPR, part = tid % TPR, c4 = pc.K / 4u;
+  const uint m = m0 + row;
+  vec2 acc = vec2(0.0);
+  float shift = 0.0;
+  if (m < pc.M) {
+    const uint base = (m + pc.IH) * (pc.lda / 4u);
+    shift = uintBitsToFloat(a4[base].x);
+    for (uint c = part; c < c4; c += TPR) {
+      vec4 d = uintBitsToFloat(a4[base + c]) - shift;
+      acc += vec2(d.x + d.y + d.z + d.w, dot(d, d));
+    }
+  }
+  lnPart[tid] = acc;
+  barrier();
+  if (part == 0u) {
+    for (uint i = 1u; i < TPR; ++i) acc += lnPart[tid + i];
+    const float mu = acc.x / float(pc.K);
+    const float var = max(acc.y / float(pc.K) - mu * mu, 0.0);
+    lnStat[row] = vec2(mu + shift, inversesqrt(var + pc.b3));
+  }
+  barrier();
+}
+
+// 8 consecutive k of A row m (k multiple of 8).
+uvec4 loadA(uint m, uint k) {
+  if (m >= pc.M || k >= pc.K) return uvec4(0);
+  if (AMODE == 0) return a4[(m * pc.lda + k) >> 3];
+  if (AMODE == 4) {
+    const uint base = ((m + pc.IH) * pc.lda + k) >> 2;
+    const vec2 ms = lnStat[m % BM];
+    vec4 x0 = (uintBitsToFloat(a4[base]) - ms.x) * ms.y * r32[k >> 2] + gamma4[k >> 2];
+    vec4 x1 = (uintBitsToFloat(a4[base + 1u]) - ms.x) * ms.y * r32[(k >> 2) + 1u] + gamma4[(k >> 2) + 1u];
+    return uvec4(packHalf2x16(x0.xy), packHalf2x16(x0.zw), packHalf2x16(x1.xy), packHalf2x16(x1.zw));
+  }
+  uint oy = m / pc.OW, ox = m - oy * pc.OW;
+  uint tap = k / pc.Cin, ci = k - tap * pc.Cin;
+  uint ky = tap / pc.KW, kx = tap - ky * pc.KW;
+  int iy = int(oy * pc.stride + ky) - int(pc.pad), ix = int(ox * pc.stride + kx) - int(pc.pad);
+  uvec4 v;
+  if (AMODE == 1) {
+    if (iy < 0 || ix < 0 || iy >= int(pc.IH) || ix >= int(pc.IW)) return uvec4(0);
+    v = a4[((uint(iy) * pc.IW + uint(ix)) * pc.Cin + ci) >> 3];
+  } else {
+    if (iy < 0 || ix < 0 || iy >= int(pc.VH) || ix >= int(pc.VW)) return uvec4(0);
+    // align_corners bilinear from IH x IW to VH x VW
+    float fy = pc.VH > 1u ? float(iy) * float(pc.IH - 1u) / float(pc.VH - 1u) : 0.0;
+    float fx = pc.VW > 1u ? float(ix) * float(pc.IW - 1u) / float(pc.VW - 1u) : 0.0;
+    uint y0 = min(uint(fy), pc.IH - 1u), x0 = min(uint(fx), pc.IW - 1u);
+    uint y1 = min(y0 + 1u, pc.IH - 1u), x1 = min(x0 + 1u, pc.IW - 1u);
+    float ty = fy - float(y0), tx = fx - float(x0);
+    uvec4 q00 = a4[((y0 * pc.IW + x0) * pc.Cin + ci) >> 3], q01 = a4[((y0 * pc.IW + x1) * pc.Cin + ci) >> 3];
+    uvec4 q10 = a4[((y1 * pc.IW + x0) * pc.Cin + ci) >> 3], q11 = a4[((y1 * pc.IW + x1) * pc.Cin + ci) >> 3];
+    uvec4 r;
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+      vec2 t0 = mix(unpackHalf2x16(q00[i]), unpackHalf2x16(q01[i]), tx);
+      vec2 t1 = mix(unpackHalf2x16(q10[i]), unpackHalf2x16(q11[i]), tx);
+      r[i] = packHalf2x16(mix(t0, t1, ty));
+    }
+    v = r;
+  }
+  return pc.reluIn != 0u ? reluH8(v) : v;
+}
+
+uvec4 loadB(uint k, uint n) {
+  if (n >= pc.ldb) return uvec4(0);  // ldb = N rounded up to 8; K is zero padded to BK
+  return b4[(k * pc.ldb + n) >> 3];
+}
+
+const uint NA = BM * BK / 8 / 128, NB = BK * BN / 8 / 128;
+
+void epilogue(uint tid, uint m0, uint n0, uint z) {
+  if ((EPI & E_HEAD) != 0u) {
+    // conv2 (+bias, ReLU) -> 1x1 conv3 to one channel (+b3, ReLU); N <= BN, gridDim.x == 1.
+    if (tid < BM) {
+      uint m = m0 + tid;
+      if (m < pc.M) {
+        float s = pc.b3;
+        for (uint n = 0; n < pc.N; n += 4u) {
+          vec4 v = uintBitsToFloat(smem[(tid * CSTR + n) / 4u]);
+          v += vec4(bias[n], bias[n + 1u], bias[n + 2u], bias[n + 3u]);
+          v = max(v, vec4(0.0));
+          s += dot(v, gamma4[n / 4u]);  // binding 5 = conv3 weights
+        }
+        o1[m + pc.outRowOff] = max(s, 0.0);
+      }
+    }
+    return;
+  }
+
+  for (uint e = tid; e < BM * BN / 4u; e += 128u) {
+    uint r = e / (BN / 4u), c = (e % (BN / 4u)) * 4u;
+    uint m = m0 + r, n = n0 + c;
+    if (m >= pc.M || n >= pc.N) continue;
+    vec4 v = uintBitsToFloat(smem[(r * CSTR + c) / 4u]);
+    if (SPLITK > 1u) {
+      // partial sum: residual stream (bias and layer scale are linear) or fp32 workspace
+      if ((EPI & E_RESF32) != 0u) {
+        if (z == 0u && (EPI & E_BIAS) != 0u) v += vec4(bias[n], bias[n + 1u], bias[n + 2u], bias[n + 3u]);
+        v *= gamma4[n / 4u];
+        uint idx = (m + pc.outRowOff) * pc.ldc + n;
+        [[unroll]] for (uint j = 0; j < 4; ++j) atomicAdd(oa[idx + j], v[j]);
+      } else {
+        uint idx = m * pc.ldc + n;
+        [[unroll]] for (uint j = 0; j < 4; ++j) atomicAdd(oa[idx + j], v[j]);
+      }
+      continue;
+    }
+    if ((EPI & E_BIAS) != 0u) v += vec4(bias[n], bias[n + 1u], bias[n + 2u], bias[n + 3u]);
+    if ((EPI & E_GELU) != 0u) {
+      // exact GELU: 0.5 x (1 + erf(x / sqrt 2)); erf via Abramowitz-Stegun 7.1.26 (|err| < 1.5e-7)
+      vec4 z = abs(v) * 0.70710678;
+      vec4 t = 1.0 / (1.0 + 0.3275911 * z);
+      vec4 y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-z * z);
+      v = 0.5 * v * (1.0 + sign(v) * y);
+    }
+    if ((EPI & E_RELU) != 0u) v = max(v, vec4(0.0));
+    uint mo = m + pc.outRowOff;
+    uint idx;
+    if ((EPI & E_SHUFFLE) != 0u) {
+      uint tap = n / pc.COUT, co = n - tap * pc.COUT;
+      uint ky = tap / pc.KS, kx = tap - ky * pc.KS;
+      uint y = m / pc.GW, x = m - y * pc.GW;
+      idx = ((y * pc.KS + ky) * (pc.GW * pc.KS) + x * pc.KS + kx) * pc.COUT + co;
+    } else {
+      idx = mo * pc.ldc + n;
+    }
+    if ((EPI & E_RESF32) != 0u) {
+      v = r32[idx / 4u] + gamma4[n / 4u] * v;
+    } else {
+      if ((EPI & E_RES1) != 0u) v += h4(r1[idx / 4u]);
+      if ((EPI & E_RES2) != 0u) v += h4(r2[idx / 4u]);
+    }
+    if ((EPI & (E_OUTF32 | E_RESF32)) != 0u) o32[idx / 4u] = v;
+    else o16[idx / 4u] = p4(v);
+  }
+}
+
+void main() {
+  const uint tid = gl_LocalInvocationIndex;
+  const uint m0 = gl_WorkGroupID.y * BM, n0 = gl_WorkGroupID.x * BN;
+  if (AMODE == 3) {
+    for (uint e = tid; e < BM * BN / 4u; e += 128u) {
+      uint r = e / (BN / 4u), c = (e % (BN / 4u)) * 4u;
+      uint m = m0 + r, n = n0 + c;
+      const bool inb = m < pc.M && n < pc.N;
+      smem[(r * CSTR + c) / 4u] = inb ? a4[(m * pc.lda + n) / 4u] : uvec4(0);
+      if (inb) wz[(m * pc.lda + n) / 4u] = uvec4(0);  // zero again for the next split-K GEMM
+    }
+    barrier();
+    epilogue(tid, m0, n0, 0u);
+    return;
+  }
+  const uint nkAll = (pc.K + BK - 1u) / BK;
+  const uint perSplit = (nkAll + SPLITK - 1u) / SPLITK;
+  const uint kt0 = gl_WorkGroupID.z * perSplit;
+  const uint nk = kt0 < nkAll ? min(perSplit, nkAll - kt0) : 0u;
+  const uint kBase = kt0 * BK;
+  uvec4 ra[NA], rb[NB];
+  if (AMODE == 4) lnStats(tid, m0);
+
+  [[unroll]] for (uint i = 0; i < NA; ++i) {
+    uint e = tid + i * 128u, r = e / (BK / 8u), c = e % (BK / 8u);
+    ra[i] = loadA(m0 + r, kBase + c * 8u);
+  }
+  [[unroll]] for (uint i = 0; i < NB; ++i) {
+    uint e = tid + i * 128u, r = e / (BN / 8u), c = e % (BN / 8u);
+    rb[i] = loadB(kBase + r, n0 + c * 8u);
+  }
+  [[unroll]] for (uint i = 0; i < NA; ++i) {
+    uint e = tid + i * 128u;
+    smem[(e / (BK / 8u)) * ASTR + e % (BK / 8u)] = ra[i];
+  }
+  [[unroll]] for (uint i = 0; i < NB; ++i) {
+    uint e = tid + i * 128u;
+    smem[ASZ + (e / (BN / 8u)) * BSTR + e % (BN / 8u)] = rb[i];
+  }
+  barrier();
+
+#ifndef NO_COOPMAT
+  const uint sg = gl_SubgroupID;
+  const uint wy = sg / WN, wx = sg % WN;
+#ifdef ACC_F16
+#define ACC_T float16_t
+#else
+#define ACC_T float
+#endif
+  coopmat<ACC_T, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[4];
+  [[unroll]] for (uint i = 0; i < 4; ++i) acc[i] = coopmat<ACC_T, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+#else
+  const uint tc = tid % (BN / 8u), tr = tid / (BN / 8u);  // 4 rows x 8 cols per thread
+  float acc[4][8];
+  [[unroll]] for (uint i = 0; i < 4; ++i) [[unroll]] for (uint j = 0; j < 8; ++j) acc[i][j] = 0.0;
+#endif
+
+  for (uint kt = 0; kt < nk; ++kt) {
+    const uint st = (kt & 1u) * STAGE;
+    const bool more = kt + 1u < nk;
+    if (more) {
+      const uint k0 = kBase + (kt + 1u) * BK;
+      [[unroll]] for (uint i = 0; i < NA; ++i) {
+        uint e = tid + i * 128u, r = e / (BK / 8u), c = e % (BK / 8u);
+        ra[i] = loadA(m0 + r, k0 + c * 8u);
+      }
+      [[unroll]] for (uint i = 0; i < NB; ++i) {
+        uint e = tid + i * 128u, r = e / (BN / 8u), c = e % (BN / 8u);
+        rb[i] = loadB(k0 + r, n0 + c * 8u);
+      }
+    }
+#ifndef NO_COOPMAT
+    [[unroll]] for (uint kk = 0; kk < BK; kk += 16u) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> fa[2];
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> fb[2];
+      [[unroll]] for (uint i = 0; i < 2; ++i)
+        coopMatLoad(fa[i], smem, st + (wy * 32u + i * 16u) * ASTR + kk / 8u, ASTR, gl_CooperativeMatrixLayoutRowMajor);
+      [[unroll]] for (uint j = 0; j < 2; ++j)
+        coopMatLoad(fb[j], smem, st + ASZ + kk * BSTR + (wx * 32u + j * 16u) / 8u, BSTR, gl_CooperativeMatrixLayoutRowMajor);
+      [[unroll]] for (uint i = 0; i < 2; ++i)
+        [[unroll]] for (uint j = 0; j < 2; ++j) acc[i * 2 + j] = coopMatMulAdd(fa[i], fb[j], acc[i * 2 + j]);
+    }
+#else
+    for (uint kk = 0; kk < BK; kk += 2u) {
+      vec2 av[4];
+      [[unroll]] for (uint i = 0; i < 4; ++i) {
+        uvec4 q = smem[st + (tr * 4u + i) * ASTR + kk / 8u];
+        av[i] = unpackHalf2x16(q[(kk % 8u) / 2u]);
+      }
+      [[unroll]] for (uint d = 0; d < 2; ++d) {
+        uvec4 q = smem[st + ASZ + (kk + d) * BSTR + tc];
+        float bv[8];
+        [[unroll]] for (uint j = 0; j < 4; ++j) {
+          vec2 h = unpackHalf2x16(q[j]);
+          bv[2 * j] = h.x;
+          bv[2 * j + 1] = h.y;
+        }
+        [[unroll]] for (uint i = 0; i < 4; ++i)
+          [[unroll]] for (uint j = 0; j < 8; ++j) acc[i][j] = fma(av[i][d], bv[j], acc[i][j]);
+      }
+    }
+#endif
+    if (more) {
+      const uint sn = ((kt + 1u) & 1u) * STAGE;
+      [[unroll]] for (uint i = 0; i < NA; ++i) {
+        uint e = tid + i * 128u;
+        smem[sn + (e / (BK / 8u)) * ASTR + e % (BK / 8u)] = ra[i];
+      }
+      [[unroll]] for (uint i = 0; i < NB; ++i) {
+        uint e = tid + i * 128u;
+        smem[sn + ASZ + (e / (BN / 8u)) * BSTR + e % (BN / 8u)] = rb[i];
+      }
+    }
+    barrier();
+  }
+
+  // Accumulators -> shared C tile (fp32), then the epilogue reads rows of 4.
+#ifndef NO_COOPMAT
+  [[unroll]] for (uint i = 0; i < 2; ++i)
+    [[unroll]] for (uint j = 0; j < 2; ++j) {
+#ifdef ACC_F16
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> f =
+          coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc[i * 2 + j]);
+#else
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> f = acc[i * 2 + j];
+#endif
+      coopMatStore(f, smem, ((wy * 32u + i * 16u) * CSTR + wx * 32u + j * 16u) / 4u, CSTR / 4u,
+                   gl_CooperativeMatrixLayoutRowMajor);
+    }
+#else
+  [[unroll]] for (uint i = 0; i < 4; ++i) {
+    uint base = ((tr * 4u + i) * CSTR + tc * 8u) / 4u;
+    smem[base] = floatBitsToUint(vec4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]));
+    smem[base + 1u] = floatBitsToUint(vec4(acc[i][4], acc[i][5], acc[i][6], acc[i][7]));
+  }
+#endif
+  barrier();
+
+  epilogue(tid, m0, n0, gl_WorkGroupID.z);
+}

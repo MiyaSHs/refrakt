@@ -119,8 +119,8 @@ if gui_enabled
       ['look_hints', 'look', ['--game', 'steam_10'],
        'gameHints,applyHintsButton', ''],
     ]
-    # GPU gate (user 2026-12-14): AI depth is NVIDIA-only until the Vulkan
-    # inference backend lands; NVIDIA features need an NVIDIA GPU. Mocked with
+    # GPU gate (user 2026-12-14): AI depth needs CUDA (NVIDIA) or refraktd's Vulkan
+    # backend (cooperative matrix, else "slow"); NVIDIA features need an NVIDIA GPU. Mocked with
     # --gpu-vendor: greyed out (disabled, not hidden) on AMD / no GPU, untouched
     # on NVIDIA; Inject mode keeps engine-depth effects on every vendor.
     _gpu_tests = [
@@ -130,6 +130,14 @@ if gui_enabled
        'aiDepthSwitch,effectSwitch_refrakt_gtao,effectSwitch_ssao,effectSwitch_dlss5'],
       ['look_amd_inject', 'look', ['--gpu-vendor', 'amd', '--stats-json', files('tests/stats-inject-nodepth.json')],
        'gameInputs,engineDepthNote', 'aiDepthUnavailableNote,estimatedInputs', 'aiFallbackSwitch,effectSwitch_dlss5'],
+      # AMD / Intel with refraktd's Vulkan backend: cooperative matrix = AI depth on (experimental
+      # note); FMA only = "available (slow)", off (switch greyed, depth effects greyed)
+      ['look_amd_vulkan', 'look', ['--gpu-vendor', 'amd:coopmat', '--stats-json', files('tests/stats-overlay.json')],
+       'aiDepthVulkanNote,aiDepthSwitch', 'aiDepthUnavailableNote', 'effectSwitch_dlss5'],
+      ['look_intel_fma', 'look', ['--gpu-vendor', 'intel:fma', '--stats-json', files('tests/stats-overlay.json')],
+       'aiDepthUnavailableNote,aiDepthSwitch', 'aiDepthVulkanNote', 'aiDepthSwitch,effectSwitch_refrakt_gtao'],
+      ['settings_amd_vulkan', 'settings', ['--gpu-vendor', 'amd:coopmat', '--mode', 'overlay'],
+       'depthModelCard,depthModelVulkanNote', 'depthModelUnavailable', 'smoothMotionSwitch'],
       ['look_none_idle', 'look', ['--gpu-vendor', 'none'],
        'aiDepthUnavailableNote', '', 'aiDepthSwitch,effectSwitch_dlss_dlaa'],
       ['settings_amd', 'settings', ['--gpu-vendor', 'amd', '--mode', 'overlay'],
@@ -162,6 +170,21 @@ if gui_enabled
              'XDG_CONFIG_HOME' : _st / 'config',
              'REFRAKT_CLI' : '/nonexistent', 'REFRAKT_PRESETS_DIR' : meson.project_source_root() / 'data' / 'presets'},
       suite : 'gui', timeout : 120)
+
+    # Effect order drag & drop (user 2026-12-14): a real mouse drag of film_grain
+    # to second place in an auto-ordered look: saved in one config write, auto order
+    # switched off with the inline "Custom order" note, the order warning shown
+    # on the row; then Alt+Up (keyboard) moves a row too.
+    test('gui_panel_order_drag', refrakt_panel,
+      args : ['--selftest', '--page', 'look', '--drag', 'film_grain:1', '--size', '560x1000',
+              '--config-from', files('tests/order.ini'),
+              '--screenshot', _st / 'order-drag.png',
+              '--expect-shown', 'customOrderNote,customOrderUndo'],
+      env : {'QT_QPA_PLATFORM' : 'offscreen', 'REFRAKT_CONFIG' : _st / 'order-drag.ini',
+             'REFRAKT_EFFECTS_DIR' : meson.project_source_root() / 'shaders' / 'effects',
+             'XDG_RUNTIME_DIR' : _st / 'run', 'XDG_CACHE_HOME' : _st / 'cache',
+             'REFRAKT_CLI' : '/nonexistent', 'REFRAKT_PRESETS_DIR' : meson.project_source_root() / 'data' / 'presets'},
+      suite : 'gui', timeout : 60)
 
     foreach _t : _mode_tests
       _ini = configure_file(input : 'tests/modes.ini', output : 'modes-' + _t[0] + '.ini', copy : true)

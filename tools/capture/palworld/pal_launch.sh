@@ -6,6 +6,7 @@
 #   pal_launch.sh inject|plain [extra game args...]
 # Env: KDISP (Xwayland display of the hidden kwin), PAL_PFX (scratch compatdata dir),
 #      PAL_REC (recorder root, inject mode), PAL_LOG (log dir), REC_EVERY (s, default 0.5).
+. "$(dirname "$0")/../../lib/hidden-display.sh"
 set -u
 mode=$1; shift
 S=$HOME/.local/share/Steam
@@ -25,6 +26,7 @@ export STEAM_COMPAT_INSTALL_PATH=$G SteamAppId=1623730 SteamGameId=1623730
 export WINEDEBUG=-all VKD3D_DEBUG=none PROTON_LOG=0
 export REFRAKT_LOG_FILE=$PAL_LOG/layer.log
 cd "$G/Pal/Binaries/Win64"
+guard_env  # exits 3 unless DISPLAY is a hidden kwin's Xwayland (never the user's :0)
 GAME=("$PROTON" waitforexitandrun "$G/Pal/Binaries/Win64/Palworld-Win64-Shipping.exe" -nosound -windowed
       -ResX=1920 -ResY=1080 "$@")
 case $mode in

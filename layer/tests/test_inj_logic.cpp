@@ -332,6 +332,11 @@ int main() {
     CHECK(preUiCompatible(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_UNORM_PACK32));
     CHECK(!preUiCompatible(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM));  // channel swap
     CHECK(!preUiCompatible(VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_B8G8R8A8_UNORM));
+    // 10-bit backbuffer (vkd3d / UE5) with an 8-bit swapchain: compatible through a converting blit
+    CHECK(preUiCompatible(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_B8G8R8A8_UNORM));
+    CHECK(preUiNeedsBlit(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_B8G8R8A8_SRGB));
+    CHECK(!preUiNeedsBlit(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_UNORM_PACK32));
+    CHECK(!preUiNeedsBlit(VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM));
     CHECK(classifyPreDraw(true, true, 1, true, true) == PreDraw::Scene);
     CHECK(classifyPreDraw(true, true, -1, true, false) == PreDraw::Scene);  // unknown state: on
     CHECK(classifyPreDraw(true, true, 0, true, true) == PreDraw::Candidate);  // HUD with depth bound, test off
@@ -367,6 +372,36 @@ int main() {
     CHECK(w.locked());
     for (int i = 0; i < PreUiTracker::kMissToUnlock; ++i) w.miss();
     CHECK(!w.locked());
+    // engine profile limit: a 15 % HUD (TF2 with panel shadows) locks, a menu (97 %) does not
+    PreUiTracker p;
+    for (int i = 0; i < 3; ++i) p.feed(0, 0.15);
+    CHECK(!p.locked());
+    PreUiTracker q;
+    q.setGoodMax(PreUiTracker::kGoodMaxProfile);
+    for (int i = 0; i < 3; ++i) q.feed(0, 0.15);
+    CHECK(q.locked() && q.use());
+    PreUiTracker r;
+    r.setGoodMax(PreUiTracker::kGoodMaxProfile);
+    for (int i = 0; i < 3; ++i) r.feed(0, 0.97);
+    CHECK(!r.locked() && r.target() == 1);
+    // profile max k 1 (UE): a popup walks k 0 -> 1 -> cooldown, then back to 0 / 1, never 2
+    PreUiTracker u2;
+    u2.setMaxK(1);
+    for (int k = 0; k <= 1; ++k)
+      for (int i = 0; i < 3; ++i) u2.feed(k, 0.75);
+    CHECK(u2.target() == -1);
+    for (int i = 0; i < PreUiTracker::kCooldown; ++i) u2.miss();
+    CHECK(u2.target() == 0);
+    PreUiTracker u3;  // UE: exactly k 1
+    u3.setMaxK(1);
+    u3.setMinK(1);
+    CHECK(u3.target() == 1);
+    for (int i = 0; i < 3; ++i) u3.feed(1, 0.8);
+    CHECK(u3.target() == -1);
+    for (int i = 0; i < PreUiTracker::kCooldown; ++i) u3.miss();
+    CHECK(u3.target() == 1);
+    for (int i = 0; i < 3; ++i) u3.feed(1, 0.05);
+    CHECK(u3.locked() && u3.target() == 1);
 
     const float s[3] = {0.3f, 0.3f, 0.3f};
     const float same[3] = {0.301f, 0.3f, 0.299f};

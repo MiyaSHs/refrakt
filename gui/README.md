@@ -20,7 +20,8 @@ technology choice are in `docs/ui-design.md`.
   what is missing), Save/Delete,
   **Import ReShade preset…** (`refrakt preset import FILE --apply`),
   **Update shaders** (`refrakt shaders update`), the effect list (toggle,
-  ↑↓ in manual order, ⚙ settings) and every effect by category. The
+  drag ≡ / press-and-hold to reorder, Alt+↑↓ or Enter on ≡ for the keyboard;
+  a drag in auto order switches to your own order, ⚙ settings) and every effect by category. The
   selected effect's settings open in a full-width pane at the bottom of the
   tab (`EffectSettings.qml`, own scroll area with a visible scrollbar, wheel,
   PageUp/PageDown, keyboard focus scrolls into view; the divider can be

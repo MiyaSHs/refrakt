@@ -43,6 +43,7 @@ struct PreUiFrame {
   int slot = -1;     // target holding this present's snapshot, -1 none
   int k = -1;        // boundary it was taken at (for preUiFeedback)
   bool use = false;  // validated: composite the HUD back over effects run on the snapshot
+  bool hard = false; // engine profile: composite with a hard UI mask (snapshot = finished scene)
 };
 bool preUiEnabled(DeviceData* dd);
 // imgs: kPreRing images (GENERAL after a copy), or nullptr to stop snapshots.

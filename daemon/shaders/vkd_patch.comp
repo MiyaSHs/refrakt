@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: MIT-0
+// refraktd Vulkan depth backend: RGBA8 frame -> ImageNet-normalised P x P patch rows (im2col)
+// for the patch-embedding GEMM. Row p = patch (py * gw + px), column k = c * P*P + ky * P + kx
+// (the Conv weight [C_out, 3, P, P] flattening); columns >= 3*P*P are zero.
+// Frame (sw x sh) != model size (mw x mh): bilinear, pixel-centre aligned (as the CUDA path).
+#version 460
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint inOff, sw, sh, mw, mh, gw, npatch, ldp, P; } pc;
+layout(std430, binding = 0) readonly buffer BufIn { uint px[]; };
+layout(std430, binding = 1) writeonly buffer BufO { uint o[]; };  // fp16 pairs
+const vec3 kMean = vec3(0.485, 0.456, 0.406), kStd = vec3(0.229, 0.224, 0.225);
+vec4 texel(uint x, uint y) { return unpackUnorm4x8(px[pc.inOff + y * pc.sw + x]); }
+float sampleC(uint c, uint x, uint y) {
+  if (pc.sw == pc.mw && pc.sh == pc.mh) return texel(x, y)[c];
+  float fx = clamp((float(x) + 0.5) * float(pc.sw) / float(pc.mw) - 0.5, 0.0, float(pc.sw - 1u));
+  float fy = clamp((float(y) + 0.5) * float(pc.sh) / float(pc.mh) - 0.5, 0.0, float(pc.sh - 1u));
+  uint x0 = uint(fx), y0 = uint(fy), x1 = min(x0 + 1u, pc.sw - 1u), y1 = min(y0 + 1u, pc.sh - 1u);
+  float ax = fx - float(x0), ay = fy - float(y0);
+  float a = texel(x0, y0)[c], b = texel(x1, y0)[c], d = texel(x0, y1)[c], e = texel(x1, y1)[c];
+  return (a + (b - a) * ax) * (1.0 - ay) + (d + (e - d) * ax) * ay;
+}
+float val(uint p, uint k) {
+  const uint pp = pc.P * pc.P;
+  if (k >= 3u * pp) return 0.0;
+  uint c = k / pp, rem = k - c * pp, ky = rem / pc.P, kx = rem - ky * pc.P;
+  uint py = p / pc.gw, pxx = p - py * pc.gw;
+  float v = sampleC(c, pxx * pc.P + kx, py * pc.P + ky);
+  return (v - kMean[c]) / kStd[c];
+}
+void main() {
+  uint i = gl_GlobalInvocationID.x, half2 = pc.ldp / 2u;
+  uint p = i / half2, k = (i - p * half2) * 2u;
+  if (p >= pc.npatch) return;
+  o[i] = packHalf2x16(vec2(val(p, k), val(p, k + 1u)));
+}

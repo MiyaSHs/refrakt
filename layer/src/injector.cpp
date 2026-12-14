@@ -55,6 +55,7 @@
 #include "injector.h"
 
 #include "cam_logic.h"
+#include "engine_profile.h"
 #include "inj_logic.h"
 #include "logic.h"
 
@@ -72,6 +73,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdarg>
 #include <span>
 #include <atomic>
 #include <chrono>
@@ -82,6 +84,8 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <filesystem>
+#include <unistd.h>
 #include <map>
 #include <optional>
 #include <shared_mutex>
@@ -274,8 +278,12 @@ struct CbState {
   // -2 unknown), boundary counter since the last scene draw, the open dynamic
   // rendering pass (to split it around our snapshot copy)
   int8_t pipeDepth = -2;
-  bool preArmed = false;
-  uint32_t preJ = 0;
+  int8_t pipeCmp = -2, dynCmp = -1;      // depth compare op: bound pipeline's static one, dynamic state
+  eng::Role pipeRole = eng::Role::None;  // engine profile roles of the bound graphics pipeline
+  uint64_t pipeVs = 0, pipeFs = 0;       // its shader hashes (trace)
+  eng::BoundaryState bnd;                // scene / post / UI boundary search since the last scene draw
+  uint64_t bndEpoch = 0;                 // Dev::frameEpoch the bnd state belongs to
+  VkImage trCol = VK_NULL_HANDLE;        // first colour attachment of the open pass (trace)
   VkImage preSceneCol = VK_NULL_HANDLE;  // matching colour target of the last scene draw (null: none)
   // matching images drawn into after the last scene draw, with their draw counts: the one with the
   // most draws is where the UI goes (published at submit as Dev::preUiImg for the next frames)
@@ -314,8 +322,12 @@ struct CbState {
     jitUsed = false;
     copyJitOk = false;
     pipeDepth = -2;
-    preArmed = false;
-    preJ = 0;
+    pipeCmp = -2;
+    dynCmp = -1;
+    pipeRole = eng::Role::None;
+    pipeVs = pipeFs = 0;
+    bnd = {};
+    trCol = VK_NULL_HANDLE;
     preSceneCol = VK_NULL_HANDLE;
     preAfter.clear();
     preCol = VK_NULL_HANDLE;
@@ -462,9 +474,12 @@ struct Dev {
   X(CmdBindDescriptorSets)
 // viewports: always shadowed (resolve area of the main depth); depth test: only for engine_jitter
 #define VP_FUNCS(X) X(CmdSetViewport) X(CmdSetViewportWithCount) X(CmdSetViewportWithCountEXT)
-#define JIT_FUNCS(X) VP_FUNCS(X) X(CmdSetDepthTestEnable) X(CmdSetDepthTestEnableEXT)
+#define JIT_FUNCS(X) VP_FUNCS(X) X(CmdSetDepthTestEnable) X(CmdSetDepthTestEnableEXT) X(CmdSetDepthCompareOp) \
+  X(CmdSetDepthCompareOpEXT)
 // pre-UI grab: static depth test of graphics pipelines (+ the dynamic state above)
-#define PRE_FUNCS(X) X(CreateGraphicsPipelines) X(DestroyPipeline) X(CmdBindPipeline)
+// + engine profiles: shader modules (recognition, dumps, replacement)
+#define PRE_FUNCS(X) X(CreateGraphicsPipelines) X(DestroyPipeline) X(CmdBindPipeline) X(CreateShaderModule) \
+  X(DestroyShaderModule)
 #define INJ_FUNCS(X)                                                                         \
   X(CreateImage) X(DestroyImage) X(CreateImageView) X(DestroyImageView) X(CreateFramebuffer) \
   X(DestroyFramebuffer) X(CreateRenderPass) X(CreateRenderPass2) X(CreateRenderPass2KHR)     \
@@ -491,8 +506,45 @@ struct Dev {
   bool preOn = false;
   std::unordered_map<VkImage, ImgInfo> preImages;     // under m: colour attachments + swapchain images
   std::unordered_map<VkImageView, VkImage> preViews;  // under m
+  std::unordered_map<VkImage, int> swapImgs;           // under m: swapchain images (frame-end marker)
+  std::unordered_map<VkImageView, VkImage> swapViews;  // under m: views of swapchain images
   std::shared_mutex pipeM;
-  std::unordered_map<VkPipeline, int8_t> pipeDepth;   // static depth test: 1/0, -1 dynamic, -2 unknown
+  struct PipeInfo {
+    int8_t depth = -2;  // static depth test: 1/0, -1 dynamic, -2 unknown
+    int8_t cmp = -2;    // static depth compare op (VkCompareOp), -1 dynamic, -2 unknown
+    eng::Role role = eng::Role::None;
+    uint64_t vs = 0, fs = 0;
+  };
+  std::unordered_map<VkPipeline, PipeInfo> pipes;     // under pipeM
+  // engine profile (engine_profile.h, docs/engine-profiles.md)
+  eng::Engine engine = eng::Engine::Unknown;
+  std::vector<eng::ShaderRule> rules;
+  bool uiRule = false;                                // a UiStart rule exists for the engine
+  struct ModInfo {
+    uint64_t hash = 0;
+    uint32_t stages = 0;
+    eng::Role role = eng::Role::None;
+  };
+  std::unordered_map<VkShaderModule, ModInfo> modules;  // under pipeM
+  eng::FingerprintVote fpVote;                          // under pipeM
+  bool postAfterSmall = false;  // structural post rule (Source): UI-image draw after bloom = post composite
+  bool preHardMask = false;     // REFRAKT_PREUI_HARD=1: hard UI mask in the composite for any engine
+  // boundary state carried from the last command buffer recorded in this frame
+  std::atomic<uint64_t> bndCarry{0}, bndSerial{~0ull}, presentSerial{0};
+  // frame epoch of the boundary state: bumped at the present blit when blitEnd (DXVK records the next
+  // frame before the layer sees the present), else at vkQueuePresentKHR
+  std::atomic<uint64_t> frameEpoch{0};
+  bool blitEnd = false;  // Source profile (REFRAKT_PREUI_BLIT_END=0/1 overrides)
+  std::atomic<VkImage> sceneColCarry{VK_NULL_HANDLE};
+  std::string shaderDump, shaderReplace;                // REFRAKT_SHADER_DUMP / REFRAKT_SHADER_REPLACE dirs
+  std::atomic<uint64_t> roleModsN{0}, replacedN{0}, postDrawsN{0}, uiDrawsN{0};
+  // REFRAKT_ENGINE_TRACE: every draw of a few frames (pass, target, depth state, shaders, role)
+  FILE* trace = nullptr;
+  std::mutex traceM;
+  std::atomic<bool> traceOn{false};
+  uint64_t traceAt = 600, traceFrames = 2, traceEvery = 0, prePresents = 0;  // under preM
+  std::unordered_map<VkImage, ImgInfo> trImages;          // under m (trace only: every colour attachment)
+  std::unordered_map<VkImageView, VkImage> trViews;       // under m
   std::mutex preM;
   VkFormat preFmt = VK_FORMAT_UNDEFINED;              // targets (owned by swapchain.cpp)
   VkExtent2D preExt{};
@@ -1398,9 +1450,8 @@ bool wantColor(Dev* d, const VkImageCreateInfo* ci) {
   return d->gbufOn || (d->mvOn && mvFormatPrior(ci->format) >= 0);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice device, const VkImageCreateInfo* ci,
-                                           const VkAllocationCallbacks* alloc, VkImage* out) {
-  Dev* d = dev(device);
+VkResult createImage(Dev* d, VkDevice device, const VkImageCreateInfo* ci, const VkAllocationCallbacks* alloc,
+                     VkImage* out) {
   const bool track = ci->imageType == VK_IMAGE_TYPE_2D && isDepthFormat(ci->format);
   VkResult r;
   if (track) {
@@ -1446,6 +1497,20 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice device, const VkImageCreateI
   return r;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice device, const VkImageCreateInfo* ci,
+                                           const VkAllocationCallbacks* alloc, VkImage* out) {
+  Dev* d = dev(device);
+  const VkResult r = createImage(d, device, ci, alloc, out);
+  if (d->trace && r == VK_SUCCESS && (ci->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {  // REFRAKT_ENGINE_TRACE
+    ImgInfo ii;
+    ii.format = ci->format;
+    ii.extent = ci->extent;
+    std::unique_lock lk(d->m);
+    d->trImages[*out] = ii;
+  }
+  return r;
+}
+
 // vkd3d-proton sizes placed resources from the create info before creating the
 // image (maintenance4): report the requirements of the image CreateImage really makes.
 void deviceImageReqs(Dev* d, PFN_vkGetDeviceImageMemoryRequirements fn, VkDevice device,
@@ -1481,6 +1546,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyImage(VkDevice device, VkImage image, const Vk
       tracked = d->images.erase(image) > 0;
       if (!tracked && !d->colImages.empty()) col = d->colImages.erase(image) > 0;
       if (!tracked && !d->preImages.empty()) d->preImages.erase(image);
+      if (d->trace) d->trImages.erase(image);
       VkImage cur = image;
       d->preUiImg.compare_exchange_strong(cur, VK_NULL_HANDLE);
     }
@@ -1520,6 +1586,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateImageView(VkDevice device, const VkImageVie
     if (d->colImages.count(ci->image)) d->colViews[*out] = ci->image;
     if (d->preImages.count(ci->image)) d->preViews[*out] = ci->image;
   }
+  if (d->swapImgs.count(ci->image)) d->swapViews[*out] = ci->image;
+  if (d->trace && d->trImages.count(ci->image)) d->trViews[*out] = ci->image;
   return r;
 }
 
@@ -1531,6 +1599,8 @@ VKAPI_ATTR void VKAPI_CALL DestroyImageView(VkDevice device, VkImageView view, c
       d->colViews.erase(view);
       d->preViews.erase(view);
     }
+    if (d->trace) d->trViews.erase(view);
+    d->swapViews.erase(view);
   }
   d->DestroyImageView(device, view, alloc);
 }
@@ -1676,7 +1746,17 @@ VKAPI_ATTR void VKAPI_CALL DestroyCommandPool(VkDevice device, VkCommandPool poo
 
 VKAPI_ATTR VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo* bi) {
   Dev* d = dev(cb);
-  if (CbState* s = cbState(d, cb)) s->reset();
+  if (CbState* s = cbState(d, cb)) {
+    s->reset();
+    // pre-UI: the scene, post and UI of one frame can be in different command buffers (DXVK
+    // submits the bloom / post composite separately): continue from the last recorded state
+    // of this frame (recording order; DXVK records on one thread)
+    s->bndEpoch = d->frameEpoch.load(std::memory_order_relaxed);
+    if (d->preOn && d->bndSerial.load(std::memory_order_relaxed) == s->bndEpoch) {
+      s->bnd = eng::BoundaryState::unpack(d->bndCarry.load(std::memory_order_relaxed));
+      s->preSceneCol = d->sceneColCarry.load(std::memory_order_relaxed);
+    }
+  }
   return d->BeginCommandBuffer(cb, bi);
 }
 
@@ -1688,6 +1768,25 @@ VKAPI_ATTR VkResult VKAPI_CALL ResetCommandBuffer(VkCommandBuffer cb, VkCommandB
 
 // Classic render pass: framebuffer (or imageless list) -> depth image; the
 // render pass -> load op and layouts. Records a pre-clear copy if needed.
+// Depth test of the next draw: on only when enabled and the compare op is not ALWAYS (D3D9 UI is
+// often drawn with ZENABLE and ZFUNC_ALWAYS, which would otherwise count as a scene draw).
+inline int effDepthTest(const CbState* s) {
+  const int dt = s->pipeDepth >= 0 ? s->pipeDepth : s->depthTest;
+  const int cmp = s->pipeCmp >= 0 ? s->pipeCmp : s->dynCmp;
+  return dt == 1 && cmp == VK_COMPARE_OP_ALWAYS ? 0 : dt;
+}
+
+// REFRAKT_ENGINE_TRACE: one line per draw / pass while a traced frame is recorded.
+void traceLine(Dev* d, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+void traceLine(Dev* d, const char* fmt, ...) {
+  std::lock_guard lk(d->traceM);
+  if (!d->trace) return;
+  va_list ap;
+  va_start(ap, fmt);
+  std::vfprintf(d->trace, fmt, ap);
+  va_end(ap);
+}
+
 static bool preMatchesLocked(Dev* d, VkImage img);
 
 void beginRenderPass(Dev* d, VkCommandBuffer cb, const VkRenderPassBeginInfo* bi) {
@@ -1729,6 +1828,11 @@ void beginRenderPass(Dev* d, VkCommandBuffer cb, const VkRenderPassBeginInfo* bi
         s->preDyn = false;
       }
     }
+    s->trCol = VK_NULL_HANDLE;
+    if (d->trace && views && rp != d->renderPasses.end())
+      for (size_t i = 0; i < views->size() && i < rp->second.size() && !s->trCol; ++i)
+        if (!rp->second[i].depth)
+          if (auto tv = d->trViews.find((*views)[i]); tv != d->trViews.end()) s->trCol = tv->second;
     if (views && rp != d->renderPasses.end()) {
       for (size_t i = 0; i < views->size() && i < rp->second.size(); ++i) {
         if (!rp->second[i].depth) continue;
@@ -1746,6 +1850,9 @@ void beginRenderPass(Dev* d, VkCommandBuffer cb, const VkRenderPassBeginInfo* bi
   // copy-extend: a pass that does not LOAD depth (CLEAR, DONT_CARE, NONE) starts from no scene depth
   p.noExtend = p.depth && att.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD;
   beginPass(s, p);
+  if (d->traceOn.load(std::memory_order_relaxed))
+    traceLine(d, "B rp cb=%p col=%p depth=%p clear=%d area=%ux%u\n", (void*)cb, (void*)s->trCol, (void*)p.depth,
+              int(p.cleared), bi->renderArea.extent.width, bi->renderArea.extent.height);
 }
 
 void endRenderPass(Dev* d, VkCommandBuffer cb) {
@@ -1811,6 +1918,10 @@ void beginRendering(Dev* d, VkCommandBuffer cb, const VkRenderingInfo* ri) {
         noLoad = a->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD;
       }
     }
+    s->trCol = VK_NULL_HANDLE;
+    if (d->trace && ri->pColorAttachments)
+      for (uint32_t i = 0; i < ri->colorAttachmentCount && !s->trCol; ++i)
+        if (auto tv = d->trViews.find(ri->pColorAttachments[i].imageView); tv != d->trViews.end()) s->trCol = tv->second;
     if (!d->colViews.empty() && ri->pColorAttachments)
       for (uint32_t i = 0; i < ri->colorAttachmentCount; ++i) {
         auto cv = d->colViews.find(ri->pColorAttachments[i].imageView);
@@ -1822,6 +1933,10 @@ void beginRendering(Dev* d, VkCommandBuffer cb, const VkRenderingInfo* ri) {
   p.cleared = p.depth && cleared && !(ri->flags & VK_RENDERING_RESUMING_BIT);
   p.noExtend = p.depth && noLoad && !(ri->flags & VK_RENDERING_RESUMING_BIT);
   beginPass(s, p);
+  if (d->traceOn.load(std::memory_order_relaxed))
+    traceLine(d, "B dyn cb=%p col=%p n=%u depth=%p clear=%d flags=%x area=%ux%u\n", (void*)cb, (void*)s->trCol,
+              ri->colorAttachmentCount, (void*)p.depth, int(p.cleared), unsigned(ri->flags), ri->renderArea.extent.width,
+              ri->renderArea.extent.height);
 }
 
 // Depth (and chosen colour targets) must survive the pass: STORE_OP_DONT_CARE -> STORE.
@@ -1848,6 +1963,18 @@ bool preBeginRendering(Dev* d, CbState* s, const VkRenderingInfo* ri, bool khr) 
   if (!ri->pColorAttachments) return false;
   {
     std::shared_lock lk(d->m);
+    // A pass into a swapchain image that is not the UI image is the present blit (DXVK): the frame's
+    // recording is over. Stop carrying its boundary state, because DXVK may record the next frame's
+    // command buffers before this frame's vkQueuePresentKHR (TF2 native: the next scene otherwise
+    // continues as "after the post composite" with this frame's snapshot already taken).
+    if (d->blitEnd && !d->swapViews.empty())
+      for (uint32_t i = 0; i < ri->colorAttachmentCount; ++i)
+        if (auto pv = d->swapViews.find(ri->pColorAttachments[i].imageView);
+            pv != d->swapViews.end() &&
+            pv->second != d->preUiImg.load(std::memory_order_relaxed)) {
+          d->frameEpoch.fetch_add(1, std::memory_order_relaxed);  // the cb's next draw resets its state
+          break;
+        }
     for (uint32_t i = 0; i < ri->colorAttachmentCount && !s->preCol; ++i) {
       auto pv = d->preViews.find(ri->pColorAttachments[i].imageView);
       if (pv != d->preViews.end() && preMatchesLocked(d, pv->second)) {
@@ -2554,6 +2681,16 @@ VKAPI_ATTR void VKAPI_CALL CmdSetDepthTestEnable(VkCommandBuffer cb, VkBool32 on
   if (CbState* s = cbState(d, cb)) s->depthTest = on ? 1 : 0;
   d->CmdSetDepthTestEnable(cb, on);
 }
+VKAPI_ATTR void VKAPI_CALL CmdSetDepthCompareOp(VkCommandBuffer cb, VkCompareOp op) {
+  Dev* d = dev(cb);
+  if (CbState* s = cbState(d, cb)) s->dynCmp = int8_t(op);
+  d->CmdSetDepthCompareOp(cb, op);
+}
+VKAPI_ATTR void VKAPI_CALL CmdSetDepthCompareOpEXT(VkCommandBuffer cb, VkCompareOp op) {
+  Dev* d = dev(cb);
+  if (CbState* s = cbState(d, cb)) s->dynCmp = int8_t(op);
+  d->CmdSetDepthCompareOpEXT(cb, op);
+}
 VKAPI_ATTR void VKAPI_CALL CmdSetDepthTestEnableEXT(VkCommandBuffer cb, VkBool32 on) {
   Dev* d = dev(cb);
   if (CbState* s = cbState(d, cb)) s->depthTest = on ? 1 : 0;
@@ -2562,6 +2699,7 @@ VKAPI_ATTR void VKAPI_CALL CmdSetDepthTestEnableEXT(VkCommandBuffer cb, VkBool32
 
 // ---------------------------------------------------------------- pre-UI grab (recording threads)
 
+// Static depth test of a pipeline (1/0, -1 dynamic, -2 unknown); libraries under pipeM (shared).
 int8_t pipeStaticDepth(Dev* d, const VkGraphicsPipelineCreateInfo& ci) {
   if (ci.pDynamicState)
     for (uint32_t i = 0; i < ci.pDynamicState->dynamicStateCount; ++i)
@@ -2570,27 +2708,260 @@ int8_t pipeStaticDepth(Dev* d, const VkGraphicsPipelineCreateInfo& ci) {
   for (auto* n = static_cast<const VkBaseInStructure*>(ci.pNext); n; n = n->pNext)
     if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) {
       auto* l = reinterpret_cast<const VkPipelineLibraryCreateInfoKHR*>(n);
-      std::shared_lock lk(d->pipeM);
       for (uint32_t i = 0; i < l->libraryCount; ++i) {
-        auto it = d->pipeDepth.find(l->pLibraries[i]);
-        if (it != d->pipeDepth.end() && it->second != -2) return it->second;
+        auto it = d->pipes.find(l->pLibraries[i]);
+        if (it != d->pipes.end() && it->second.depth != -2) return it->second.depth;
       }
     }
   return -2;
+}
+
+// ---- engine profile: shader modules (recognition, dumps, replacement) ----
+
+// Analyse one SPIR-V module: roles under the active engine, fingerprint vote, dump.
+Dev::ModInfo shaderSeen(Dev* d, const uint32_t* code, size_t bytes, eng::SpvInfo* keep = nullptr) {
+  Dev::ModInfo mi;
+  eng::SpvInfo si = eng::analyseSpirv(code, bytes / 4);
+  if (!si.valid) return mi;
+  mi.hash = si.hash;
+  mi.stages = si.stages;
+  std::string why;
+  mi.role = eng::matchRoles(d->rules, d->engine, si, &why);
+  bool fp = false;
+  if (d->engine == eng::Engine::Unknown)
+    for (const eng::ShaderRule& r : d->rules)
+      if (r.fingerprint && r.engine != eng::Engine::Unknown && eng::ruleMatches(r, r.engine, si)) {
+        std::unique_lock lk(d->pipeM);
+        d->fpVote.add(r.engine, si.hash);
+        fp = true;
+      }
+  if (fp) {
+    eng::Engine w;
+    {
+      std::shared_lock lk(d->pipeM);
+      w = d->fpVote.winner();
+    }
+    if (w != eng::Engine::Unknown && d->engine == eng::Engine::Unknown) {
+      d->engine = w;  // benign race: only ever set once from Unknown, read relaxed by recorders
+      d->uiRule = std::any_of(d->rules.begin(), d->rules.end(), [&](const eng::ShaderRule& r) {
+        return eng::has(r.role, eng::Role::UiStart) && (r.engine == w || r.engine == eng::Engine::Unknown);
+      });
+      refrakt::log(Level::Info, "engine profile: %s (shader fingerprints); shaders created earlier keep no role",
+                   eng::engineName(w));
+    }
+  }
+  if (mi.role != eng::Role::None) {
+    d->roleModsN.fetch_add(1, std::memory_order_relaxed);
+    if (d->debug)
+      refrakt::log(Level::Info, "engine profile: shader %016llx (%u words, %u tex reads) = %s (rule %s)",
+                   (unsigned long long)si.hash, si.words, si.texReads, eng::roleNames(mi.role).c_str(), why.c_str());
+  }
+  if (!d->shaderDump.empty()) {
+    char path[512];
+    std::snprintf(path, sizeof path, "%s/%016llx.spv", d->shaderDump.c_str(), (unsigned long long)si.hash);
+    struct stat st{};
+    if (stat(path, &st) != 0)
+      if (FILE* f = std::fopen(path, "wb")) {
+        std::fwrite(code, 1, bytes, f);
+        std::fclose(f);
+        std::snprintf(path, sizeof path, "%s/modules.tsv", d->shaderDump.c_str());
+        if (FILE* t = std::fopen(path, "a")) {
+          std::fprintf(t, "%016llx\t%x\t%u\t%u\t%zu\t%s\t%s\n", (unsigned long long)si.hash, si.stages, si.words,
+                       si.texReads, si.fconsts.size(), eng::roleNames(mi.role).c_str(),
+                       si.entries.empty() ? "" : si.entries[0].c_str());
+          std::fclose(t);
+        }
+      }
+  }
+  if (keep) *keep = std::move(si);
+  return mi;
+}
+
+// REFRAKT_SHADER_REPLACE=dir: dir/<hash>.spv replaces the module with that hash when it has
+// the same stages and entry points. Returns the words to use (empty: keep the original).
+std::vector<uint32_t> shaderReplacement(Dev* d, const eng::SpvInfo& si) {
+  if (d->shaderReplace.empty() || !si.valid) return {};
+  char path[512];
+  std::snprintf(path, sizeof path, "%s/%016llx.spv", d->shaderReplace.c_str(), (unsigned long long)si.hash);
+  FILE* f = std::fopen(path, "rb");
+  if (!f) return {};
+  std::vector<uint32_t> w;
+  std::fseek(f, 0, SEEK_END);
+  const long n = std::ftell(f);
+  std::fseek(f, 0, SEEK_SET);
+  if (n > 0 && n < (64 << 20) && n % 4 == 0) {
+    w.resize(size_t(n) / 4);
+    if (std::fread(w.data(), 1, size_t(n), f) != size_t(n)) w.clear();
+  }
+  std::fclose(f);
+  const std::string why = eng::replacementProblem(si, w.data(), w.size() * 4);
+  if (!why.empty()) {
+    refrakt::log(Level::Warn, "shader replace: %s ignored (%s); the game's shader is used", path, why.c_str());
+    return {};
+  }
+  return w;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* ci,
+                                                  const VkAllocationCallbacks* alloc, VkShaderModule* out) {
+  Dev* d = dev(device);
+  eng::SpvInfo si;
+  const Dev::ModInfo mi = shaderSeen(d, ci->pCode, ci->codeSize, d->shaderReplace.empty() ? nullptr : &si);
+  VkResult r = VK_ERROR_UNKNOWN;
+  bool replaced = false;
+  if (const std::vector<uint32_t> w = shaderReplacement(d, si); !w.empty()) {
+    VkShaderModuleCreateInfo m = *ci;
+    m.pCode = w.data();
+    m.codeSize = w.size() * 4;
+    r = d->CreateShaderModule(device, &m, alloc, out);
+    replaced = r == VK_SUCCESS;
+    if (replaced) {
+      d->replacedN.fetch_add(1, std::memory_order_relaxed);
+      refrakt::log(Level::Info, "shader replace: %016llx replaced", (unsigned long long)mi.hash);
+    } else {
+      refrakt::log(Level::Warn, "shader replace: %016llx failed to create (%d); the game's shader is used",
+                   (unsigned long long)mi.hash, int(r));
+    }
+  }
+  if (!replaced) r = d->CreateShaderModule(device, ci, alloc, out);  // fail-open
+  if (r == VK_SUCCESS && out && *out && mi.hash) {
+    std::unique_lock lk(d->pipeM);
+    d->modules[*out] = mi;
+  }
+  return r;
+}
+VKAPI_ATTR void VKAPI_CALL DestroyShaderModule(VkDevice device, VkShaderModule m, const VkAllocationCallbacks* alloc) {
+  Dev* d = dev(device);
+  if (m) {
+    std::unique_lock lk(d->pipeM);
+    d->modules.erase(m);
+  }
+  d->DestroyShaderModule(device, m, alloc);
+}
+
+// Static depth compare op (-1 dynamic, -2 unknown).
+int8_t pipeStaticCmp(const VkGraphicsPipelineCreateInfo& ci) {
+  if (ci.pDynamicState)
+    for (uint32_t i = 0; i < ci.pDynamicState->dynamicStateCount; ++i)
+      if (ci.pDynamicState->pDynamicStates[i] == VK_DYNAMIC_STATE_DEPTH_COMPARE_OP) return -1;
+  return ci.pDepthStencilState ? int8_t(ci.pDepthStencilState->depthCompareOp) : int8_t(-2);
+}
+
+// Roles and shader hashes of a pipeline from its stages (modules, inline SPIR-V) and libraries.
+Dev::PipeInfo pipeInfoOf(Dev* d, const VkGraphicsPipelineCreateInfo& ci) {
+  Dev::PipeInfo pi;
+  pi.cmp = pipeStaticCmp(ci);
+  auto addStage = [&](uint32_t stage, const Dev::ModInfo& m) {
+    pi.role = pi.role | m.role;
+    if (stage & VK_SHADER_STAGE_VERTEX_BIT) pi.vs = m.hash;
+    if (stage & VK_SHADER_STAGE_FRAGMENT_BIT) pi.fs = m.hash;
+  };
+  for (uint32_t i = 0; ci.pStages && i < ci.stageCount; ++i) {
+    const VkPipelineShaderStageCreateInfo& st = ci.pStages[i];
+    if (st.module) {
+      std::shared_lock lk(d->pipeM);
+      auto it = d->modules.find(st.module);
+      if (it != d->modules.end()) addStage(st.stage, it->second);
+      continue;
+    }
+    for (auto* n = static_cast<const VkBaseInStructure*>(st.pNext); n; n = n->pNext)
+      if (n->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {  // maintenance5 / GPL inline module
+        auto* m = reinterpret_cast<const VkShaderModuleCreateInfo*>(n);
+        addStage(st.stage, shaderSeen(d, m->pCode, m->codeSize));
+      }
+  }
+  pi.depth = -2;
+  {
+    std::shared_lock lk(d->pipeM);
+    pi.depth = pipeStaticDepth(d, ci);
+    for (auto* n = static_cast<const VkBaseInStructure*>(ci.pNext); n; n = n->pNext)
+      if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) {
+        auto* l = reinterpret_cast<const VkPipelineLibraryCreateInfoKHR*>(n);
+        for (uint32_t i = 0; i < l->libraryCount; ++i) {
+          auto it = d->pipes.find(l->pLibraries[i]);
+          if (it == d->pipes.end()) continue;
+          pi.role = pi.role | it->second.role;
+          if (pi.cmp == -2) pi.cmp = it->second.cmp;
+          if (it->second.vs) pi.vs = it->second.vs;
+          if (it->second.fs) pi.fs = it->second.fs;
+        }
+      }
+  }
+  return pi;
+}
+
+// Inline SPIR-V (pNext VkShaderModuleCreateInfo) with a replacement file: a patched copy of
+// the create infos. Returns false when nothing is replaced.
+bool inlineReplace(Dev* d, uint32_t n, const VkGraphicsPipelineCreateInfo* ci,
+                   std::vector<VkGraphicsPipelineCreateInfo>& cis, std::vector<VkPipelineShaderStageCreateInfo>& stages,
+                   std::vector<VkShaderModuleCreateInfo>& mods, std::vector<std::vector<uint32_t>>& code) {
+  if (d->shaderReplace.empty()) return false;
+  size_t total = 0;
+  for (uint32_t i = 0; i < n; ++i) total += ci[i].stageCount;
+  stages.clear();
+  stages.reserve(total);
+  mods.clear();
+  mods.reserve(total);
+  code.clear();
+  code.reserve(total);
+  cis.assign(ci, ci + n);
+  bool any = false;
+  for (uint32_t i = 0; i < n; ++i) {
+    const size_t base = stages.size();
+    for (uint32_t k = 0; k < ci[i].stageCount; ++k) {
+      VkPipelineShaderStageCreateInfo st = ci[i].pStages[k];
+      if (!st.module && st.pNext) {
+        auto* m = static_cast<const VkBaseInStructure*>(st.pNext);
+        if (m->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {  // only a first-in-chain module is patched
+          auto* mc = reinterpret_cast<const VkShaderModuleCreateInfo*>(m);
+          const eng::SpvInfo si = eng::analyseSpirv(mc->pCode, mc->codeSize / 4);
+          std::vector<uint32_t> w = shaderReplacement(d, si);
+          if (!w.empty()) {
+            code.push_back(std::move(w));
+            VkShaderModuleCreateInfo nm = *mc;
+            nm.pCode = code.back().data();
+            nm.codeSize = code.back().size() * 4;
+            mods.push_back(nm);
+            st.pNext = &mods.back();
+            any = true;
+          }
+        }
+      }
+      stages.push_back(st);
+    }
+    cis[i].pStages = stages.data() + base;
+  }
+  return any;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t n,
                                                        const VkGraphicsPipelineCreateInfo* ci,
                                                        const VkAllocationCallbacks* alloc, VkPipeline* out) {
   Dev* d = dev(device);
-  VkResult r = d->CreateGraphicsPipelines(device, cache, n, ci, alloc, out);
+  VkResult r = VK_ERROR_UNKNOWN;
+  bool done = false;
+  {
+    thread_local std::vector<VkGraphicsPipelineCreateInfo> cis;
+    thread_local std::vector<VkPipelineShaderStageCreateInfo> stages;
+    thread_local std::vector<VkShaderModuleCreateInfo> mods;
+    thread_local std::vector<std::vector<uint32_t>> code;
+    if (inlineReplace(d, n, ci, cis, stages, mods, code)) {
+      r = d->CreateGraphicsPipelines(device, cache, n, cis.data(), alloc, out);
+      done = r >= 0;
+      if (done) d->replacedN.fetch_add(1, std::memory_order_relaxed);
+      else
+        refrakt::log(Level::Warn, "shader replace: pipeline with replaced inline SPIR-V failed (%d); game's shaders used",
+                     int(r));
+    }
+  }
+  if (!done) r = d->CreateGraphicsPipelines(device, cache, n, ci, alloc, out);  // fail-open
   if (r >= 0 && out) {
-    thread_local std::vector<int8_t> v;
+    thread_local std::vector<Dev::PipeInfo> v;
     v.resize(n);
-    for (uint32_t i = 0; i < n; ++i) v[i] = out[i] ? pipeStaticDepth(d, ci[i]) : -2;
+    for (uint32_t i = 0; i < n; ++i) v[i] = out[i] ? pipeInfoOf(d, ci[i]) : Dev::PipeInfo{};
     std::unique_lock lk(d->pipeM);
     for (uint32_t i = 0; i < n; ++i)
-      if (out[i]) d->pipeDepth[out[i]] = v[i];
+      if (out[i]) d->pipes[out[i]] = v[i];
   }
   return r;
 }
@@ -2598,7 +2969,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyPipeline(VkDevice device, VkPipeline p, const 
   Dev* d = dev(device);
   if (p) {
     std::unique_lock lk(d->pipeM);
-    d->pipeDepth.erase(p);
+    d->pipes.erase(p);
   }
   d->DestroyPipeline(device, p, alloc);
 }
@@ -2607,8 +2978,19 @@ VKAPI_ATTR void VKAPI_CALL CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoi
   if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS)
     if (CbState* s = cbState(d, cb)) {
       std::shared_lock lk(d->pipeM);
-      auto it = d->pipeDepth.find(p);
-      s->pipeDepth = it == d->pipeDepth.end() ? int8_t(-2) : it->second;
+      auto it = d->pipes.find(p);
+      if (it == d->pipes.end()) {
+        s->pipeDepth = -2;
+        s->pipeCmp = -2;
+        s->pipeRole = eng::Role::None;
+        s->pipeVs = s->pipeFs = 0;
+      } else {
+        s->pipeDepth = it->second.depth;
+        s->pipeCmp = it->second.cmp;
+        s->pipeRole = it->second.role;
+        s->pipeVs = it->second.vs;
+        s->pipeFs = it->second.fs;
+      }
     }
   d->CmdBindPipeline(cb, bp, p);
 }
@@ -2662,11 +3044,26 @@ void preSnapshot(Dev* d, VkCommandBuffer cb, CbState* s, int k) {
                                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
   v.CmdPipelineBarrier(cb, att | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, att | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb,
                        0, nullptr, 2, b);
-  VkImageCopy r{};
-  r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-  r.dstSubresource = r.srcSubresource;
-  r.extent = {ext.width, ext.height, 1};
-  v.CmdCopyImage(cb, s->preCol, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tgt, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+  VkFormat srcFmt = VK_FORMAT_UNDEFINED;
+  {
+    std::shared_lock lk(d->m);
+    if (auto it = d->preImages.find(s->preCol); it != d->preImages.end()) srcFmt = it->second.format;
+  }
+  if (preUiNeedsBlit(srcFmt, d->preFmt)) {  // 10-bit backbuffer -> 8-bit snapshot (same size: no filtering)
+    VkImageBlit bl{};
+    bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    bl.dstSubresource = bl.srcSubresource;
+    bl.srcOffsets[1] = {int32_t(ext.width), int32_t(ext.height), 1};
+    bl.dstOffsets[1] = bl.srcOffsets[1];
+    v.CmdBlitImage(cb, s->preCol, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tgt, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
+                   VK_FILTER_NEAREST);
+  } else {
+    VkImageCopy r{};
+    r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.dstSubresource = r.srcSubresource;
+    r.extent = {ext.width, ext.height, 1};
+    v.CmdCopyImage(cb, s->preCol, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tgt, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+  }
   b[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
   b[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
   b[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -2694,18 +3091,67 @@ void preSnapshot(Dev* d, VkCommandBuffer cb, CbState* s, int k) {
   d->preSplitsN.fetch_add(1, std::memory_order_relaxed);
 }
 
-inline void preDraw(Dev* d, VkCommandBuffer cb, CbState* s) {
+void traceDraw(Dev* d, VkCommandBuffer cb, CbState* s, PreDraw c, int dt, uint32_t n, int bnd) {
+  ImgInfo ci{};
+  {
+    std::shared_lock lk(d->m);
+    if (auto it = d->trImages.find(s->trCol); it != d->trImages.end()) ci = it->second;
+  }
+  const VkImage ui = d->preUiImg.load(std::memory_order_relaxed);
+  const char* cls = c == PreDraw::Scene ? "scene" : c == PreDraw::Candidate ? "cand" : "other";
+  VkRect2D vr = s->vpN ? viewportRect(s->vp[0]) : VkRect2D{};
+  traceLine(d,
+            "D cb=%p col=%p %ux%u f%d%s depth=%p%s dt=%d cmp=%d cls=%s bnd=%d j=%u posts=%u n=%u vp=%dx%d+%d+%d vs=%016llx "
+            "fs=%016llx role=%s\n",
+            (void*)cb, (void*)s->trCol, ci.extent.width, ci.extent.height, int(ci.format),
+            s->trCol && s->trCol == ui ? "(ui)" : "", (void*)s->cur.depth,
+            s->cur.depth && s->cur.depth == d->mainDepth.load(std::memory_order_relaxed) ? "(main)" : "", dt,
+            s->pipeCmp >= 0 ? s->pipeCmp : s->dynCmp, cls, bnd,
+            s->bnd.j, s->bnd.posts, n, int(vr.extent.width), int(vr.extent.height), vr.offset.x, vr.offset.y,
+            (unsigned long long)s->pipeVs, (unsigned long long)s->pipeFs, eng::roleNames(s->pipeRole).c_str());
+}
+
+inline void preDraw(Dev* d, VkCommandBuffer cb, CbState* s, uint32_t n) {
+  if (const uint64_t fe = d->frameEpoch.load(std::memory_order_relaxed); s->bndEpoch != fe) {
+    // a new frame started after this cb began (present blit / present): continue that frame's state
+    s->bndEpoch = fe;
+    if (d->bndSerial.load(std::memory_order_relaxed) == fe) {
+      s->bnd = eng::BoundaryState::unpack(d->bndCarry.load(std::memory_order_relaxed));
+      s->preSceneCol = d->sceneColCarry.load(std::memory_order_relaxed);
+    } else {
+      s->bnd = {};
+      s->preSceneCol = VK_NULL_HANDLE;
+    }
+  }
   const VkImage main = d->mainDepth.load(std::memory_order_relaxed);
-  const int dt = s->pipeDepth >= 0 ? s->pipeDepth : s->depthTest;
-  const PreDraw c = classifyPreDraw(s->inPass, main && s->cur.depth == main, dt, s->preHasDepth, s->preCol != nullptr);
+  const int dt = effDepthTest(s);
+  PreDraw c = classifyPreDraw(s->inPass, main && s->cur.depth == main, dt, s->preHasDepth, s->preCol != nullptr);
+  // once the post composite finished the scene, depth-tested draws are UI (Source's VGUI clears depth
+  // and draws the crosshair / HUD with LEQUAL) and must not re-arm the search
+  if (c == PreDraw::Scene && s->bnd.sceneEnded() && s->preCol) c = PreDraw::Candidate;
+  const bool tr = d->traceOn.load(std::memory_order_relaxed);
+  if (eng::has(s->pipeRole, eng::Role::UiStart)) d->uiDrawsN.fetch_add(1, std::memory_order_relaxed);
+  auto carry = [&] {
+    d->bndCarry.store(s->bnd.pack(), std::memory_order_relaxed);
+    d->sceneColCarry.store(s->preSceneCol, std::memory_order_relaxed);
+    d->bndSerial.store(s->bndEpoch, std::memory_order_relaxed);
+  };
   if (c == PreDraw::Scene) {
-    s->preArmed = true;
-    s->preJ = 0;
+    s->bnd.scene();
     s->preSceneCol = s->preCol;
     s->preAfter.clear();
+    carry();
+    if (tr) traceDraw(d, cb, s, c, dt, n, -1);
     return;
   }
-  if (c != PreDraw::Candidate || !s->preArmed) return;
+  if (c != PreDraw::Candidate || !s->bnd.armed) {
+    if (s->bnd.armed && !s->bnd.small && s->inPass && d->postAfterSmall) {  // bloom / blur work after the scene
+      eng::noteTarget(s->bnd, s->cur.area.extent.width, s->cur.area.extent.height, d->preExt.width, d->preExt.height);
+      if (s->bnd.small) carry();
+    }
+    if (tr) traceDraw(d, cb, s, c, dt, n, -1);
+    return;
+  }
   {
     auto it = std::find_if(s->preAfter.begin(), s->preAfter.end(), [&](auto& e) { return e.first == s->preCol; });
     if (it == s->preAfter.end()) s->preAfter.push_back({s->preCol, 1});
@@ -2714,16 +3160,28 @@ inline void preDraw(Dev* d, VkCommandBuffer cb, CbState* s) {
   // The UI goes on top of the image that gets the most draws after the scene (Source: the
   // backbuffer, which also receives the bloom/tonemap composite of the scene RT; DXVK's
   // present blit into the swapchain image is a single draw). Until that is known: the
-  // scene's own target.
+  // scene's own target. When the scene target is snapshot-compatible, only draws into it
+  // count (Source: bloom / FullFrameFB copies in other full-size targets are not boundaries).
   const VkImage ui = d->preUiImg.load(std::memory_order_relaxed);
-  if (ui ? s->preCol != ui : (s->preSceneCol && s->preCol != s->preSceneCol)) return;
-  // the UI goes on top of the image the scene was drawn into: when the scene target is
-  // snapshot-compatible, only draws into it count (Source: bloom / FullFrameFB copies in
-  // other full-size targets are not boundaries)
-  if (s->preSceneCol && s->preCol != s->preSceneCol) return;
+  if ((ui ? s->preCol != ui : (s->preSceneCol && s->preCol != s->preSceneCol)) ||
+      (s->preSceneCol && s->preCol != s->preSceneCol)) {
+    if (tr) traceDraw(d, cb, s, c, dt, n, -1);
+    return;
+  }
+  // Engine profile: a recognised post composite (ScenePost) re-arms the search, so boundary k
+  // counts from the end of the post pass; with a UiStart rule only the UI shader starts it.
+  const bool wasPost = s->bnd.posts;
+  const int j = eng::boundaryIndex(s->bnd, s->pipeRole, d->uiRule, d->postAfterSmall);
+  if (s->bnd.posts != wasPost) d->postDrawsN.fetch_add(1, std::memory_order_relaxed);
+  carry();
+  if (tr) traceDraw(d, cb, s, c, dt, n, j);
   const int k = d->preK.load(std::memory_order_relaxed);
-  if (k < 0) return;
-  if (int(s->preJ++) == k) preSnapshot(d, cb, s, k);
+  if (j < 0 || k < 0) return;
+  if (j == k && !s->bnd.snapped) {
+    preSnapshot(d, cb, s, k);
+    s->bnd.snapped = s->preSnapSlot >= 0;
+    carry();
+  }
 }
 
 inline void countDraw(Dev* d, VkCommandBuffer cb, uint32_t n) {
@@ -2739,7 +3197,7 @@ inline void countDraw(Dev* d, VkCommandBuffer cb, uint32_t n) {
     }
     camDraw(d, s);
     if (d->jitOn) jitDraw(d, cb, s);
-    if (d->preOn) preDraw(d, cb, s);
+    if (d->preOn) preDraw(d, cb, s, n);
   }
 }
 
@@ -2833,6 +3291,8 @@ void submitted(Dev* d, uint32_t n, const VkCommandBuffer* cbs) {
   int camState = -1;  // -1 no copy, 0 copy without camera, 1 camera
   int jitState = -1;
   float jit[2] = {0, 0};
+  if (d->traceOn.load(std::memory_order_relaxed))
+    for (uint32_t i = 0; i < n; ++i) traceLine(d, "S cb=%p\n", (void*)cbs[i]);
   for (uint32_t i = 0; i < n; ++i) {
     CbState* s = cbState(d, cbs[i]);
     if (!s) continue;
@@ -2847,7 +3307,7 @@ void submitted(Dev* d, uint32_t n, const VkCommandBuffer* cbs) {
       jit[1] = s->copyJit[1];
       s->copyJitOk = false;
     }
-    if (s->preArmed && !s->preAfter.empty()) {
+    if (s->bnd.armed && !s->preAfter.empty()) {
       auto best = std::max_element(s->preAfter.begin(), s->preAfter.end(),
                                    [](auto& a, auto& b) { return a.second < b.second; });
       if (best->second >= 2) d->preUiImg.store(best->first, std::memory_order_relaxed);
@@ -4348,6 +4808,88 @@ const VkPresentInfoKHR* present(Dev* d, VkQueue queue, uint32_t family, const Vk
 
 // ---------------------------------------------------------------- public
 
+// Engine profile: engine from names (REFRAKT_ENGINE overrides), built-in + user rules,
+// shader dump / replacement dirs, the draw trace.
+void engineProfileInit(Dev* d) {
+  std::string cmd0;
+  if (FILE* f = std::fopen("/proc/self/cmdline", "rb")) {
+    char buf[1024] = {};
+    const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
+    std::fclose(f);
+    cmd0.assign(buf, strnlen(buf, n));
+  }
+  const InstanceData* inst = d->dd->inst;
+  eng::EngineHints h;
+  h.process = procName();
+  h.appName = inst ? std::string_view(inst->appName) : std::string_view();
+  h.engineName = inst ? std::string_view(inst->engineName) : std::string_view();
+  h.exePath = cmd0;
+  d->engine = eng::detectEngine(h);
+  const char* forced = std::getenv("REFRAKT_ENGINE");
+  if (forced && *forced) d->engine = eng::engineFromName(forced);  // "none" -> Unknown
+  d->rules = eng::builtinRules();
+  std::string rulesPath;
+  if (const char* e = std::getenv("REFRAKT_ENGINE_RULES"); e && *e) rulesPath = e;
+  else rulesPath = (std::filesystem::path(refrakt::defaultConfigPath()).parent_path() / "engine_rules.txt").string();
+  if (FILE* f = std::fopen(rulesPath.c_str(), "rb")) {
+    std::string text;
+    char buf[4096];
+    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) text.append(buf, n);
+    std::fclose(f);
+    int bad = 0;
+    std::vector<eng::ShaderRule> user = eng::parseRules(text, &bad);
+    refrakt::log(bad ? Level::Warn : Level::Info, "engine profile: %zu user rules from %s (%d bad lines skipped)",
+                 user.size(), rulesPath.c_str(), bad);
+    d->rules.insert(d->rules.end(), user.begin(), user.end());
+  }
+  d->uiRule = std::any_of(d->rules.begin(), d->rules.end(), [&](const eng::ShaderRule& r) {
+    return eng::has(r.role, eng::Role::UiStart) && r.engine == d->engine && d->engine != eng::Engine::Unknown;
+  });
+  d->postAfterSmall = d->engine == eng::Engine::Source;
+  if (const char* e = std::getenv("REFRAKT_PREUI_POST_RULE"); e && (*e == '0' || *e == '1')) d->postAfterSmall = *e == '1';
+  if (const char* e = std::getenv("REFRAKT_PREUI_HARD"); e && *e == '1') d->preHardMask = true;
+  d->blitEnd = d->engine == eng::Engine::Source || d->engine == eng::Engine::Unreal;
+  if (d->postAfterSmall || d->uiRule) d->preTrack.setGoodMax(PreUiTracker::kGoodMaxProfile);
+  // UE: the first Slate draw into the backbuffer is the game viewport composite (it copies the
+  // tonemapped scene in), so the snapshot goes right after it: k 1, never later
+  // Large translucent UMG overlays (Palworld's frost vignette: 77 % of pixels) are UI too; with a
+  // recognised UI start and the hard mask they stay the game's own pixels, so only near-full-screen
+  // menus (97-99 %) are rejected.
+  if (d->engine == eng::Engine::Unreal && d->uiRule) {
+    d->preTrack.setMaxK(1);
+    d->preTrack.setMinK(1);
+    d->preTrack.setGoodMax(0.9);
+  }
+  if (const double m = envNum("REFRAKT_PREUI_MAX_K", -1.0); m >= 0.0) d->preTrack.setMaxK(int(m));
+  if (const double m = envNum("REFRAKT_PREUI_MIN_K", -1.0); m >= 0.0) d->preTrack.setMinK(int(m));
+  if (const double g = envNum("REFRAKT_PREUI_GOOD_MAX", -1.0); g > 0.0 && g < 1.0) d->preTrack.setGoodMax(g);
+  if (const char* e = std::getenv("REFRAKT_PREUI_BLIT_END"); e && (*e == '0' || *e == '1')) d->blitEnd = *e == '1';
+  if (const char* e = std::getenv("REFRAKT_SHADER_DUMP"); e && *e) {
+    d->shaderDump = e;
+    std::error_code ec;
+    std::filesystem::create_directories(d->shaderDump, ec);
+  }
+  if (const char* e = std::getenv("REFRAKT_SHADER_REPLACE"); e && *e) d->shaderReplace = e;
+  if (const char* e = std::getenv("REFRAKT_ENGINE_TRACE"); e && *e) {
+    // "%p" -> process id: launchers / helper processes (EpicWebHelper, Steam overlay) load the layer too
+    std::string path = e;
+    if (auto at = path.find("%p"); at != std::string::npos) path.replace(at, 2, std::to_string(::getpid()));
+    d->trace = std::fopen(path.c_str(), "a");  // append: a second process must not truncate the first's
+    d->traceAt = uint64_t(std::max(0.0, envNum("REFRAKT_ENGINE_TRACE_AT", 600.0)));
+    d->traceFrames = uint64_t(std::clamp(envNum("REFRAKT_ENGINE_TRACE_FRAMES", 2.0), 1.0, 64.0));
+    d->traceEvery = uint64_t(std::max(0.0, envNum("REFRAKT_ENGINE_TRACE_EVERY", 0.0)));
+  }
+  size_t mine = 0;
+  for (const eng::ShaderRule& r : d->rules) mine += r.engine == d->engine || r.engine == eng::Engine::Unknown;
+  refrakt::log(Level::Info, "engine profile: %s%s (process '%s', app '%s', engine '%s'); %zu rules apply%s%s%s",
+               eng::engineName(d->engine), forced && *forced ? " (REFRAKT_ENGINE)" : "", procName(),
+               inst ? inst->appName.c_str() : "", inst ? inst->engineName.c_str() : "", mine,
+               d->shaderDump.empty() ? "" : ", dumping shaders", d->shaderReplace.empty() ? "" : ", shader replacement on",
+               d->trace ? ", draw trace on" : "");
+  if (d->postAfterSmall)
+    refrakt::log(Level::Info, "engine profile: post composite = first UI-image draw after downscaled (bloom) draws");
+}
+
 void onDeviceCreated(DeviceData* dd) {
   auto d = std::make_unique<Dev>();
   d->dd = dd;
@@ -4362,6 +4904,7 @@ void onDeviceCreated(DeviceData* dd) {
              d->CmdBindPipeline && d->CmdSetDepthTestEnable;
   if (d->preOn) refrakt::log(Level::Info, "injector: pre-UI colour grab on (effects under the HUD; REFRAKT_PREUI=0 off)");
   d->preForceK = int(envNum("REFRAKT_PREUI_K", -1.0));
+  if (d->preOn) engineProfileInit(d.get());
   d->camOn = camEnabled();
   d->zink = dd->inst && isZinkEngine(dd->inst->engineName.c_str());
   if (const char* e = std::getenv("REFRAKT_INJ_FLIP_Y"); e && (*e == '0' || *e == '1')) d->flipMode = *e - '0';
@@ -4438,6 +4981,7 @@ void onDeviceDestroyed(DeviceData* dd) {
   if (d->framesFile) std::fclose(d->framesFile);
   if (d->calibFile) std::fclose(d->calibFile);
   if (d->camDump) std::fclose(d->camDump);
+  if (d->trace) std::fclose(d->trace);
   const auto& v = d->vk();
   if (d->target) freeTarget(d.get(), *d->target);
   freeImage(d.get(), d->engMotion);
@@ -4527,6 +5071,7 @@ void onSwapchainCreated(DeviceData* dd, const VkSwapchainCreateInfoKHR* ci, VkSw
       ii.extent = {s.extent.width, s.extent.height, 1};
       d->preImages[im] = ii;
     }
+  for (VkImage im : s.images) d->swapImgs[im] = 1;
   d->swapchains[sc] = std::move(s);
 }
 
@@ -4543,6 +5088,7 @@ void onSwapchainDestroyed(DeviceData* dd, VkSwapchainKHR sc) {
   if (auto it = d->swapchains.find(sc); it != d->swapchains.end())
     for (VkImage im : it->second.images) {
       d->preImages.erase(im);
+      d->swapImgs.erase(im);
       VkImage cur = im;
       d->preUiImg.compare_exchange_strong(cur, VK_NULL_HANDLE);
     }
@@ -4569,7 +5115,8 @@ void preOnPresent(Dev* d) {
   std::lock_guard lk(d->preM);
   if (d->preSubmitSeq != d->preConsumedSeq) {
     d->preConsumedSeq = d->preSubmitSeq;
-    d->preFrame = {d->preSubmitSlot, d->preSubmitK, d->preTrack.use() && d->preSubmitK == d->preTrack.target()};
+    d->preFrame = {d->preSubmitSlot, d->preSubmitK, d->preTrack.use() && d->preSubmitK == d->preTrack.target(),
+                   d->postAfterSmall || d->uiRule || d->preHardMask};
   } else {
     d->preFrame = {};
     d->preTrack.miss();
@@ -4577,13 +5124,31 @@ void preOnPresent(Dev* d) {
   d->preK.store(d->preTargets[0] ? (d->preForceK >= 0 ? d->preForceK : d->preTrack.target()) : -1,
                 std::memory_order_relaxed);
   d->preSlotRec.fetch_add(1, std::memory_order_relaxed);
+  if (d->trace) {  // REFRAKT_ENGINE_TRACE window: presents [at, at + frames), repeated every traceEvery
+    const uint64_t p = d->prePresents;
+    const uint64_t rel = p >= d->traceAt ? (d->traceEvery ? (p - d->traceAt) % d->traceEvery : p - d->traceAt) : ~0ull;
+    const bool on = rel < d->traceFrames;
+    if (on || d->traceOn.load(std::memory_order_relaxed))
+      traceLine(d, "PRESENT %llu k=%d locked=%d engine=%s\n", (unsigned long long)p, d->preTrack.target(),
+                int(d->preTrack.locked()), eng::engineName(d->engine));
+    const bool was = d->traceOn.exchange(on, std::memory_order_relaxed);
+    if (was && !on) {  // window done: flush (games are usually killed, not closed)
+      std::lock_guard tl(d->traceM);
+      std::fflush(d->trace);
+    }
+  }
+  ++d->prePresents;
+  d->presentSerial.fetch_add(1, std::memory_order_relaxed);
+  if (!d->blitEnd) d->frameEpoch.fetch_add(1, std::memory_order_relaxed);
   const auto now = Clock::now();
   if (d->debug && now - d->preLastLog > std::chrono::seconds(2)) {
     d->preLastLog = now;
-    refrakt::log(Level::Info, "pre-UI: k=%d locked=%d good=%d bad=%d snaps(splits)=%llu no-split=%llu frame slot=%d use=%d",
+    refrakt::log(Level::Info, "pre-UI: k=%d locked=%d good=%d bad=%d snaps(splits)=%llu no-split=%llu frame slot=%d use=%d"
+                 " | engine %s: %llu role shaders, draws post %llu ui %llu",
                  d->preTrack.target(), d->preTrack.locked(), d->preTrack.good(), d->preTrack.bad(),
                  (unsigned long long)d->preSplitsN.load(), (unsigned long long)d->preNoSplitN.load(), d->preFrame.slot,
-                 d->preFrame.use);
+                 d->preFrame.use, eng::engineName(d->engine), (unsigned long long)d->roleModsN.load(),
+                 (unsigned long long)d->postDrawsN.load(), (unsigned long long)d->uiDrawsN.load());
   }
 }
 

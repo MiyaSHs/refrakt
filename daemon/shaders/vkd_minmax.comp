@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: MIT-0
+// refraktd Vulkan depth backend: min/max of the raw depth (order-preserving uint keys, NaN skipped).
+#version 460
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint n; } pc;
+layout(std430, binding = 0) readonly buffer BufV { float v[]; };
+layout(std430, binding = 1) buffer BufMM { uint mm[2]; };
+shared uint smin[256], smax[256];
+uint fkey(float f) {
+  uint u = floatBitsToUint(f);
+  return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+}
+void main() {
+  uint t = gl_LocalInvocationIndex, lo = 0xffffffffu, hi = 0u;
+  for (uint i = gl_GlobalInvocationID.x; i < pc.n; i += gl_NumWorkGroups.x * 256u) {
+    float f = v[i];
+    if (f == f) {
+      uint k = fkey(f);
+      lo = min(lo, k);
+      hi = max(hi, k);
+    }
+  }
+  smin[t] = lo;
+  smax[t] = hi;
+  barrier();
+  for (uint s = 128u; s > 0u; s >>= 1) {
+    if (t < s) {
+      smin[t] = min(smin[t], smin[t + s]);
+      smax[t] = max(smax[t], smax[t + s]);
+    }
+    barrier();
+  }
+  if (t == 0u) {
+    atomicMin(mm[0], smin[0]);
+    atomicMax(mm[1], smax[0]);
+  }
+}

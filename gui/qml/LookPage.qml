@@ -12,10 +12,10 @@ import QtQuick.Layouts
 Item {
     id: look
     property string selected: ""    // effect whose settings are in the bottom pane
-    // Why AI depth is greyed out: the NVIDIA-only rule, or the real reason on an NVIDIA GPU.
-    readonly property string aiDepthWhy: rk.gpu.vendor === "nvidia" && (rk.gpu.aiDepthReason || "") !== ""
+    // Why AI depth is greyed out (`refrakt gpu --json` reason: no GPU route, or only the slow Vulkan path).
+    readonly property string aiDepthWhy: (rk.gpu.aiDepthReason || "") !== ""
                                          ? rk.gpu.aiDepthReason
-                                         : "NVIDIA GPU required for now (Vulkan backend in progress)"
+                                         : "needs a Vulkan 1.3 GPU with fp16 compute (or NVIDIA with CUDA)"
     readonly property var selectedInfo: {
         if (selected === "") return ({})
         for (const e of rk.enabledEffects) if (e.name === selected) return e
@@ -254,9 +254,19 @@ Item {
                 Layout.leftMargin: Theme.s4
                 Layout.rightMargin: Theme.s4
                 kind: "info"
-                title: "AI depth unavailable on this GPU"
-                text: look.aiDepthWhy + ". Effects that need depth (shadows, haze, focus, GI) are greyed out in Overlay mode; "
+                title: rk.gpu.aiDepthSlow === true ? "AI depth available (slow) on this GPU" : "AI depth unavailable on this GPU"
+                text: (rk.gpu.aiDepthSlow === true ? rk.gpu.aiDepthNote : look.aiDepthWhy + ".")
+                      + " Effects that need depth (shadows, haze, focus, GI) are greyed out in Overlay mode; "
                       + "Inject mode uses the game's own depth and keeps them."
+            }
+            InlineMessage {
+                objectName: "aiDepthVulkanNote"
+                // AMD / Intel: AI depth runs on refraktd's Vulkan backend, untested on that hardware
+                visible: rk.settingVisible("ai_depth") && rk.gpu.aiDepth === true && rk.gpu.aiDepthExperimental === true
+                Layout.leftMargin: Theme.s4
+                Layout.rightMargin: Theme.s4
+                kind: "info"
+                text: rk.gpu.aiDepthNote || ""
             }
             InlineMessage {
                 objectName: "overlayDepthNote"
@@ -412,8 +422,10 @@ Item {
                 }
             }
 
+            // look problems that belong to no row (catalog errors); order warnings
+            // ("X should run after Y") are shown on the row they are about
             Repeater {
-                model: rk.chainWarnings
+                model: orderList.otherWarnings
                 delegate: InlineMessage {
                     required property string modelData
                     Layout.leftMargin: Theme.s4
@@ -450,32 +462,280 @@ Item {
                         wrapMode: Text.WordWrap
                         color: Theme.subtext
                         font.pointSize: Theme.fCaption
-                        text: rk.manualOrder ? "In the order they run (your order): ↑ ↓ to move, × to remove."
-                                             : "In the order they run (sorted automatically). × removes an effect."
+                        text: (rk.manualOrder ? "In the order they run (your order). "
+                                              : "In the order they run (sorted automatically). ")
+                              + "Drag ≡ (or press and hold a row) to move, Alt+↑/↓ with the keyboard; × removes."
                     }
                 }
                 Button {
                     flat: true
                     text: rk.manualOrder ? "Sort automatically" : "Set my own order"
-                    onClicked: rk.setManualOrder(!rk.manualOrder)
+                    onClicked: { orderList.autoSwitched = false; rk.setManualOrder(!rk.manualOrder) }
                 }
             }
-            Repeater {
-                model: rk.enabledEffects
-                delegate: EffectRow {
-                    required property var modelData
+            // A drag in auto order switched to your own order: say so, one click undoes it.
+            InlineMessage {
+                objectName: "customOrderNote"
+                visible: orderList.autoSwitched && rk.manualOrder
+                Layout.leftMargin: Theme.s4
+                Layout.rightMargin: Theme.s4
+                kind: "info"
+                text: "Custom order: automatic sorting is off for this look."
+                Button {
+                    objectName: "customOrderUndo"
+                    text: "Sort automatically"
+                    onClicked: { orderList.autoSwitched = false; rk.setManualOrder(false) }
+                }
+                Button {
+                    text: "Keep"
+                    flat: true
+                    onClicked: orderList.autoSwitched = false
+                }
+            }
+            // Drag & drop: the row follows the pointer, the others slide out of the
+            // way, the gap is the drop indicator; one config write on the drop
+            // (rk.moveTo). A local ListModel mirrors rk.enabledEffects so moves
+            // animate and rows (and keyboard focus) survive a reorder.
+            ListView {
+                id: orderList
+                objectName: "orderList"
+                Layout.fillWidth: true
+                Layout.leftMargin: Theme.s4
+                Layout.rightMargin: Theme.s4
+                Layout.preferredHeight: contentHeight
+                visible: count > 0
+                interactive: false
+                spacing: Theme.s3
+                cacheBuffer: 100000   // every row exists: heights for the drop math, text checks
+                model: ListModel { id: orderModel }
+
+                property string dragName: ""        // row being dragged ("" = none)
+                property int dragFrom: -1
+                property real grabDy: 0             // pointer offset inside the lifted row
+                property real dragY: 0              // lifted row's top (list coordinates)
+                property point dragScene: Qt.point(0, 0)
+                property bool settling: false       // drop animation running
+                property bool autoSwitched: false   // a move switched auto order off
+                property var notes: ({})            // name -> [order warnings]
+                property var otherWarnings: []
+                readonly property var byName: {
+                    const o = {}
+                    for (const e of rk.enabledEffects) o[e.name] = e
+                    return o
+                }
+
+                function names() {
+                    const out = []
+                    for (let i = 0; i < orderModel.count; ++i) out.push(orderModel.get(i).name)
+                    return out
+                }
+                function indexOfName(n) {
+                    for (let i = 0; i < orderModel.count; ++i) if (orderModel.get(i).name === n) return i
+                    return -1
+                }
+                function refreshNotes() {
+                    const w = rk.orderWarnings(names())
+                    notes = w.rows
+                    otherWarnings = w.other
+                }
+                // follow rk.enabledEffects with moves/inserts/removes (no reset)
+                function sync() {
+                    if (dragName !== "") return
+                    const want = rk.enabledEffects.map(e => e.name)
+                    for (let i = 0; i < want.length; ++i) {
+                        let j = -1
+                        for (let k = i; k < orderModel.count; ++k)
+                            if (orderModel.get(k).name === want[i]) { j = k; break }
+                        if (j < 0) orderModel.insert(i, { name: want[i] })
+                        else if (j !== i) orderModel.move(j, i, 1)
+                    }
+                    if (orderModel.count > want.length) orderModel.remove(want.length, orderModel.count - want.length)
+                    refreshNotes()
+                }
+                Component.onCompleted: sync()
+                Connections {
+                    target: rk
+                    function onEffectsChanged() { orderList.sync() }
+                    function onConfigChanged() { if (orderList.dragName === "") orderList.refreshNotes() }
+                }
+
+                // layout top of row i (not the animated position: no jitter while rows slide)
+                function slotTop(i) {
+                    let y = 0
+                    for (let k = 0; k < i; ++k) {
+                        const it = itemAtIndex(k)
+                        y += (it ? it.height : 0) + spacing
+                    }
+                    return y
+                }
+                function commitMove(n, to) {
+                    const wasAuto = !rk.manualOrder
+                    if (rk.moveTo(n, to) && wasAuto) autoSwitched = true
+                }
+                function begin(n, sx, sy) {
+                    if (dragName !== "" || settling) return
+                    const i = indexOfName(n)
+                    if (i < 0) return
+                    const p = contentItem.mapFromItem(null, sx, sy)
+                    dragFrom = i
+                    grabDy = p.y - slotTop(i)
+                    dragScene = Qt.point(sx, sy)
+                    dragY = slotTop(i)
+                    dragName = n
+                }
+                function drag(sx, sy) {
+                    if (dragName === "" || settling) return
+                    dragScene = Qt.point(sx, sy)
+                    follow()
+                }
+                // lifted row under the pointer; swap with a neighbour once its middle is passed
+                function follow() {
+                    const p = contentItem.mapFromItem(null, dragScene.x, dragScene.y)
+                    const cur = indexOfName(dragName)
+                    const me = itemAtIndex(cur)
+                    if (!me) return
+                    dragY = Math.max(-me.height / 2, Math.min(p.y - grabDy, contentHeight - me.height / 2))
+                    const top = dragY, bottom = dragY + me.height
+                    let to = cur
+                    for (let k = cur - 1; k >= 0; --k) {
+                        const o = itemAtIndex(k)
+                        if (o && top < slotTop(k) + o.height / 2) to = k
+                        else break
+                    }
+                    for (let k = cur + 1; to === cur && k < orderModel.count; ++k) {
+                        const o = itemAtIndex(k)
+                        if (o && bottom > slotTop(k) + o.height / 2) to = k
+                        else break
+                    }
+                    if (to !== cur) {
+                        orderModel.move(cur, to, 1)
+                        refreshNotes()   // warnings live while dragging
+                    }
+                }
+                function end(commit) {
+                    if (dragName === "" || settling) return
+                    const n = dragName
+                    if (!commit) {
+                        const cur = indexOfName(n)
+                        if (cur !== dragFrom) orderModel.move(cur, dragFrom, 1)
+                    }
+                    const to = indexOfName(n)
+                    if (commit && to !== dragFrom) commitMove(n, to)
+                    settleAnim.to = slotTop(to)
+                    settling = true
+                    settleAnim.restart()
+                }
+                NumberAnimation {
+                    id: settleAnim
+                    target: orderList
+                    property: "dragY"
+                    duration: 140
+                    easing.type: Easing.OutCubic
+                    onFinished: {
+                        orderList.dragName = ""
+                        orderList.settling = false
+                        orderList.sync()
+                    }
+                }
+                // keyboard / gamepad: Alt+Up/Down or the handle's move mode
+                function moveBy(n, delta) {
+                    if (dragName !== "") return
+                    const i = indexOfName(n)
+                    const j = Math.max(0, Math.min(orderModel.count - 1, i + delta))
+                    if (i < 0 || j === i) return
+                    orderModel.move(i, j, 1)
+                    refreshNotes()
+                    commitMove(n, j)
+                    Qt.callLater(() => { const it = itemAtIndex(indexOfName(n)); if (it) look.revealRow(it) })
+                }
+
+                // autoscroll the page while the lifted row is near its top / bottom edge
+                Timer {
+                    interval: 16
+                    repeat: true
+                    running: orderList.dragName !== "" && !orderList.settling
+                    onTriggered: {
+                        const fl = sv.contentItem
+                        const p = fl.mapFromItem(null, orderList.dragScene.x, orderList.dragScene.y)
+                        const edge = 64
+                        let v = 0
+                        if (p.y < edge) v = -Math.min(1, (edge - p.y) / edge) * 18
+                        else if (p.y > fl.height - edge) v = Math.min(1, (p.y - fl.height + edge) / edge) * 18
+                        if (v === 0) return
+                        const y = Math.max(0, Math.min(fl.contentHeight - fl.height, fl.contentY + v))
+                        if (y === fl.contentY) return
+                        fl.contentY = y
+                        orderList.follow()
+                    }
+                }
+                Binding {
+                    target: sv.contentItem
+                    property: "interactive"
+                    value: false
+                    when: orderList.dragName !== ""
+                    restoreMode: Binding.RestoreBindingOrValue
+                }
+                Shortcut {
+                    sequence: "Escape"
+                    enabled: orderList.dragName !== "" && !orderList.settling
+                    onActivated: orderList.end(false)
+                }
+
+                move: Transition { NumberAnimation { property: "y"; duration: 180; easing.type: Easing.OutCubic } }
+                moveDisplaced: Transition { NumberAnimation { property: "y"; duration: 180; easing.type: Easing.OutCubic } }
+                addDisplaced: Transition { NumberAnimation { property: "y"; duration: 150; easing.type: Easing.OutCubic } }
+                removeDisplaced: Transition { NumberAnimation { property: "y"; duration: 150; easing.type: Easing.OutCubic } }
+
+                delegate: Item {
+                    id: slot
+                    required property string name
                     required property int index
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Theme.s4
-                    Layout.rightMargin: Theme.s4
-                    effect: modelData
+                    readonly property bool lifted: orderList.dragName === name
+                    width: orderList.width
+                    height: er.implicitHeight
+                    EffectRow {
+                        id: er
+                        objectName: "orderRow_" + slot.name
+                        width: parent.width
+                        opacity: slot.lifted ? 0 : 1
+                        effect: orderList.byName[slot.name] || ({ name: slot.name })
+                        removable: true
+                        draggable: true
+                        orderNotes: orderList.notes[slot.name] || []
+                        expanded: look.selected === slot.name
+                        reveal: look.revealRow
+                        onToggleExpand: look.select(slot.name)
+                        onDragStart: (x, y) => orderList.begin(slot.name, x, y)
+                        onDragMove: (x, y) => orderList.drag(x, y)
+                        onDragEnd: (commit) => orderList.end(commit)
+                        onMoveBy: (d) => orderList.moveBy(slot.name, d)
+                    }
+                    // drop indicator: the gap where the dragged row lands
+                    Rectangle {
+                        objectName: "dropIndicator"
+                        visible: slot.lifted
+                        anchors.fill: parent
+                        radius: Theme.radius
+                        color: Theme.accentSoft
+                        border.color: Theme.accent
+                        border.width: 2
+                    }
+                }
+
+                // the lifted row, following the pointer above the others
+                EffectRow {
+                    objectName: "draggedRow"
+                    visible: orderList.dragName !== ""
+                    z: 100
+                    x: 0
+                    y: orderList.dragY
+                    width: orderList.width
+                    effect: orderList.byName[orderList.dragName] || ({ name: orderList.dragName })
                     removable: true
-                    movable: rk.manualOrder
-                    canUp: index > 0
-                    canDown: index < rk.enabledEffects.length - 1
-                    expanded: look.selected === modelData.name
-                    reveal: look.revealRow
-                    onToggleExpand: look.select(modelData.name)
+                    draggable: true
+                    lifted: true
+                    orderNotes: orderList.notes[orderList.dragName] || []
+                    expanded: look.selected === orderList.dragName
                 }
             }
             Label {

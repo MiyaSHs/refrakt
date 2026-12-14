@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: MIT-0
+// refraktd Vulkan depth backend: raw depth (sw x sh fp32) -> normalised 0..1 half (dw x dh),
+// bilinear pixel-centre resample when the sizes differ (same maths as the CUDA rf_norm_rs).
+// The temporal range (RangeTracker, depth_math.cpp) is updated here, on the GPU, from this
+// frame's min/max keys: no host round trip between the network and the normalisation. The
+// caller's tracker state comes in as push constants; the new state goes to st[4..6] for the
+// host to copy back after the frame.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant) uniform PC { uint outOff, sw, sh, dw, dh; float lo, hi, alpha; uint valid; } pc;
+layout(std430, binding = 0) readonly buffer BufV { float v[]; };
+layout(std430, binding = 1) writeonly buffer BufO { float16_t o[]; };
+// [0] min key, [1] max key (vkd_minmax), [4] lo, [5] hi, [6] valid (written back)
+layout(std430, binding = 2) buffer BufSt { uint st[8]; };
+
+float keyToF(uint k) { return uintBitsToFloat((k & 0x80000000u) != 0u ? (k & 0x7fffffffu) : ~k); }
+bool finite(float f) { return !isnan(f) && !isinf(f); }
+
+void main() {
+  // RangeTracker::update(frameLo, frameHi), every thread the same result
+  const float fl = keyToF(st[0]), fh = keyToF(st[1]);
+  float lo = pc.lo, hi = pc.hi;
+  uint valid = pc.valid;
+  if (finite(fl) && finite(fh)) {
+    if (valid == 0u) {
+      lo = fl;
+      hi = fh;
+      valid = 1u;
+    } else {
+      lo += pc.alpha * (fl - lo);
+      hi += pc.alpha * (fh - hi);
+    }
+    if (hi - lo < 1e-6) hi = lo + 1e-6;
+  }
+  if (gl_GlobalInvocationID.x == 0u && gl_GlobalInvocationID.y == 0u) {
+    st[4] = floatBitsToUint(lo);
+    st[5] = floatBitsToUint(hi);
+    st[6] = valid;
+  }
+  const float inv = 1.0 / max(hi - lo, 1e-6);
+  uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+  if (x >= pc.dw || y >= pc.dh) return;
+  float f;
+  if (pc.sw == pc.dw && pc.sh == pc.dh) {
+    f = v[y * pc.sw + x];
+  } else {
+    float fx = clamp((float(x) + 0.5) * float(pc.sw) / float(pc.dw) - 0.5, 0.0, float(pc.sw - 1u));
+    float fy = clamp((float(y) + 0.5) * float(pc.sh) / float(pc.dh) - 0.5, 0.0, float(pc.sh - 1u));
+    uint x0 = uint(fx), y0 = uint(fy), x1 = min(x0 + 1u, pc.sw - 1u), y1 = min(y0 + 1u, pc.sh - 1u);
+    float ax = fx - float(x0), ay = fy - float(y0);
+    float a = v[y0 * pc.sw + x0], b = v[y0 * pc.sw + x1], c = v[y1 * pc.sw + x0], d = v[y1 * pc.sw + x1];
+    f = (a + (b - a) * ax) * (1.0 - ay) + (c + (d - c) * ax) * ay;
+  }
+  f = (f - lo) * inv;
+  f = f != f ? 0.0 : clamp(f, 0.0, 1.0);
+  o[pc.outOff + y * pc.dw + x] = float16_t(f);
+}

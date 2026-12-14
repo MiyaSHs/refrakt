@@ -163,7 +163,7 @@ jitter) build on these entry points; details and tuning in docs/injector.md "Pre
 ```cpp
 namespace inj {
 constexpr uint32_t kPreRing = 3;                  // snapshot images, written round-robin per present
-struct PreUiFrame { int slot = -1; int k = -1; bool use = false; };
+struct PreUiFrame { int slot = -1; int k = -1; bool use = false; bool hard = false; };
 bool preUiEnabled(DeviceData*);                   // REFRAKT_PREUI (default on)
 void preUiSetTargets(DeviceData*, VkFormat, VkExtent2D, const VkImage* imgs);  // swapchain side owns
                                                   // kPreRing images (TRANSFER_DST|SRC, STORAGE); nullptr stops
@@ -188,6 +188,41 @@ std::string preUiStatus(DeviceData*);
   not set (searching, unsure, render-pass-object games), effects see the final frame and the
   hud_mask provider is the fallback.
 - Recorder: a locked grab adds `fNNNNNN.preui.raw` (`"preui"` in frames.jsonl).
+
+### Engine profiles (`layer/src/engine_profile.h`, `engine_rules.cpp`; docs/engine-profiles.md)
+
+```cpp
+namespace eng {
+enum class Engine { Unknown, Source, Unreal, RedEngine, Unity };
+Engine detectEngine(const EngineHints&);          // process / app / engine name / exe path
+SpvInfo analyseSpirv(const uint32_t*, size_t);    // hash (FNV-1a 64) + structure
+enum class Role : uint32_t { None = 0, ScenePost = 1, Tonemap = 2, UiStart = 4 };  // bit mask
+uint32_t matchRoles(const std::vector<ShaderRule>&, Engine, const SpvInfo&);
+std::vector<ShaderRule> builtinRules();           // + parseRules(text) for user rules
+struct BoundaryState;                             // per frame, carried across command buffers
+int boundaryIndex(BoundaryState&, Role, bool uiRule, bool postAfterSmall);  // -1 = not a boundary
+void noteTarget(BoundaryState&, w, h, uiW, uiH);  // downscaled target seen (bloom) for postAfterSmall
+}
+```
+
+- The profile only moves the pre-UI boundary (where S is taken); `PreUiFrame`, validation, tracker
+  and composite stay as above. `PreUiFrame::hard` (new): the boundary is a finished-scene marker
+  (post rule / recognised UI start), so the composite uses a hard UI mask (`a > 0.03` -> game pixel)
+  instead of the gained alpha; set for Source, `REFRAKT_PREUI_HARD=1` for any engine.
+- Markers: "end of 3D scene" = first scene draw after the last `post` (or structural post); "UI start"
+  = boundary k 0; "pre-tonemap HDR colour" = role `tonemap` (input image of that draw; exposed to
+  effects later as a separate `FrameContext` input, not yet wired, see docs/engine-profiles.md).
+- Per profile the tracker gets a share limit and k range (`PreUiTracker::setGoodMax / setMinK /
+  setMaxK`: Source 25 %, k 0-4; Unreal 90 %, k exactly 1) and the frame ends at the present blit
+  (pass into a swapchain image that is not the UI image) instead of at `vkQueuePresentKHR`.
+- A 10-bit UNORM UI image with an 8-bit swapchain is snapshot-compatible (`preUiNeedsBlit`: converting
+  blit instead of a copy).
+- Env: `REFRAKT_ENGINE`, `REFRAKT_ENGINE_RULES`, `REFRAKT_PREUI_POST_RULE=0|1`, `REFRAKT_PREUI_HARD`,
+  `REFRAKT_PREUI_BLIT_END=0|1`, `REFRAKT_PREUI_GOOD_MAX`, `REFRAKT_PREUI_MIN_K`, `REFRAKT_PREUI_MAX_K`,
+  `REFRAKT_SHADER_DUMP`, `REFRAKT_SHADER_REPLACE`, `REFRAKT_ENGINE_TRACE(_AT|_FRAMES|_EVERY)` (`%p` in
+  the trace path = process id).
+- Planned (not implemented): `normals` / `material` providers from the engine G-buffer
+  (docs/engine-profiles.md "G-buffer material capture"); the contract is to be added here first.
 
 ## Auto order (core/chain)
 1. Sort by `Stage` (enum order).

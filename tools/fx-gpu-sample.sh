@@ -13,6 +13,8 @@
 # layer errors, first message.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+HDSH=$ROOT/tools/lib/hidden-display.sh
+. "$HDSH"
 BUILD=$ROOT/build SECS=6
 SHADERS=${REFRAKT_SHADER_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/refrakt/shaders}
 WORK=${WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/refrakt/fx-gpu-sample}
@@ -43,11 +45,8 @@ LAYERS=VK_LAYER_REFRAKT_post
 [ -z "${NOVAL:-}" ] && [ -n "$VJ" ] && LAYERS=$LAYERS:VK_LAYER_KHRONOS_validation
 
 sock=refrakt-fxs-$$
-env -u DISPLAY -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$WORK/rt" \
-  kwin_wayland --virtual --xwayland --width 1920 --height 1080 --socket $sock >"$WORK/kwin.log" 2>&1 &
-kw=$!
-trap 'kill -KILL $kw 2>/dev/null; rm -f "$WORK/rt/$sock" "$WORK/rt/$sock.lock"' EXIT
-for _ in $(seq 100); do [ -S "$WORK/rt/$sock" ] && break; sleep 0.1; done
+trap 'hd_stop; rm -f "$WORK/rt/$sock" "$WORK/rt/$sock.lock"' EXIT
+hd_start --socket $sock --runtime-dir "$WORK/rt" --log "$WORK/kwin.log" || exit 3
 
 printf 'effect\texit\tvalidation_errors\tlayer_errors\tfirst_message\n'
 n=0
@@ -64,7 +63,7 @@ for fx in "$@"; do
     REFRAKT_SHADER_DIR="$SHADERS" REFRAKT_EFFECTS_DIR="$BUILD/shaders/effects" \
     VK_ADD_LAYER_PATH="$WORK/layers" VK_INSTANCE_LAYERS=$LAYERS \
     VK_KHRONOS_VALIDATION_DUPLICATE_MESSAGE_LIMIT=5 \
-    vkcube --wsi wayland --width 1280 --height 720 >"$out/vkcube.log" 2>&1 &
+    "$HDSH" exec -- vkcube --wsi wayland --width 1280 --height 720 >"$out/vkcube.log" 2>&1 &
   app=$!
   sleep "$SECS"
   if kill -0 $app 2>/dev/null; then st=alive; kill -KILL $app 2>/dev/null; wait $app 2>/dev/null
